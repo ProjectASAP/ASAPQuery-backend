@@ -455,6 +455,79 @@ async fn partials_merge_repeats_are_duplicates_late_states_drop() {
     assert_eq!(again, expected);
 }
 
+/// A window's states may come in several requests (two collectors, each
+/// with some series): the first commits the window, the next merge into
+/// it, and it answers as one request with every state does.
+#[tokio::test(flavor = "multi_thread")]
+async fn states_of_one_window_in_two_requests_answer_as_one_request() {
+    let (plan, node, width_ms, alpha) = plan();
+    let time_ms = query_time_ms();
+    let expected = built_here(&plan, time_ms).await;
+
+    let (app, state) = collector_data_plane(&plan, node);
+    let (a, b): (Vec<State>, Vec<State>) = states(alpha, width_ms, time_ms)
+        .into_iter()
+        .partition(|s| s.job == "a");
+    assert_eq!(post(&app, body(&plan, node, width_ms, &a)).await, 0);
+    assert_eq!(post(&app, body(&plan, node, width_ms, &b)).await, 0);
+    let mut answer = Value::Null;
+    for _ in 0..100 {
+        let (_, _, body) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
+        answer = body;
+        if answer == expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(answer, expected, "{}", state.engine.render_metrics());
+}
+
+/// A request sent twice (a retry after a lost reply) merges nothing
+/// twice: every state of the second is a duplicate, and the answer is the
+/// one request's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_sent_twice_counts_once() {
+    let (plan, node, width_ms, alpha) = plan();
+    let time_ms = query_time_ms();
+    let expected = built_here(&plan, time_ms).await;
+
+    let (app, state) = collector_data_plane(&plan, node);
+    let states = states(alpha, width_ms, time_ms);
+    assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
+    assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
+    let line = format!("asap_collector_states_total{{view=\"{node}\",outcome=\"duplicate\"}}");
+    wait_for(&state, &line, states.len() as f64).await;
+    let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, expected);
+}
+
+/// A window is committed when the request carrying its states returns, not
+/// a grace later: a query right after the request answers from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_answers_once_its_request_returns() {
+    let (plan, node, width_ms, alpha) = plan();
+    let now = precompute::ingestion::wall_clock_ms();
+    // The newest evaluation time, its windows ended less than 10 s ago.
+    let time_ms = now - now.rem_euclid(10_000);
+    let expected = built_here(&plan, time_ms).await;
+
+    let options = EngineOptions {
+        precompute_mode: PrecomputeMode::Push,
+        collector: CollectorViewOptions {
+            views: BTreeSet::from([node]),
+            ..CollectorViewOptions::default()
+        },
+        ..no_forward(0)
+    };
+    let (app, _state) = data_plane(&plan, options);
+    let states = states(alpha, width_ms, time_ms);
+    assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
+    let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, expected);
+}
+
 /// States failing a check are rejected with their reason and reported as
 /// rejected points: another plan's, an unknown view's, another key's (θ),
 /// a window not on the view's grid, and bytes that are not the view's
