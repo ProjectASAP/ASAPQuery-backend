@@ -21,7 +21,7 @@ use asap_sketchlib::DdSketch;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
-use control_plane::collector_views::{collector_sub_dag, CollectorCapabilities, CommitGrace};
+use control_plane::collector_views::{collector_sub_dag, CollectorCapabilities};
 use control_plane::plan_workload;
 use data_plane::engine::EngineOptions;
 use data_plane::{router, DataPlane};
@@ -789,7 +789,7 @@ async fn the_collector_views_file_makes_the_chain_a_collector_view() {
         .join("../control-plane/tests/data/collector-capabilities.json");
     let capabilities =
         CollectorCapabilities::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let (file, _) = collector_sub_dag(&plan, &capabilities, CommitGrace::default()).unwrap();
+    let (file, _) = collector_sub_dag(&plan, &capabilities).unwrap();
     let file: ::common::CollectorViewsFile =
         serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
     assert_eq!(file.outputs, [node]);

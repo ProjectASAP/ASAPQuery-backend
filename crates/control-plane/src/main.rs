@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use asap_planner::{InstallablePlan, PlanningWorkload};
 use clap::Parser;
-use control_plane::collector_views::{collector_sub_dag, CollectorCapabilities, CommitGrace};
+use control_plane::collector_views::{collector_sub_dag, CollectorCapabilities};
 use control_plane::{load_plan, plan_workload, save_plan, save_report, DeploymentInputs};
 
 /// Plan a workload with ASAPPlanner and write the selected plan; or, with
@@ -34,14 +34,6 @@ struct Args {
     /// plane (`--collector-views`) load.
     #[arg(long, requires = "collector_capabilities")]
     emit_collector_views: Option<PathBuf>,
-    /// How often the collector's pipeline exports, in ms (0: each message
-    /// at once): part of the commit grace of a collector view's window.
-    #[arg(long, default_value_t = CommitGrace::default().export_interval_ms)]
-    collector_export_interval_ms: u64,
-    /// How far the collector's clock may run behind the data plane's, in
-    /// ms: part of the commit grace.
-    #[arg(long, default_value_t = CommitGrace::default().clock_skew_allowance_ms)]
-    collector_clock_skew_allowance_ms: u64,
     /// Planner `DeploymentCapabilities` (JSON); defaults to what this
     /// backend's data plane executes and keeps.
     #[arg(long)]
@@ -93,22 +85,17 @@ fn main() -> anyhow::Result<()> {
             .with_context(|| format!("reading {}", capabilities.display()))?;
         let capabilities = CollectorCapabilities::from_json(&text)
             .with_context(|| format!("parsing {}", capabilities.display()))?;
-        let grace = CommitGrace {
-            export_interval_ms: args.collector_export_interval_ms,
-            clock_skew_allowance_ms: args.collector_clock_skew_allowance_ms,
-        };
-        let (file, not_on_collector) = collector_sub_dag(&plan, &capabilities, grace)?;
+        let (file, not_on_collector) = collector_sub_dag(&plan, &capabilities)?;
         let text = serde_json::to_string_pretty(&file)?;
         std::fs::write(out, text).with_context(|| format!("writing {}", out.display()))?;
         for (node, reason) in &not_on_collector {
             println!("not on the collector: node {node}: {reason:?}");
         }
         println!(
-            "wrote {} (collector views {:?}, backend reads raw {:?}, commit grace {} ms)",
+            "wrote {} (collector views {:?}, backend reads raw {:?})",
             out.display(),
             file.outputs,
             file.backend_reads_raw,
-            file.commit_grace_ms
         );
     }
     Ok(())

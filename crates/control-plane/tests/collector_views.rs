@@ -5,9 +5,7 @@
 use std::path::Path;
 
 use asap_planner::{InstallablePlan, PhysicalASAPNodeId};
-use control_plane::collector_views::{
-    collector_sub_dag, CollectorCapabilities, CommitGrace, NotOnCollector,
-};
+use control_plane::collector_views::{collector_sub_dag, CollectorCapabilities, NotOnCollector};
 use control_plane::{plan_workload, DeploymentInputs};
 use serde_json::{json, Value};
 
@@ -98,22 +96,15 @@ fn reason(
 
 /// A quantile's leaf DDSketch chain is the one collector view; its `Scan`
 /// is on the collector and every query-time node is not. With only that
-/// view reading `data`, the backend no longer reads `data` raw. The grace
-/// is the collector's close delay, the export interval and the skew
-/// allowance.
+/// view reading `data`, the backend no longer reads `data` raw.
 #[test]
 fn a_leaf_sketch_chain_is_the_collector_view() {
     let plan = plan(&["quantile_over_time(0.99, data[5m])"], false);
-    let grace = CommitGrace {
-        export_interval_ms: 500,
-        clock_skew_allowance_ms: 2_000,
-    };
-    let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities()), grace).unwrap();
+    let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities())).unwrap();
     let chain = chain(&plan);
     assert_eq!(file.outputs, [chain]);
     assert_eq!(file.dag.roots, [chain]);
     assert_eq!(file.plan_id, plan.dag.plan_id());
-    assert_eq!(file.commit_grace_ms, 6_000 + 500 + 2_000);
     assert_eq!(file.backend_reads_raw, [("data".to_string(), false)].into());
     let scans = nodes_of(&plan, "Scan");
     let mut on_collector: Vec<_> = file.dag.nodes.iter().map(|node| node.id).collect();
@@ -145,8 +136,7 @@ fn a_metric_another_view_reads_stays_raw() {
         ],
         false,
     );
-    let (file, reasons) =
-        collector_sub_dag(&plan, &parse(&capabilities()), CommitGrace::default()).unwrap();
+    let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities())).unwrap();
     let chains = nodes_of(&plan, "SummaryTumblingWindowChain");
     assert_eq!(chains.len(), 2);
     assert_eq!(file.outputs.len(), 1);
@@ -164,8 +154,7 @@ fn a_metric_another_view_reads_stays_raw() {
 fn what_the_capabilities_lack_stays_in_the_backend() {
     let quantile = plan(&["quantile_over_time(0.99, data[5m])"], false);
     let not_in = |capabilities: &Value, plan: &InstallablePlan, node| {
-        let (file, reasons) =
-            collector_sub_dag(plan, &parse(capabilities), CommitGrace::default()).unwrap();
+        let (file, reasons) = collector_sub_dag(plan, &parse(capabilities)).unwrap();
         assert!(file.outputs.is_empty());
         match reason(&reasons, node) {
             Some(NotOnCollector::NotInCapabilities(what)) => what.clone(),
@@ -189,15 +178,13 @@ fn what_the_capabilities_lack_stays_in_the_backend() {
         false,
     );
     let selected = plan(&[r#"quantile_over_time(0.99, data{job="a"}[5m])"#], false);
-    let (file, _) =
-        collector_sub_dag(&selected, &parse(&capabilities()), CommitGrace::default()).unwrap();
+    let (file, _) = collector_sub_dag(&selected, &parse(&capabilities())).unwrap();
     assert_eq!(
         file.outputs,
         [chain(&selected)],
         "an equality matcher is in the capabilities"
     );
-    let (file, reasons) =
-        collector_sub_dag(&regex, &parse(&capabilities()), CommitGrace::default()).unwrap();
+    let (file, reasons) = collector_sub_dag(&regex, &parse(&capabilities())).unwrap();
     assert!(file.outputs.is_empty());
     assert!(
         reasons.iter().any(
@@ -240,13 +227,13 @@ fn a_reducing_chain_is_local_only_when_its_groups_are() {
     let mut reducing = capabilities();
     reducing["operators"][2]["reductions"] = json!(["PerEntity", "Reduce"]);
 
-    let (_, reasons) = collector_sub_dag(&plan, &parse(&reducing), CommitGrace::default()).unwrap();
+    let (_, reasons) = collector_sub_dag(&plan, &parse(&reducing)).unwrap();
     assert_eq!(
         reason(&reasons, chain),
         Some(&NotOnCollector::NotLocalToPartition)
     );
     reducing["placement"] = json!({"partitioned_by": {"labels": [scan_columns[0]]}});
-    let (_, reasons) = collector_sub_dag(&plan, &parse(&reducing), CommitGrace::default()).unwrap();
+    let (_, reasons) = collector_sub_dag(&plan, &parse(&reducing)).unwrap();
     assert!(
         !matches!(
             reason(&reasons, chain),
@@ -256,7 +243,7 @@ fn a_reducing_chain_is_local_only_when_its_groups_are() {
         reason(&reasons, chain)
     );
     reducing["placement"] = json!({"partitioned_by": {"labels": ["no_such_label"]}});
-    let (_, reasons) = collector_sub_dag(&plan, &parse(&reducing), CommitGrace::default()).unwrap();
+    let (_, reasons) = collector_sub_dag(&plan, &parse(&reducing)).unwrap();
     assert_eq!(
         reason(&reasons, chain),
         Some(&NotOnCollector::NotLocalToPartition)
@@ -271,8 +258,7 @@ fn an_operator_line_moves_the_cut_up() {
     let plan = plan(&["quantile_over_time(0.99, data[5m])"], true);
     let levels = nodes_of(&plan, "SummaryMergeWindows");
     assert!(!levels.is_empty(), "the plan has no wider level");
-    let (file, reasons) =
-        collector_sub_dag(&plan, &parse(&capabilities()), CommitGrace::default()).unwrap();
+    let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities())).unwrap();
     assert_eq!(file.outputs, [chain(&plan)]);
     assert!(matches!(
         reason(&reasons, levels[0]),
@@ -283,7 +269,7 @@ fn an_operator_line_moves_the_cut_up() {
         .as_array_mut()
         .unwrap()
         .push(json!({"kind": "SummaryMergeWindows"}));
-    let (file, _) = collector_sub_dag(&plan, &parse(&merging), CommitGrace::default()).unwrap();
+    let (file, _) = collector_sub_dag(&plan, &parse(&merging)).unwrap();
     for level in &levels {
         assert!(file.outputs.contains(level), "{:?}", file.outputs);
     }
@@ -294,8 +280,7 @@ fn an_operator_line_moves_the_cut_up() {
 #[test]
 fn the_file_reads_back_and_its_views_keep_their_keys() {
     let plan = plan(&["quantile_over_time(0.99, data[5m])"], false);
-    let (file, _) =
-        collector_sub_dag(&plan, &parse(&capabilities()), CommitGrace::default()).unwrap();
+    let (file, _) = collector_sub_dag(&plan, &parse(&capabilities())).unwrap();
     let text = serde_json::to_string(&file).unwrap();
     let read: common::CollectorViewsFile = serde_json::from_str(&text).unwrap();
     // Equal as written (the nodes' in-memory provenance is not in the file).

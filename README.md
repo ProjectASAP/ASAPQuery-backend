@@ -244,15 +244,13 @@ Collector views (docs/design/collector-sketch-ingest.md): with
 `asap_sketches --print-capabilities`) and `--emit-collector-views cv.json`,
 the control plane also writes the part of the plan the collector runs: the views it builds instead of the data plane, the plan id, which metrics the
 data plane still reads raw (the collector stops forwarding the others), and
-the commit grace (the collector's close
-delay plus `--collector-export-interval-ms` and
-`--collector-clock-skew-allowance-ms`, default 2000), and prints why each
-other node is not on the collector. `--plan plan.json` reads a plan written
+prints why each other node is not on the collector. `--plan plan.json` reads a plan written
 before instead of planning `--workload`. The data
 plane started with `--collector-views cv.json` does not build those views:
 their states arrive from the collector on `/v1/metrics`, in metrics named
-`<metric>.asap_view.<node id>`, and each window is committed once the clock
-passes its end by the grace (`asap_collector_states_*` on `/metrics`). It
+`<metric>.asap_view.<node id>`, and each window is committed when the
+request carrying its states ends; later states of a committed window merge
+into it within retention (`asap_collector_states_*` on `/metrics`). It
 refuses a file of another plan.
 
 `--cost-inputs costs.json` replaces the Planner's default `CostInputs`

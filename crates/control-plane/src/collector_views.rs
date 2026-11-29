@@ -194,26 +194,6 @@ pub enum NotOnCollector {
     OutputNotAView,
 }
 
-/// What the commit grace of a collector view's window adds to the
-/// collector's declared close delay (`window_close_delay_ms`): its export
-/// interval and a clock skew allowance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommitGrace {
-    pub export_interval_ms: u64,
-    pub clock_skew_allowance_ms: u64,
-}
-
-impl Default for CommitGrace {
-    /// Today's collector pipelines export each message at once; hosts run
-    /// NTP: 2 s of skew allowed.
-    fn default() -> Self {
-        Self {
-            export_interval_ms: 0,
-            clock_skew_allowance_ms: 2_000,
-        }
-    }
-}
-
 /// Errors reading the capabilities.
 #[derive(Debug, thiserror::Error)]
 pub enum CapabilitiesError {
@@ -261,7 +241,6 @@ impl CollectorCapabilities {
 pub fn collector_sub_dag(
     plan: &InstallablePlan,
     capabilities: &CollectorCapabilities,
-    grace: CommitGrace,
 ) -> Result<
     (
         CollectorViewsFile,
@@ -384,9 +363,6 @@ pub fn collector_sub_dag(
     let file = CollectorViewsFile {
         planner_wire_version: INSTALLABLE_PLAN_WIRE_VERSION,
         plan_id: dag.plan_id(),
-        commit_grace_ms: capabilities.window_close_delay_ms
-            + grace.export_interval_ms
-            + grace.clock_skew_allowance_ms,
         backend_reads_raw,
         outputs,
         dag: sub_dag,
