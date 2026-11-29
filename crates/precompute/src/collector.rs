@@ -78,10 +78,10 @@ pub struct CollectorStateIngestReport {
     pub duplicate: u64,
     /// Merged into the state staged for its series and window.
     pub merged: u64,
-    /// Of a committed window still kept: merged into it.
+    /// Of a closed window still kept: merged into it, or stored with it
+    /// when it closed without states.
     pub late_merged: u64,
-    /// Dropped: its window is past its view's retention, or was closed
-    /// without being stored.
+    /// Dropped: its window is past its view's retention.
     pub late_dropped: u64,
     /// Rejected, by reason ([`reject`]).
     pub rejected: BTreeMap<&'static str, u64>,
@@ -113,10 +113,9 @@ pub mod outcome {
     pub const STAGED: &str = "staged";
     pub const DUPLICATE: &str = "duplicate";
     pub const MERGED: &str = "merged";
-    /// Of a committed window still kept: merged into it.
+    /// Of a closed window still kept: merged into it (or stored with it).
     pub const LATE_MERGED: &str = "late_merged";
-    /// Its window was past its view's retention, or closed without being
-    /// stored, when it arrived.
+    /// Its window was past its view's retention when it arrived.
     pub const LATE_DROPPED: &str = "late_dropped";
     /// Staged for a window skipped as past the view's retention.
     pub const EXPIRED: &str = "expired";
@@ -388,6 +387,11 @@ impl CollectorViews {
         tracing::warn!(?view, reason, detail = %detail(), "collector states rejected");
     }
 
+    /// Whether group `group` is a collector view's.
+    pub fn builds(&self, group: usize) -> bool {
+        self.view_of_group.contains_key(&group)
+    }
+
     /// The view collector view group `group` builds.
     pub fn view_of_group(&self, group: usize) -> PhysicalASAPNodeId {
         self.view_of_group[&group]
@@ -447,9 +451,9 @@ pub(crate) struct Staging {
 
 impl Staging {
     /// Stages `states`, merging and deduplicating per series and window. A
-    /// state of a committed window still kept that is no duplicate is
-    /// returned, by window, to merge into it; one of a window closed and
-    /// not kept (past retention, or never stored) is late. A view's group
+    /// state of a closed window still kept that is no duplicate is
+    /// returned, by window, to merge into it (or to store it with, when it
+    /// closed without states); one of a window past retention is late. A view's group
     /// starts at the oldest window of its first states, and each group
     /// with staged windows is to close through its newest. Counts each
     /// state's outcome in `metrics`.
@@ -484,13 +488,18 @@ impl Staging {
                 .closed_through(arrived.group)
                 .is_some_and(|through| arrived.end_ms <= through)
             {
-                let Some(series) = self.committed.get_mut(&key) else {
+                // A window closed without states (its first come after a
+                // later window's) is stored with them, if still kept.
+                let kept =
+                    kept_after[arrived.group].is_none_or(|kept_after| arrived.end_ms > kept_after);
+                if !kept {
                     report.late_dropped += 1;
                     metrics
                         .collector_states
                         .outcome(view, outcome::LATE_DROPPED, 1);
                     continue;
-                };
+                }
+                let series = self.committed.entry(key).or_default();
                 let hashes = series.entry(arrived.series.id).or_default();
                 if hashes.contains(&arrived.hash) {
                     report.duplicate += 1;
@@ -755,9 +764,9 @@ mod tests {
     }
 
     /// A request's windows close through its newest when it ends, in any
-    /// order within it. A later state of a committed window is merged into
-    /// it (returned to merge) unless it repeats one seen; a state of a
-    /// window closed without states is late.
+    /// order within it. A later state of a closed window still kept is
+    /// returned to merge into it (or to store it with) unless it repeats
+    /// one seen; a state of a window past retention is late.
     #[test]
     fn windows_close_through_the_newest_staged_and_later_states_merge() {
         let (mut ingestion, width) = ingestion();
@@ -803,7 +812,8 @@ mod tests {
         let windows: Vec<i64> = late.keys().map(|w| w.end_ms).collect();
         assert_eq!(windows, [earlier]);
         // A request two windows on: the window between closes with no
-        // state, and a state of it coming later is late.
+        // state; its states coming later are to store it with, and a
+        // repeat of one is a duplicate.
         let latest = newest + 2 * width;
         staging.stage(vec![state(0, latest, 5)], &mut ingestion, &metrics);
         let closed = ingestion.close();
@@ -811,8 +821,20 @@ mod tests {
         for window in &closed {
             staging.take(*window);
         }
-        let (report, late) =
-            staging.stage(vec![state(0, newest + width, 6)], &mut ingestion, &metrics);
+        let between = newest + width;
+        let (report, late) = staging.stage(
+            vec![state(0, between, 6), state(0, between, 6)],
+            &mut ingestion,
+            &metrics,
+        );
+        assert_eq!((report.late_merged, report.duplicate), (1, 1));
+        assert_eq!(late.keys().map(|w| w.end_ms).collect::<Vec<_>>(), [between]);
+        // One past the view's retention is late.
+        let (report, late) = staging.stage(
+            vec![state(0, earlier - 100 * width, 7)],
+            &mut ingestion,
+            &metrics,
+        );
         assert_eq!(report.late_dropped, 1);
         assert!(late.is_empty());
     }

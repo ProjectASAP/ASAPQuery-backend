@@ -360,7 +360,7 @@ impl CollectorStateMetrics {
             .iter()
             .map(|(view, counts)| (view.map_or("unknown".into(), |id| id.to_string()), counts))
             .collect();
-        let _ = writeln!(out, "# HELP asap_collector_states_total Collector view states by outcome: staged, duplicate (equal to one staged), merged (into the one staged), late_merged (into their committed window), late_dropped (their window past retention or not stored), expired (staged for a window skipped as past retention).\n# TYPE asap_collector_states_total counter");
+        let _ = writeln!(out, "# HELP asap_collector_states_total Collector view states by outcome: staged, duplicate (equal to one staged), merged (into the one staged), late_merged (into their closed window, or stored with it), late_dropped (their window past retention), expired (staged for a window skipped as past retention).\n# TYPE asap_collector_states_total counter");
         for (view, counts) in &views {
             for (outcome, count) in &counts.outcomes {
                 let _ = writeln!(
