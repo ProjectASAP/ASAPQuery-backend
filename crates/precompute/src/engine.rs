@@ -1579,6 +1579,9 @@ fn serve_precompute(
     // Late samples by window, merged once it and the windows built from it
     // are committed: each window's raw data parts and sample count.
     let mut late: BTreeMap<ClosedWindow, (Vec<Arc<RawData>>, u64)> = BTreeMap::new();
+    // Per group, the end of the newest window whose job came: the windows
+    // closed so far (jobs come in the order windows close).
+    let mut closed_through: Vec<Option<i64>> = vec![None; precompute.groups().len()];
     let mut closed = false;
     while !(closed && tasks.is_empty()) {
         let Ok(event) = inbox.recv() else {
@@ -1595,8 +1598,14 @@ fn serve_precompute(
                     window,
                     raw_data,
                     closed_at,
-                }) => tasks.push(window, raw_data, closed_at),
+                }) => {
+                    closed_through[window.group] =
+                        closed_through[window.group].max(Some(window.end_ms));
+                    tasks.push(window, raw_data, closed_at)
+                }
                 PoolEvent::Job(PrecomputeJob::Push { window, closed_at }) => {
+                    closed_through[window.group] =
+                        closed_through[window.group].max(Some(window.end_ms));
                     tasks.push_window(window, closed_at, options.push_parts)
                 }
                 PoolEvent::Partial(partial) => tasks.partial(partial),
@@ -1678,7 +1687,7 @@ fn serve_precompute(
         let ready: Vec<ClosedWindow> = late
             .keys()
             .copied()
-            .filter(|&window| precompute.late_ready(window, &views))
+            .filter(|&window| precompute.late_ready(window, |w| tasks.pending(w)))
             .collect();
         for window in ready {
             let (parts, samples) = late.remove(&window).expect("listed");
@@ -1687,6 +1696,7 @@ fn serve_precompute(
                 window,
                 (Arc::new(parts), samples),
                 &mut views,
+                &closed_through,
                 &mut to_persist,
                 shared,
             );
@@ -1743,10 +1753,11 @@ fn merge_late(
     window: ClosedWindow,
     (raw_data, samples): (RawShards, u64),
     views: &mut Arc<ViewStore>,
+    closed_through: &[Option<i64>],
     to_persist: &mut Vec<ToPersist>,
     shared: &Shared,
 ) {
-    let merged = precompute.merge_late(window, raw_data, views, false);
+    let merged = precompute.merge_late(window, raw_data, views, false, closed_through);
     let mut stats = shared.stats.lock().unwrap_or_else(|e| e.into_inner());
     match merged {
         Ok(changed) => {
@@ -1930,6 +1941,11 @@ struct WindowTasks {
 }
 
 impl WindowTasks {
+    /// Whether `window` is closed and not yet committed.
+    fn pending(&self, window: ClosedWindow) -> bool {
+        self.tasks.values().any(|task| task.window == window)
+    }
+
     fn new(graph: RefreshTaskGraph, parts: u32) -> Self {
         Self {
             graph,

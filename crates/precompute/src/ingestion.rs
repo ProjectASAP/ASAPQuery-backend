@@ -1385,18 +1385,21 @@ impl Precompute {
         Ok(Refreshed::Ran(appended))
     }
 
-    /// Whether late samples of `window` may be merged now: its group's views
-    /// and those of every group reading them (transitively) are committed
-    /// through the window of theirs holding it, so no run still in flight
-    /// read the window before the merge, and every window built from it is
-    /// committed to take the change ([`Self::merge_late`]).
-    pub(crate) fn late_ready(&self, window: ClosedWindow, views: &ViewStore) -> bool {
+    /// Whether late samples of `window` may be merged now: no window of
+    /// its group, or of a group reading its views (transitively), holding
+    /// it is closed and not yet committed (`pending`), so no run in flight
+    /// read the window before the merge. A reader's window not closed yet
+    /// reads the merged window when it closes.
+    pub(crate) fn late_ready(
+        &self,
+        window: ClosedWindow,
+        pending: impl Fn(ClosedWindow) -> bool,
+    ) -> bool {
         self.readers_of(window.group).into_iter().all(|group| {
-            let run = &self.runs[group];
-            let end = run.window_end(window.end_ms);
-            run.views
-                .iter()
-                .all(|view| views.stored_through(view.node_id) >= Some(end))
+            !pending(ClosedWindow {
+                group,
+                end_ms: self.runs[group].window_end(window.end_ms),
+            })
         })
     }
 
@@ -1431,7 +1434,9 @@ impl Precompute {
     ///   and `raw_data`, which is then the raw data whole (late samples
     ///   included), replacing the window ([`ViewStore::replace_window`]).
     ///
-    /// With `insert`, a window not stored is stored with the change. Returns
+    /// A reader's window not closed yet (past `closed_through`, by group)
+    /// takes no change: it reads the changed window when it closes. With
+    /// `insert`, a window not stored is stored with the change. Returns
     /// each changed window, to write again; a view whose window is no
     /// longer stored takes no change (a merged change still reaches its
     /// readers).
@@ -1441,6 +1446,7 @@ impl Precompute {
         raw_data: RawShards,
         views: &mut Arc<ViewStore>,
         insert: bool,
+        closed_through: &[Option<i64>],
     ) -> Result<Vec<LateMerged>, asap_executor::Error> {
         let empty_raw: RawShards =
             Arc::new(raw_data.iter().map(|r| Arc::new(r.emptied())).collect());
@@ -1462,7 +1468,12 @@ impl Precompute {
                             .any(|view| run.reads.contains(&view.node_id))
                 })
                 .collect();
-            if !source && reads.is_empty() {
+            let closed = closed_through
+                .get(group)
+                .copied()
+                .flatten()
+                .is_some_and(|through| end <= through);
+            if !source && (reads.is_empty() || !closed) {
                 continue;
             }
             let recompute = run.recomputes || reads.iter().any(|c| c.recomputed);
