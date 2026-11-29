@@ -1,8 +1,8 @@
 //! Collector views (docs/design/collector-sketch-ingest.md): a view of the
 //! plan a collector builds arrives as OTLP states on `/v1/metrics`, is
-//! checked, staged, deduplicated and merged, committed once the wall clock
-//! passes its window's end by the commit grace, and answers queries as the
-//! view the data plane builds from the same samples does.
+//! checked, staged, deduplicated and merged, committed when its request
+//! ends (later states of a committed window merge into it), and answers
+//! queries as the view the data plane builds from the same samples does.
 //!
 //! The OTLP bodies are built as the collector's OTAP codec writes a
 //! summary point, with the view identity in the metric's metadata and the
@@ -111,15 +111,14 @@ fn data_plane(plan: &InstallablePlan, options: EngineOptions) -> (Router, Arc<Da
     (router(state.clone()), state)
 }
 
-/// A data plane whose collector builds view `node`, committing a window as
-/// soon as it ends, with the server's default push precompute (the data
-/// plane it is compared with builds by window).
+/// A data plane whose collector builds view `node`, with the server's
+/// default push precompute (the data plane it is compared with builds by
+/// window).
 fn collector_data_plane(plan: &InstallablePlan, node: usize) -> (Router, Arc<DataPlane>) {
     let options = EngineOptions {
         precompute_mode: PrecomputeMode::Push,
         collector: CollectorViewOptions {
             views: BTreeSet::from([node]),
-            commit_grace_ms: 0,
         },
         ..no_forward(0)
     };
@@ -391,8 +390,8 @@ async fn a_view_reading_a_collector_view_is_built_from_its_states() {
 /// A window's two partial states (a collector restarted inside it) are
 /// merged into the window's state: it answers as the state of all its
 /// samples does. A repeat of either partial, before or after the merge,
-/// is a duplicate; a state arriving after its window committed is dropped
-/// as late.
+/// and after the window committed, is a duplicate; a state of a window
+/// past its view's retention is dropped as late.
 #[tokio::test(flavor = "multi_thread")]
 async fn partials_merge_repeats_are_duplicates_late_states_drop() {
     let (plan, node, width_ms, alpha) = plan();
@@ -425,6 +424,11 @@ async fn partials_merge_repeats_are_duplicates_late_states_drop() {
         end_ms: time_ms,
         asapv1: all[newest].asapv1.clone(),
     });
+    let second_again = State {
+        job: "a",
+        end_ms: time_ms,
+        asapv1: second.asapv1.clone(),
+    };
     all.push(second);
     all.push(first_again);
     assert_eq!(post(&app, body(&plan, node, width_ms, &all)).await, 0);
@@ -444,12 +448,23 @@ async fn partials_merge_repeats_are_duplicates_late_states_drop() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer, expected);
 
-    let late = State {
+    // After the commit: a repeat is still a duplicate; a state of a window
+    // an hour old, past the view's retention, is late.
+    let past_retention = State {
         job: "b",
-        end_ms: time_ms,
+        end_ms: time_ms - 3_600_000,
         asapv1: sketch_state(alpha, &[(time_ms, 1.0)]),
     };
-    assert_eq!(post(&app, body(&plan, node, width_ms, &[late])).await, 0);
+    assert_eq!(
+        post(
+            &app,
+            body(&plan, node, width_ms, &[second_again, past_retention])
+        )
+        .await,
+        0
+    );
+    assert_eq!(metric(&state, &line("duplicate")), 3.0);
+    assert_eq!(metric(&state, &line("late_merged")), 0.0);
     assert_eq!(metric(&state, &line("late_dropped")), 1.0);
     let (_, _, again) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(again, expected);
@@ -470,16 +485,12 @@ async fn states_of_one_window_in_two_requests_answer_as_one_request() {
         .partition(|s| s.job == "a");
     assert_eq!(post(&app, body(&plan, node, width_ms, &a)).await, 0);
     assert_eq!(post(&app, body(&plan, node, width_ms, &b)).await, 0);
-    let mut answer = Value::Null;
-    for _ in 0..100 {
-        let (_, _, body) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
-        answer = body;
-        if answer == expected {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // The second request returned once its states were merged.
+    let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer, expected, "{}", state.engine.render_metrics());
+    let line = format!("asap_collector_states_total{{view=\"{node}\",outcome=\"late_merged\"}}");
+    assert_eq!(metric(&state, &line), b.len() as f64);
 }
 
 /// A request sent twice (a retry after a lost reply) merges nothing

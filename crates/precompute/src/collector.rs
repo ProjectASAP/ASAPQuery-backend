@@ -9,15 +9,18 @@
 //!    the series as a raw sample's, and decodes the ASAPv1 bytes into the
 //!    view's kernel. A state failing a check is rejected with a reason.
 //! 2. [`Staging::stage`], on the ingest coordinator: a state of a window
-//!    already closed is late and dropped; otherwise it is staged per
-//!    `(view, series, window)`, a repeat of a staged state (equal bytes) is
-//!    a duplicate, and a different state of the same series and window is
-//!    merged into the staged one.
-//! 3. When the view's window closes (the wall clock passes its end by the
-//!    commit grace, [`crate::ingestion`]), its staged states become the
-//!    window's rows ([`CollectorViews::rows`]) and are committed by the
-//!    precompute committer as a computed window is. A window with no state
-//!    is not stored, so a query reading it is not answered from the plan.
+//!    not yet committed is staged per `(view, series, window)`, a repeat of
+//!    a state seen (equal bytes) is a duplicate, and a different state of
+//!    the same series and window is merged into the staged one. A state of
+//!    a committed window still kept is merged into it later
+//!    ([`crate::ingestion::Precompute::merge_late`]); one of a window past
+//!    retention, or of one never stored, is dropped as late.
+//! 3. The windows a request staged close when the request ends
+//!    ([`crate::ingestion`]): their staged states become the window's rows
+//!    ([`CollectorViews::rows`]), committed by the precompute committer as
+//!    a computed window is, and the request is answered once they are. A
+//!    window with no state is not stored, so a query reading it is not
+//!    answered from the plan.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -39,26 +42,10 @@ use storage::series_ids::{intern_pairs, Series};
 
 use crate::ingestion::{ClosedWindow, Computed, DagIndex, Ingestion, Precompute};
 
-/// Which views of the installed plan a collector builds, and how long after
-/// its end such a view's window is committed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Which views of the installed plan a collector builds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CollectorViewOptions {
     pub views: BTreeSet<PhysicalASAPNodeId>,
-    /// The collector's window close delay, its export interval and an
-    /// allowance for clock skew: a state arriving later than this after its
-    /// window's end is dropped as late.
-    pub commit_grace_ms: u64,
-}
-
-impl Default for CollectorViewOptions {
-    /// No collector views; the grace of today's collector (6 s close
-    /// delay, no export interval, 2 s skew allowance).
-    fn default() -> Self {
-        Self {
-            views: BTreeSet::new(),
-            commit_grace_ms: 8_000,
-        }
-    }
 }
 
 /// Why a state was rejected, as `asap_collector_states_rejected_total`'s
@@ -91,7 +78,10 @@ pub struct CollectorStateIngestReport {
     pub duplicate: u64,
     /// Merged into the state staged for its series and window.
     pub merged: u64,
-    /// Dropped: its window was already committed.
+    /// Of a committed window still kept: merged into it.
+    pub late_merged: u64,
+    /// Dropped: its window is past its view's retention, or was closed
+    /// without being stored.
     pub late_dropped: u64,
     /// Rejected, by reason ([`reject`]).
     pub rejected: BTreeMap<&'static str, u64>,
@@ -109,6 +99,7 @@ impl std::ops::AddAssign for CollectorStateIngestReport {
         self.staged += other.staged;
         self.duplicate += other.duplicate;
         self.merged += other.merged;
+        self.late_merged += other.late_merged;
         self.late_dropped += other.late_dropped;
         for (reason, count) in other.rejected {
             *self.rejected.entry(reason).or_default() += count;
@@ -122,7 +113,10 @@ pub mod outcome {
     pub const STAGED: &str = "staged";
     pub const DUPLICATE: &str = "duplicate";
     pub const MERGED: &str = "merged";
-    /// Its window was already committed when it arrived.
+    /// Of a committed window still kept: merged into it.
+    pub const LATE_MERGED: &str = "late_merged";
+    /// Its window was past its view's retention, or closed without being
+    /// stored, when it arrived.
     pub const LATE_DROPPED: &str = "late_dropped";
     /// Staged for a window skipped as past the view's retention.
     pub const EXPIRED: &str = "expired";
@@ -439,50 +433,91 @@ pub(crate) struct Staged {
 }
 
 /// The collector states staged per window and series, on the ingest
-/// coordinator.
+/// coordinator, and the hashes of the states of each committed window
+/// still kept.
 #[derive(Default)]
 pub(crate) struct Staging {
     /// By `(group, window end)`, then by series id.
     windows: BTreeMap<(usize, i64), BTreeMap<u32, Staged>>,
+    /// Per committed window still kept, by `(group, window end)`, the
+    /// hashes of every state merged into each series' state: a repeat of
+    /// one is a duplicate.
+    committed: BTreeMap<(usize, i64), HashMap<u32, Vec<u64>>>,
 }
 
 impl Staging {
-    /// Stages `states`, merging and deduplicating per series and window; a
-    /// state of a window `ingestion` already closed is late. A view's group
-    /// starts at the oldest window of its first states. Counts each state's
-    /// outcome in `metrics`.
+    /// Stages `states`, merging and deduplicating per series and window. A
+    /// state of a committed window still kept that is no duplicate is
+    /// returned, by window, to merge into it; one of a window closed and
+    /// not kept (past retention, or never stored) is late. A view's group
+    /// starts at the oldest window of its first states, and each group
+    /// with staged windows is to close through its newest. Counts each
+    /// state's outcome in `metrics`.
     pub fn stage(
         &mut self,
         states: Vec<ArrivedState>,
         ingestion: &mut Ingestion,
-        now_ms: i64,
         metrics: &Metrics,
-    ) -> CollectorStateIngestReport {
+    ) -> (
+        CollectorStateIngestReport,
+        BTreeMap<ClosedWindow, Vec<Staged>>,
+    ) {
         let mut report = CollectorStateIngestReport::default();
+        let mut late: BTreeMap<ClosedWindow, Vec<Staged>> = BTreeMap::new();
         let mut oldest: BTreeMap<usize, i64> = BTreeMap::new();
         for state in &states {
             let end = oldest.entry(state.group).or_insert(state.end_ms);
             *end = (*end).min(state.end_ms);
         }
         for (group, end_ms) in oldest {
-            ingestion.start_collector_group(group, end_ms, now_ms);
+            ingestion.start_collector_group(group, end_ms);
         }
+        // Committed windows no longer kept take no more states.
+        let kept_after = ingestion.kept_after_ms();
+        self.committed
+            .retain(|&(group, end), _| kept_after[group].is_none_or(|kept_after| end > kept_after));
+        let mut newest: BTreeMap<usize, i64> = BTreeMap::new();
         for arrived in states {
             let view = arrived.node_id;
+            let key = (arrived.group, arrived.end_ms);
             if ingestion
                 .closed_through(arrived.group)
                 .is_some_and(|through| arrived.end_ms <= through)
             {
-                report.late_dropped += 1;
+                let Some(series) = self.committed.get_mut(&key) else {
+                    report.late_dropped += 1;
+                    metrics
+                        .collector_states
+                        .outcome(view, outcome::LATE_DROPPED, 1);
+                    continue;
+                };
+                let hashes = series.entry(arrived.series.id).or_default();
+                if hashes.contains(&arrived.hash) {
+                    report.duplicate += 1;
+                    metrics
+                        .collector_states
+                        .outcome(view, outcome::DUPLICATE, 1);
+                    continue;
+                }
+                hashes.push(arrived.hash);
+                report.late_merged += 1;
                 metrics
                     .collector_states
-                    .outcome(view, outcome::LATE_DROPPED, 1);
+                    .outcome(view, outcome::LATE_MERGED, 1);
+                let window = ClosedWindow {
+                    group: arrived.group,
+                    end_ms: arrived.end_ms,
+                };
+                late.entry(window).or_default().push(Staged {
+                    series: arrived.series,
+                    state: arrived.state,
+                    hashes: vec![arrived.hash],
+                });
                 continue;
             }
-            let window = self
-                .windows
-                .entry((arrived.group, arrived.end_ms))
-                .or_default();
+            let newest = newest.entry(arrived.group).or_insert(arrived.end_ms);
+            *newest = (*newest).max(arrived.end_ms);
+            let window = self.windows.entry(key).or_default();
             let Some(staged) = window.get_mut(&arrived.series.id) else {
                 window.insert(
                     arrived.series.id,
@@ -519,15 +554,32 @@ impl Staging {
                 }
             }
         }
-        report
+        for (group, end_ms) in newest {
+            ingestion.collector_arrived(group, end_ms);
+        }
+        (report, late)
     }
 
-    /// The states staged for `window`, removed; empty when none is.
+    /// The states staged for `window`, removed, for it to commit; empty
+    /// when none is (it is then not stored). Their hashes are kept while
+    /// the window is, so a repeat is a duplicate.
     pub fn take(&mut self, window: ClosedWindow) -> Vec<Staged> {
-        self.windows
-            .remove(&(window.group, window.end_ms))
+        let key = (window.group, window.end_ms);
+        let staged: Vec<Staged> = self
+            .windows
+            .remove(&key)
             .map(|series| series.into_values().collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if !staged.is_empty() {
+            let hashes = self.committed.entry(key).or_default();
+            for state in &staged {
+                hashes
+                    .entry(state.series.id)
+                    .or_default()
+                    .extend(&state.hashes);
+            }
+        }
+        staged
     }
 
     /// Drops the states staged for windows of `group` ending at or before
@@ -561,15 +613,13 @@ mod tests {
     use crate::ingestion::IngestionOptions;
 
     /// The ingestion of a one-chain plan whose chain a collector builds,
-    /// committed `grace_ms` after each window's end, and the chain's
-    /// window width.
-    fn ingestion(grace_ms: u64) -> (Ingestion, i64) {
+    /// and the chain's window width.
+    fn ingestion() -> (Ingestion, i64) {
         let plan = one_query_plan("sum_over_time(data[1m])", false);
         let views = plan.materialized_views().unwrap();
         let chain = views[0].node_id;
         let collector = CollectorViewOptions {
             views: BTreeSet::from([chain]),
-            commit_grace_ms: grace_ms,
         };
         let (ingestion, precompute) = Ingestion::new(
             &plan.dag,
@@ -619,7 +669,6 @@ mod tests {
         let chain = views[0].node_id;
         let options = CollectorViewOptions {
             views: BTreeSet::from([chain]),
-            commit_grace_ms: 0,
         };
         let (ingestion, precompute) = Ingestion::new(
             &plan.dag,
@@ -705,40 +754,66 @@ mod tests {
         }
     }
 
-    /// A view's first states being of a window still open by the clock, an
-    /// earlier window still open is not taken as closed: its state arriving
-    /// later is staged, not dropped as late. Windows close once the clock
-    /// passes their end by the grace; a state of a closed window is late.
+    /// A request's windows close through its newest when it ends, in any
+    /// order within it. A later state of a committed window is merged into
+    /// it (returned to merge) unless it repeats one seen; a state of a
+    /// window closed without states is late.
     #[test]
-    fn windows_open_by_the_clock_take_states_in_any_order() {
-        let grace_ms = 8_000;
-        let (mut ingestion, width) = ingestion(grace_ms as u64);
+    fn windows_close_through_the_newest_staged_and_later_states_merge() {
+        let (mut ingestion, width) = ingestion();
         let metrics = Metrics::new(&[]);
         let mut staging = Staging::default();
-        // Windows ending at `earlier` and `newest`; at `now` the clock has
-        // not passed `earlier` by the grace yet.
         let earlier = 100 * width;
         let newest = earlier + width;
-        let now = earlier + grace_ms / 2;
-        // The newest window first, then the earlier one.
-        let first = staging.stage(vec![state(0, newest, 1)], &mut ingestion, now, &metrics);
-        assert_eq!(first.staged, 1);
-        let second = staging.stage(vec![state(0, earlier, 2)], &mut ingestion, now, &metrics);
-        assert_eq!((second.staged, second.late_dropped), (1, 0));
-        // The clock passes the earlier window's end by the grace.
-        let closed = ingestion.close_windows_at(earlier + grace_ms);
-        assert_eq!(closed.last().map(|w| w.end_ms), Some(earlier));
-        assert_eq!(staging.take(*closed.last().unwrap()).len(), 1);
-        let late = staging.stage(vec![state(0, earlier, 3)], &mut ingestion, now, &metrics);
-        assert_eq!(late.late_dropped, 1);
-        let now = newest;
-        // Repeats and partials of the open window.
-        let report = staging.stage(
-            vec![state(0, now, 1), state(0, now, 4), state(0, now, 1)],
+        // The newest window first, then the earlier one, and a partial and
+        // a repeat of the newest.
+        let (report, late) = staging.stage(
+            vec![
+                state(0, newest, 1),
+                state(0, earlier, 2),
+                state(0, newest, 4),
+                state(0, newest, 1),
+            ],
             &mut ingestion,
-            now,
             &metrics,
         );
-        assert_eq!((report.duplicate, report.merged), (2, 1));
+        assert_eq!((report.staged, report.merged, report.duplicate), (2, 1, 1));
+        assert!(late.is_empty());
+        let closed = ingestion.close();
+        assert_eq!(
+            closed.iter().map(|w| w.end_ms).collect::<Vec<_>>(),
+            [earlier, newest]
+        );
+        for window in &closed {
+            assert_eq!(staging.take(*window).len(), 1);
+        }
+        // Later states of the committed windows: new ones merge, repeats
+        // (of a state committed, or merged later) are duplicates.
+        let (report, late) = staging.stage(
+            vec![
+                state(0, earlier, 3),
+                state(0, earlier, 3),
+                state(0, earlier, 2),
+                state(0, newest, 4),
+            ],
+            &mut ingestion,
+            &metrics,
+        );
+        assert_eq!((report.late_merged, report.duplicate), (1, 3));
+        let windows: Vec<i64> = late.keys().map(|w| w.end_ms).collect();
+        assert_eq!(windows, [earlier]);
+        // A request two windows on: the window between closes with no
+        // state, and a state of it coming later is late.
+        let latest = newest + 2 * width;
+        staging.stage(vec![state(0, latest, 5)], &mut ingestion, &metrics);
+        let closed = ingestion.close();
+        assert_eq!(closed.len(), 2);
+        for window in &closed {
+            staging.take(*window);
+        }
+        let (report, late) =
+            staging.stage(vec![state(0, newest + width, 6)], &mut ingestion, &metrics);
+        assert_eq!(report.late_dropped, 1);
+        assert!(late.is_empty());
     }
 }
