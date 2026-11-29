@@ -1879,6 +1879,8 @@ fn serve_precompute(
                     states,
                     closed_at,
                 }) => {
+                    closed_through[window.group] =
+                        closed_through[window.group].max(Some(window.end_ms));
                     let rows = options.collector.rows(window, states);
                     tasks.collector_window(window, rows, closed_at)
                 }
@@ -2049,7 +2051,9 @@ fn merge_late(
         states,
         samples,
     } = pending;
-    // A collector view's late states are its rows' change.
+    // A collector view's late states are its rows' change; its window
+    // closed without states (they came after a later window's) is stored
+    // with them.
     let rows = if states.is_empty() {
         Ok(Vec::new())
     } else {
@@ -2059,10 +2063,16 @@ fn merge_late(
             Err(error) => Err(asap_executor::Error::Invalid(error)),
         }
     };
-    let merged =
-        rows.and_then(|rows| {
-            precompute.merge_late(window, Arc::new(raw_data), rows, views, false, closed_through)
-        });
+    let merged = rows.and_then(|rows| {
+        precompute.merge_late(
+            window,
+            Arc::new(raw_data),
+            rows,
+            views,
+            options.collector.builds(window.group),
+            closed_through,
+        )
+    });
     let mut stats = shared.stats.lock().unwrap_or_else(|e| e.into_inner());
     match merged {
         Ok(changed) => {
