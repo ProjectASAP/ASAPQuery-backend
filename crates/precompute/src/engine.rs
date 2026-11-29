@@ -2036,6 +2036,7 @@ type ToPersist = (
 /// it, and queues the changed windows to be written again. Samples whose
 /// window is no longer stored, or whose merge fails, are dropped and
 /// counted.
+#[allow(clippy::too_many_arguments)]
 fn merge_late(
     precompute: &Precompute,
     window: ClosedWindow,
