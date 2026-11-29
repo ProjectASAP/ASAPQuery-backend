@@ -846,6 +846,17 @@ pub(crate) struct Routing {
     kept_after_ms: Vec<Option<i64>>,
 }
 
+/// How one metric's samples are routed, looked up once per batch.
+struct MetricRoute<'a> {
+    metric: Arc<str>,
+    /// Some `Scan` reads it.
+    routed: bool,
+    late_through: Option<i64>,
+    /// Its first sample of the batch was reported.
+    seen: bool,
+    committed: &'a [CommittedWindows],
+}
+
 /// A refresh group's closed windows, as the ingest shards route by them.
 #[derive(Debug, Clone)]
 struct CommittedWindows {
@@ -889,25 +900,37 @@ impl Routing {
         };
         // Samples of one metric usually come together: the last metric is
         // checked by pointer first.
-        let mut metrics: Vec<(Arc<str>, bool, Option<i64>, bool, &[CommittedWindows])> = Vec::new();
+        let mut metrics: Vec<MetricRoute<'_>> = Vec::new();
         let mut last: Option<usize> = None;
         for sample in samples {
             let metric = &sample.labels.metric;
             let known = last
-                .filter(|&i| Arc::ptr_eq(&metrics[i].0, metric))
-                .or_else(|| metrics.iter().position(|(m, ..)| m == metric));
+                .filter(|&i| Arc::ptr_eq(&metrics[i].metric, metric))
+                .or_else(|| metrics.iter().position(|m| m.metric == *metric));
             let index = match known {
                 Some(index) => index,
                 None => {
                     let routed = self.scanned_metrics.contains(&**metric);
                     let late_through = self.late_through.get(&**metric).copied().flatten();
                     let committed = self.committed.get(&**metric).map_or(&[][..], Vec::as_slice);
-                    metrics.push((metric.clone(), routed, late_through, false, committed));
+                    metrics.push(MetricRoute {
+                        metric: metric.clone(),
+                        routed,
+                        late_through,
+                        seen: false,
+                        committed,
+                    });
                     metrics.len() - 1
                 }
             };
             last = Some(index);
-            let (_, is_routed, late_through, seen, committed) = &mut metrics[index];
+            let MetricRoute {
+                routed: is_routed,
+                late_through,
+                seen,
+                committed,
+                ..
+            } = &mut metrics[index];
             if !*is_routed {
                 routed.stats.samples_unrouted += 1;
                 continue;

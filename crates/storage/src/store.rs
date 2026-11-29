@@ -1575,6 +1575,10 @@ enum ResultState<E> {
 /// One query-time result and the condition its waiters wait on.
 type QueryTimeEntry<E> = Arc<(Mutex<ResultState<E>>, Condvar)>;
 
+/// The query-time results by `(T, node)`, each with the revision of the
+/// views it was computed from.
+type QueryTimeEntries<E> = BTreeMap<(i64, PhysicalASAPNodeId), (u64, QueryTimeEntry<E>)>;
+
 /// The materialized view store's query-time partition: the output of each
 /// query-time `OneEvaluation` node at one evaluation time `T`, shared by
 /// every query run at `T` that reads it, keyed by `(T, node)`. Query
@@ -1589,8 +1593,7 @@ type QueryTimeEntry<E> = Arc<(Mutex<ResultState<E>>, Condvar)>;
 /// from views late samples revised since ([`ViewStore::changed_since`]) is
 /// computed again.
 pub struct QueryTimeResults<E> {
-    /// Each result, with the revision of the views it was computed from.
-    entries: Mutex<BTreeMap<(i64, PhysicalASAPNodeId), (u64, QueryTimeEntry<E>)>>,
+    entries: Mutex<QueryTimeEntries<E>>,
     retention_ms: i64,
     max_bytes: usize,
     bytes: AtomicU64,
@@ -1691,11 +1694,7 @@ impl<E: Clone> QueryTimeResults<E> {
     /// Drops the results more than the retention behind `watermark_ms`,
     /// then the oldest while more than `max_bytes` are held; never one
     /// being computed (its computer finds it gone and does not count it).
-    fn drop_old(
-        &self,
-        entries: &mut BTreeMap<(i64, PhysicalASAPNodeId), (u64, QueryTimeEntry<E>)>,
-        watermark_ms: i64,
-    ) {
+    fn drop_old(&self, entries: &mut QueryTimeEntries<E>, watermark_ms: i64) {
         let oldest_kept_ms = watermark_ms.saturating_sub(self.retention_ms);
         let keys: Vec<(i64, PhysicalASAPNodeId)> = entries.keys().copied().collect();
         for key in keys {
