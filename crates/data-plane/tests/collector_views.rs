@@ -531,6 +531,37 @@ async fn a_window_answers_once_its_request_returns() {
     assert_eq!(answer, expected);
 }
 
+/// Two collectors, the second lagging more than a window behind: the first
+/// sends every window but one, `(E − W, E]`, three windows before the
+/// newest; the second's states of that window come after the later windows
+/// committed. The window is stored behind the newest, the wider level
+/// built from it is computed again, and the answer equals one data plane's
+/// that got every state on time: no window is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_whose_first_states_come_after_a_later_windows_is_stored() {
+    let (plan, node, width_ms, alpha) = plan_for(&common::inputs(false));
+    let time_ms = query_time_ms();
+    let expected = built_here(&plan, time_ms).await;
+
+    let (app, state) = collector_data_plane(&plan, node);
+    let lagging_end = time_ms - 3 * width_ms;
+    let (lagging, on_time): (Vec<State>, Vec<State>) = states(alpha, width_ms, time_ms)
+        .into_iter()
+        .partition(|s| s.end_ms == lagging_end);
+    assert_eq!(post(&app, body(&plan, node, width_ms, &on_time)).await, 0);
+    let (status, _, _) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
+    assert_ne!(status, StatusCode::OK, "a window is missing");
+    assert_eq!(post(&app, body(&plan, node, width_ms, &lagging)).await, 0);
+    let line = |outcome: &str| {
+        format!("asap_collector_states_total{{view=\"{node}\",outcome=\"{outcome}\"}}")
+    };
+    assert_eq!(metric(&state, &line("late_merged")), lagging.len() as f64);
+    assert_eq!(metric(&state, &line("late_dropped")), 0.0);
+    let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, expected);
+}
+
 /// States failing a check are rejected with their reason and reported as
 /// rejected points: another plan's, an unknown view's, another key's (θ),
 /// a window not on the view's grid, and bytes that are not the view's
