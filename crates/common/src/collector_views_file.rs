@@ -17,8 +17,6 @@ pub struct CollectorViewsFile {
     pub planner_wire_version: u32,
     /// `PhysicalASAPDAG::plan_id()` of the installed plan.
     pub plan_id: String,
-    /// How long after its end a collector view's window is committed.
-    pub commit_grace_ms: u64,
     /// Per metric a `Scan` of the plan reads: whether the backend still
     /// reads its raw samples (a `Scan` of it feeds a node off the
     /// collector, or runs at query time).
