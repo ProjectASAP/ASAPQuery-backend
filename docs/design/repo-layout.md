@@ -304,7 +304,10 @@ measurements `internal-metrics` keeps, so `internal-metrics` stays a leaf.
   (default 15 s), a producer's barrier, or the idle watermark (decision 5),
   whichever is latest; it never goes back. It moves only
   behind a flush that every shard has run, and a shard with nothing queued
-  answers the flush at once, so an idle shard does not hold it. A refresh
+  answers the flush at once, so an idle shard does not hold it. A shard
+  that answered a flush routes no more samples until it has the routing
+  of that pass, so a sample is never routed by the windows open before a
+  pass closed one. A refresh
   group's window `(e − W, e]` closes when the watermark reaches `e`; a
   window with no sample is refreshed too, and stored empty.
 - **Future samples.** A sample more than `--max-future-ms` (default 5 min)
@@ -318,7 +321,13 @@ measurements `internal-metrics` keeps, so `internal-metrics` stays a leaf.
   the groups that read those views), replaces the window in the view
   store and in its file, and makes the cached query results that read it
   stale. The window then holds what it would have held had the samples
-  come on time. A sample beyond retention, with no window still to close
+  come on time. A group whose states depend on the order of their
+  samples (counters for `rate`/`increase`, `irate`) is not merged: it
+  keeps its raw samples for its views' retention, and its window is
+  computed again from them, late samples included, replacing the stored
+  one (and the windows built from it are computed again). KLL sketches
+  (within their error bound) and floating-point sums (in their last bits)
+  are merged. A sample beyond retention, with no window still to close
   and no query-time `Scan`'s look-back to take it, is dropped
   (`samples_dropped_late`). One a query-time `Scan` still reads is also
   stored as raw data.
