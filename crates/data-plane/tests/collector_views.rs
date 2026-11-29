@@ -523,15 +523,7 @@ async fn a_window_answers_once_its_request_returns() {
     let time_ms = now - now.rem_euclid(10_000);
     let expected = built_here(&plan, time_ms).await;
 
-    let options = EngineOptions {
-        precompute_mode: PrecomputeMode::Push,
-        collector: CollectorViewOptions {
-            views: BTreeSet::from([node]),
-            ..CollectorViewOptions::default()
-        },
-        ..no_forward(0)
-    };
-    let (app, _state) = data_plane(&plan, options);
+    let (app, _state) = collector_data_plane(&plan, node);
     let states = states(alpha, width_ms, time_ms);
     assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;

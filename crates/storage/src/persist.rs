@@ -1988,8 +1988,7 @@ mod tests {
             &index[&1][0]
                 .1
                 .read(second.schema(), ViewRead::Mmap)
-                .unwrap()
-                .0,
+                .unwrap(),
             "revision 1",
         );
 
