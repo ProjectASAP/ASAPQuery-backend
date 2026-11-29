@@ -604,12 +604,14 @@ no commit grace (states arrive within a second of the window's end).
   request with every state would give.
 - **No states.** A window with no state is not stored; a query that reads
   it gets `NotReady` and is forwarded to the fallback (decision 20).
-- **Order.** A view's windows commit in window order. A window that gets
-  its first states after a later window of its view was committed is
-  behind the view's committed windows and is not stored: its states are
-  dropped and counted (`late_dropped`), as are states of a window past
-  the view's retention. A histogram of arrival delay (`end` to arrival)
-  per view shows how late states come.
+- **Order.** A window that gets its first states after a later window of
+  its view was committed (a collector lagging more than a window behind
+  another) is stored behind the newest, within the view's retention, and
+  the windows of the groups reading the view that cover it are computed
+  again from the views as they then stand (`late_merged`). States of a
+  window past the view's retention are dropped and counted
+  (`late_dropped`). A histogram of arrival delay (`end` to arrival) per
+  view shows how late states come.
 
 A group of views that reads a collector view closes a window only behind
 every group it reads; a view started by no metric starts with the collector
