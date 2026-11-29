@@ -29,7 +29,7 @@
 //! published ([`PublishedStore`]; raw data by the ingest coordinator), so
 //! a run never sees a change and never blocks one.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -45,7 +45,7 @@ use asap_executor::planner::plan::materialized_view::MaterializedView;
 use asap_executor::planner::plan::physical_asap_dag::PhysicalASAPNodeId;
 use asap_executor::runtime::{OutputStream, RunContext};
 use asap_executor::sources::{DataStore, MaterializedViewRequest, RawDataRequest};
-use asap_executor::values::{Batch, BatchColumn, SchemaRef};
+use asap_executor::values::{Batch, BatchColumn, SchemaRef, Value};
 use asap_executor::Error;
 use futures::{stream, StreamExt};
 use internal_metrics::{PhaseStats, Timer};
@@ -270,6 +270,11 @@ impl RawData {
                 .map(|metric| (metric.clone(), MetricPanes::default()))
                 .collect(),
         }
+    }
+
+    /// The same metrics, in the same panes, with no sample.
+    pub fn emptied(&self) -> Self {
+        Self::for_metrics(self.by_metric.keys(), self.pane_width_ms)
     }
 
     /// Whether some `Scan` reads `metric`.
@@ -991,7 +996,18 @@ pub struct ViewStore {
     /// Where the producer's stream starts, when declared: no view has data
     /// before it, so a view with no window yet reads as empty there.
     stream_start_ms: Option<i64>,
+    /// How many windows late samples revised ([`Self::merge_late`]).
+    revision: u64,
+    /// Each revision of the newest [`REVISIONS_KEPT`]: the end of the
+    /// window it changed, oldest first. A result cached from this store
+    /// names the revision it read; it is stale once a window it read
+    /// changed after that ([`Self::changed_since`]).
+    revisions: Arc<VecDeque<(u64, i64)>>,
 }
+
+/// How many revisions [`ViewStore`] remembers the window of: a result
+/// cached before the oldest of them is taken as stale.
+const REVISIONS_KEPT: usize = 4096;
 
 impl ViewStore {
     /// Declares where the producer's stream starts (see `stream_start_ms`).
@@ -1086,6 +1102,7 @@ impl ViewStore {
             key: WindowKey {
                 view: view.node_id,
                 end_ms: time_range_ms.1,
+                revision: location.revision(),
             },
             schema,
             bytes: 0,
@@ -1158,10 +1175,26 @@ impl ViewStore {
             .unwrap_or_else(|| {
                 Arc::new(asap_executor::planner::ir::schema::Schema::new(Vec::new()))
             });
+        let slot = self.committed_slot(view.node_id, time_range_ms.1, 0, schema, batches)?;
+        self.push(view, time_range_ms, slot);
+        Ok(())
+    }
+
+    /// A committed window's slot of `view` ending `end_ms`, at `revision`:
+    /// its batches (keyed into the view's shared texts) in memory until
+    /// written.
+    fn committed_slot(
+        &mut self,
+        view: PhysicalASAPNodeId,
+        end_ms: i64,
+        revision: u64,
+        schema: SchemaRef,
+        batches: Vec<Batch>,
+    ) -> Result<WindowSlot, Error> {
         let batches = batches
             .into_iter()
             .enumerate()
-            .map(|(part, batch)| self.share_texts(view.node_id, part, batch))
+            .map(|(part, batch)| self.share_texts(view, part, batch))
             .collect::<Result<Vec<_>, Error>>()?;
         let bytes = batches.iter().map(window_batch_bytes).sum::<usize>() as u64;
         let batches = Arc::new(batches);
@@ -1172,18 +1205,90 @@ impl ViewStore {
             }
             None => SlotState::Pinned(batches),
         };
-        let slot = WindowSlot {
+        Ok(WindowSlot {
             key: WindowKey {
-                view: view.node_id,
-                end_ms: time_range_ms.1,
+                view,
+                end_ms,
+                revision,
             },
             schema,
             bytes,
             state: Mutex::new((state, false)),
             tier: self.tier.clone(),
+        })
+    }
+
+    /// The revision of `view`'s stored window ending `end_ms` (0 until late
+    /// samples revise it); `None` when it is not stored.
+    pub fn window_revision(&self, view: PhysicalASAPNodeId, end_ms: i64) -> Option<u64> {
+        self.slot(view, end_ms).map(|slot| slot.key.revision)
+    }
+
+    /// Merges `late`, the rows of `view`'s window ending `end_ms` computed
+    /// from late samples alone, into the stored window: a row whose plain
+    /// columns equal a stored row's merges its states into that row's
+    /// (each kernel's `merge_with`), any other row is added. The window is
+    /// replaced by the merged rows at `revision` (in memory until written
+    /// again, as a committed window), and a result cached from an earlier
+    /// revision that read it is stale ([`Self::changed_since`]). Returns
+    /// the merged rows, to write; `None` when the window is not stored
+    /// (past the view's retention, skipped or failed), so `late` is lost.
+    /// `late` holds at least one batch.
+    pub fn merge_late(
+        &mut self,
+        view: PhysicalASAPNodeId,
+        end_ms: i64,
+        revision: u64,
+        late: Vec<Batch>,
+    ) -> Result<Option<Vec<Batch>>, Error> {
+        let Some(old) = self.slot(view, end_ms) else {
+            return Ok(None);
         };
-        self.push(view, time_range_ms, slot);
-        Ok(())
+        let stored = old.batches()?;
+        let schema = late
+            .first()
+            .ok_or_else(|| Error::Invalid("no late rows to merge".into()))?
+            .schema()
+            .clone();
+        let rows = merged_rows(stored.iter().chain(&late))?;
+        let merged = if rows.is_empty() {
+            Vec::new()
+        } else {
+            vec![Batch::try_new(schema.clone(), rows)?]
+        };
+        let slot = Arc::new(self.committed_slot(view, end_ms, revision, schema, merged.clone())?);
+        let rows = self.by_view.get_mut(&view).expect("the window is stored");
+        let at = rows.partition_point(|window| window.time_range_ms.1 < end_ms);
+        rows[at].slot = slot;
+        old.left_store();
+        self.revision += 1;
+        let revisions = Arc::make_mut(&mut self.revisions);
+        if revisions.len() == REVISIONS_KEPT {
+            revisions.pop_front();
+        }
+        revisions.push_back((self.revision, end_ms));
+        Ok(Some(merged))
+    }
+
+    /// How many windows late samples revised so far.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether a window ending at or before `time_ms` was revised after
+    /// `revision` (true when that is older than the revisions remembered):
+    /// a result at `time_ms` computed from `revision` may then be stale.
+    pub fn changed_since(&self, revision: u64, time_ms: i64) -> bool {
+        if revision >= self.revision {
+            return false;
+        }
+        match self.revisions.front() {
+            Some(&(oldest, _)) if oldest <= revision + 1 => self
+                .revisions
+                .iter()
+                .any(|&(changed, end)| changed > revision && end <= time_ms),
+            _ => true,
+        }
     }
 
     /// `batch`, part `part` of its window, with each text column keyed into
@@ -1359,6 +1464,38 @@ impl ViewStore {
     }
 }
 
+/// The rows of `batches`, one per distinct value of their plain columns:
+/// rows with equal plain columns are one row whose states are merged.
+fn merged_rows<'a>(batches: impl Iterator<Item = &'a Batch>) -> Result<Vec<Vec<Value>>, Error> {
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut row_of: HashMap<Vec<u8>, usize> = HashMap::new();
+    for batch in batches {
+        for row in batch.to_rows() {
+            let mut key = Vec::new();
+            for value in row.iter().filter(|v| !matches!(v, Value::Summary { .. })) {
+                key.extend(value.key()?);
+            }
+            let Some(&at) = row_of.get(&key) else {
+                row_of.insert(key, rows.len());
+                rows.push(row);
+                continue;
+            };
+            for (stored, late) in rows[at].iter_mut().zip(row) {
+                if let (Value::Summary { state, .. }, Value::Summary { state: other, .. }) =
+                    (stored, late)
+                {
+                    *state = Arc::from(
+                        state
+                            .merge_with(&*other)
+                            .map_err(|e| Error::Invalid(format!("merging a late state: {e}")))?,
+                    );
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
 /// A window batch's bytes apart from its shared texts: its own buffers and
 /// states ([`Batch::memory_bytes`]) less each text column's values array,
 /// which is shared and counted once by its owner: the view's
@@ -1448,9 +1585,12 @@ type QueryTimeEntry<E> = Arc<(Mutex<ResultState<E>>, Condvar)>;
 /// at a time the watermark has passed is kept (its inputs are complete);
 /// one at a later time is computed by each run that needs it. A result is
 /// kept while `T` is within `retention_ms` of the watermark, and the
-/// oldest are dropped while more than `max_bytes` are held.
+/// oldest are dropped while more than `max_bytes` are held. A result read
+/// from views late samples revised since ([`ViewStore::changed_since`]) is
+/// computed again.
 pub struct QueryTimeResults<E> {
-    entries: Mutex<BTreeMap<(i64, PhysicalASAPNodeId), QueryTimeEntry<E>>>,
+    /// Each result, with the revision of the views it was computed from.
+    entries: Mutex<BTreeMap<(i64, PhysicalASAPNodeId), (u64, QueryTimeEntry<E>)>>,
     retention_ms: i64,
     max_bytes: usize,
     bytes: AtomicU64,
@@ -1470,14 +1610,15 @@ impl<E: Clone> QueryTimeResults<E> {
         }
     }
 
-    /// `node`'s output at `time_ms`: stored, or computed now by `compute`
-    /// (once, however many runs ask at once, when `time_ms` is at or
-    /// before `watermark_ms`; by each run otherwise).
+    /// `node`'s output at `time_ms`, as of `views`: stored, or computed now
+    /// by `compute` (once, however many runs ask at once, when `time_ms` is
+    /// at or before `watermark_ms`; by each run otherwise).
     pub fn get_or_compute(
         &self,
         node: PhysicalASAPNodeId,
         time_ms: i64,
         watermark_ms: Option<i64>,
+        views: &ViewStore,
         compute: impl FnOnce() -> Result<Vec<Batch>, E>,
     ) -> Result<Arc<Vec<Batch>>, E> {
         if watermark_ms.is_none_or(|watermark| time_ms > watermark) {
@@ -1487,11 +1628,20 @@ impl<E: Clone> QueryTimeResults<E> {
         let (entry, computer) = {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             match entries.get(&(time_ms, node)) {
-                Some(entry) => (entry.clone(), false),
-                None => {
+                Some((revision, entry)) if !views.changed_since(*revision, time_ms) => {
+                    (entry.clone(), false)
+                }
+                stale => {
+                    if let Some((_, stale)) = stale {
+                        let bytes = match &*stale.0.lock().unwrap_or_else(|e| e.into_inner()) {
+                            ResultState::Done(_, bytes) => *bytes,
+                            _ => 0,
+                        };
+                        self.bytes.fetch_sub(bytes as u64, Ordering::Relaxed);
+                    }
                     let entry: QueryTimeEntry<E> =
                         Arc::new((Mutex::new(ResultState::Computing), Condvar::new()));
-                    entries.insert((time_ms, node), entry.clone());
+                    entries.insert((time_ms, node), (views.revision(), entry.clone()));
                     (entry, true)
                 }
             }
@@ -1514,7 +1664,7 @@ impl<E: Clone> QueryTimeResults<E> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let held = entries
             .get(&(time_ms, node))
-            .is_some_and(|held| Arc::ptr_eq(held, &entry));
+            .is_some_and(|(_, held)| Arc::ptr_eq(held, &entry));
         {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
             *state = match &result {
@@ -1543,7 +1693,7 @@ impl<E: Clone> QueryTimeResults<E> {
     /// being computed (its computer finds it gone and does not count it).
     fn drop_old(
         &self,
-        entries: &mut BTreeMap<(i64, PhysicalASAPNodeId), QueryTimeEntry<E>>,
+        entries: &mut BTreeMap<(i64, PhysicalASAPNodeId), (u64, QueryTimeEntry<E>)>,
         watermark_ms: i64,
     ) {
         let oldest_kept_ms = watermark_ms.saturating_sub(self.retention_ms);
@@ -1555,7 +1705,7 @@ impl<E: Clone> QueryTimeResults<E> {
                 break;
             }
             let bytes = {
-                let Ok(state) = entries[&key].0.try_lock() else {
+                let Ok(state) = entries[&key].1 .0.try_lock() else {
                     continue;
                 };
                 match &*state {
@@ -2093,23 +2243,37 @@ mod tests {
         let results = QueryTimeResults::<()>::new(10_000, usize::MAX);
         let ok = || Ok::<_, ()>(Vec::new());
         let watermark = Some(1_000);
-        results.get_or_compute(7, 1_000, watermark, ok).unwrap();
-        results.get_or_compute(7, 1_000, watermark, ok).unwrap();
+        results
+            .get_or_compute(7, 1_000, watermark, &ViewStore::default(), ok)
+            .unwrap();
+        results
+            .get_or_compute(7, 1_000, watermark, &ViewStore::default(), ok)
+            .unwrap();
         assert_eq!((results.computes(), results.hits()), (1, 1));
         // Past the watermark (a client's far-future time): not kept.
-        results.get_or_compute(7, 99_000, watermark, ok).unwrap();
-        results.get_or_compute(7, 99_000, watermark, ok).unwrap();
+        results
+            .get_or_compute(7, 99_000, watermark, &ViewStore::default(), ok)
+            .unwrap();
+        results
+            .get_or_compute(7, 99_000, watermark, &ViewStore::default(), ok)
+            .unwrap();
         assert_eq!((results.computes(), results.len()), (3, 1));
         assert!(results
-            .get_or_compute(8, 1_000, watermark, || Err(()))
+            .get_or_compute(8, 1_000, watermark, &ViewStore::default(), || Err(()))
             .is_err());
         assert_eq!(results.len(), 1);
-        results.get_or_compute(8, 1_000, watermark, ok).unwrap();
+        results
+            .get_or_compute(8, 1_000, watermark, &ViewStore::default(), ok)
+            .unwrap();
         assert_eq!(results.len(), 2);
         // Retention counts back from the watermark, not from client times.
-        results.get_or_compute(7, 11_000, Some(11_000), ok).unwrap();
+        results
+            .get_or_compute(7, 11_000, Some(11_000), &ViewStore::default(), ok)
+            .unwrap();
         assert_eq!(results.len(), 3);
-        results.get_or_compute(7, 11_001, Some(11_001), ok).unwrap();
+        results
+            .get_or_compute(7, 11_001, Some(11_001), &ViewStore::default(), ok)
+            .unwrap();
         assert_eq!(results.len(), 2);
         assert_eq!(results.bytes(), 0);
     }
@@ -2125,7 +2289,7 @@ mod tests {
             let computer = {
                 let results = results.clone();
                 std::thread::spawn(move || {
-                    results.get_or_compute(1, 0, Some(0), || {
+                    results.get_or_compute(1, 0, Some(0), &ViewStore::default(), || {
                         started.send(()).unwrap();
                         released.recv().unwrap();
                         if fails {
@@ -2140,7 +2304,9 @@ mod tests {
             let waiter = {
                 let results = results.clone();
                 std::thread::spawn(move || {
-                    results.get_or_compute(1, 0, Some(0), || panic!("the waiter computed"))
+                    results.get_or_compute(1, 0, Some(0), &ViewStore::default(), || {
+                        panic!("the waiter computed")
+                    })
                 })
             };
             // Let the waiter block on the entry before the result is set.

@@ -187,6 +187,84 @@ async fn wider_levels_and_covers_answer_after_one_pass_closes_every_window() {
     }
 }
 
+/// A late sample merges into the narrowest level's window and, through it,
+/// into the wider levels built from that window, even after the narrow
+/// window itself was dropped once its readers read it: series 0's sample
+/// 40 min before the end comes after every window closed, and the 1 h sum
+/// then answers as if it had come on time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_sample_reaches_the_wider_levels_built_from_its_window() {
+    const LATE_S: i64 = END_S - 2_400;
+    let plan = plan();
+    let options = EngineOptions {
+        precompute_threads: 4,
+        ..common::no_forward_options()
+    };
+    let state = Arc::new(
+        DataPlane::with_options(
+            serde_json::to_string(&plan).unwrap(),
+            "http://127.0.0.1:1".into(),
+            options,
+        )
+        .unwrap(),
+    );
+    let app = router(state.clone());
+    let write = |late: bool| {
+        let timeseries: Vec<TimeSeries> = (0..SERIES)
+            .map(|i| TimeSeries {
+                labels: [
+                    ("__name__", "data".to_string()),
+                    ("instance", format!("i{i}")),
+                    ("job", format!("job{}", i % 3)),
+                ]
+                .into_iter()
+                .map(|(name, value)| Label {
+                    name: name.into(),
+                    value,
+                })
+                .collect(),
+                samples: (1..=END_S / 15)
+                    .filter(|step| (i == 0 && step * 15 == LATE_S) == late)
+                    .map(|step| Sample {
+                        timestamp: step * 15_000,
+                        value: value(i, step * 15),
+                    })
+                    .collect(),
+            })
+            .filter(|series| !series.samples.is_empty())
+            .collect();
+        encode(&WriteRequest { timeseries })
+    };
+    let barrier = format!("/api/v1/precompute/watermark?time_ms={}", END_S * 1000);
+    assert_eq!(
+        post(&app, "/api/v1/write".into(), write(false)).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(post(&app, barrier.clone(), Vec::new()).await, StatusCode::OK);
+    assert_ne!(
+        common::per_job(&answer(&app, SUM, END_S).await.1),
+        expected(SUM, END_S)
+    );
+    assert_eq!(
+        post(&app, "/api/v1/write".into(), write(true)).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(post(&app, barrier, Vec::new()).await, StatusCode::OK);
+    let stats = state.engine.stats();
+    assert_eq!(stats.samples_dropped_late, 0, "{stats:?}");
+    for query in [SUM, MAX] {
+        for time_s in (END_S - 60..=END_S).step_by(15) {
+            let (status, body) = answer(&app, query, time_s).await;
+            assert_eq!(status, StatusCode::OK, "{query} at {time_s}: {body}");
+            assert_eq!(
+                common::per_job(&body),
+                expected(query, time_s),
+                "{query} at {time_s}"
+            );
+        }
+    }
+}
+
 /// Before a window has filled, a query answers from the samples there are,
 /// as PromQL does: the stream starts at 0, 20 minutes of samples arrive,
 /// and the 1 h sum and the 30 min max are exact at every 15 s step from the
