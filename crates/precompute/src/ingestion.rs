@@ -1478,7 +1478,16 @@ impl Precompute {
             }
             let recompute = run.recomputes || reads.iter().any(|c| c.recomputed);
             let late: Vec<(PhysicalASAPNodeId, Vec<Batch>)> = if recompute {
-                let outputs = self.run(group, end, raw_data.clone(), views.clone(), None)?;
+                // A reader whose run fails (a window it reads is gone) keeps
+                // its rows; the change already made stays.
+                let outputs = match self.run(group, end, raw_data.clone(), views.clone(), None) {
+                    Ok(outputs) => outputs,
+                    Err(error) if !source => {
+                        tracing::warn!(group, end, %error, "a window read from a late-changed window was not computed again");
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let Computed::Ran(rows) =
                     self.computed(group, (0..run.views.len()).collect(), outputs)
                 else {
