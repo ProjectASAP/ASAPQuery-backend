@@ -106,11 +106,11 @@ Scope:
 |---|---|---|
 | Capabilities | ASAPCollector-public (`asap_sketches --print-capabilities`) | Declares, in the planner's vocabulary, what the collector can run and how series are placed on its instances (§1) |
 | Collector view rule | `crates/control-plane` | Assigns nodes of the installed plan to the collector bottom-up against the capabilities and cuts the collector sub-DAG; the only copy of the rule |
-| Collector-views file | `CollectorViewsFile` in `crates/common` (the data plane reads it); written by `crates/control-plane` (`--emit-collector-views`) | The collector sub-DAG, its outputs, the plan id, which metrics the backend still reads raw, the commit grace |
+| Collector-views file | `CollectorViewsFile` in `crates/common` (the data plane reads it); written by `crates/control-plane` (`--emit-collector-views`) | The collector sub-DAG, its outputs, the plan id, which metrics the backend still reads raw |
 | `collector_views` processor | ASAPCollector-public | Config `planner_views: <path>`. Loads the file at start, runs the sub-DAG on the embedded executor (v1: each leaf view's per-series states), writes the view identity into metric metadata (`asap.plan_id`, `asap.node_id`, `asap.view_state_key`), exports summary points with `sketch.envelope` |
 | `raw_forward` processor | ASAPCollector-public | Config `planner_views: <path>`. Forwards raw samples to the backend, except metrics the file marks `backend_reads_raw: false` |
 | OTLP adapter | `crates/adapters/ingest/otlp` | Decodes Schema and Dictionary as for raw samples; a point with `sketch.envelope` becomes a `common::ViewStateBatch` record; never reads the sketch bytes |
-| Collector-state ingest | `crates/precompute` | Finds the view by `(plan_id, node_id)`, checks the key, stages, deduplicates and merges until commit, drops late states. The precompute skip of collector views is an engine option (`PrecomputeOptions::collector`), set from the file by the data plane's `--collector-views` |
+| Collector-state ingest | `crates/precompute` | Finds the view by `(plan_id, node_id)`, checks the key, stages, deduplicates and merges a request's states, commits their windows when the request ends, and merges later states into committed windows within retention (beyond it, drops them). The precompute skip of collector views is an engine option (`PrecomputeOptions::collector`), set from the file by the data plane's `--collector-views` |
 
 **Raw path.** The raw path stays (decision 3) for every metric the backend
 still reads raw: a metric is marked `backend_reads_raw: true` when a `Scan`
@@ -215,6 +215,8 @@ lists operator kinds and the limits that belong to one operator.
   reach one instance.
 - `window_close_delay_ms`: the longest time after a window's end before the
   collector emits it: the 5 s idle-close grace plus the 1 s timer period.
+  The backend commits a window when its states arrive (§6), so it does not
+  wait this long; the field stays the collector's declaration.
 
 The control plane reads the file with `--collector-capabilities <file>`
 and refuses a `capabilities_version` it does not know. It assigns nodes of
@@ -309,7 +311,6 @@ own serde:
 ```json
 {"planner_wire_version": 16,
  "plan_id": "<PhysicalASAPDAG::plan_id() of the installed plan>",
- "commit_grace_ms": 8000,
  "backend_reads_raw": {"data": true, "data_total": true},
  "outputs": [<node id>, ...],
  "dag": <PhysicalASAPDAG>}
@@ -319,11 +320,10 @@ own serde:
   to be a chain at the root: the backend ingests exactly these nodes'
   results, and nothing else in `dag` leaves the collector.
 - `backend_reads_raw` lists every metric a `Scan` of the plan reads.
-- `commit_grace_ms` is computed as in §6.
 
 The collector loads the file once at start (a plan change is a collector
 restart, decision 14). The data plane takes the same file with
-`--collector-views`: its `outputs` and `commit_grace_ms` become the
+`--collector-views`: its `outputs` become the
 precompute engine's collector-view option (the skip lives in the ingest
 engine, not in the data plane), and the engine refuses the file, at start and
 on each install, when its `plan_id` differs from the installed plan's. The
@@ -575,49 +575,45 @@ its states are then duplicates and are ignored, so no sample is ingested
 twice. States get 503 while the precompute backlog is full, as samples do
 once the queues fill.
 
-**Staging.** The view store appends a view's windows in order and each
-window once, so a collector view's window is committed once and whole. The engine
-stages states per `(view, window)` and commits through the precompute
-committer, the same path that commits a window it built (readers,
-`RefreshTaskGraph` ordering, persistence and the memory budget all apply).
+**Staging and commit.** The engine stages a request's states per
+`(view, window)` and, when the request ends, commits each window they
+touch through the precompute committer, the same path that commits a
+window it built (readers, `RefreshTaskGraph` ordering, persistence and the
+memory budget all apply). The request is answered once those windows are
+committed, so a window is queryable as soon as its first states arrive:
+no commit grace (states arrive within a second of the window's end).
 
-- **Duplicates.** Until commit, the engine keeps the set of 64-bit envelope
-  hashes seen per `(view, series, window)`. A state whose hash is in the set
-  is ignored and counted (`duplicate`). A set, not the last hash, so that a
-  retry of one partial state after another partial was merged is still
-  caught.
+- **Duplicates.** While a window is within its view's retention, committed
+  or not, the engine keeps the set of 64-bit envelope hashes seen per
+  `(view, series, window)`. A state whose hash is in the set is ignored and
+  counted (`duplicate`). A set, not the last hash, so that a retry of one
+  partial state after another partial was merged is still caught, and a
+  request sent twice merges nothing twice.
 - **Second states.** A state with a new hash for a `(view, series, window)`
   is merged into the staged one (sketch merge): a collector that restarted
   inside a window, or two collectors that each saw part of one series.
   States are full, not deltas, and each partial covers other samples.
-- **Commit time.** No raw samples of a collector view's metric need reach the
-  backend, so the raw watermark cannot close its windows. A window commits
-  when the ingest engine's clock (the clock of the idle wall-clock close
-  feature; a manual clock in tests) passes `end + commit_grace_ms`. Collector
-  windows do not trigger that feature's idle flush. With
-
-  `commit_grace_ms = window_close_delay_ms + export_interval_ms + clock_skew_allowance_ms`
-
-  from the capabilities (6 s today), the collector pipeline's export
-  interval (`--collector-export-interval-ms`, default 0: today's pipelines
-  export each processor message at once), and an allowance for clock skew
-  (default 2 s). Default: 8 s. The control plane writes it into the file;
-  each collector view's retention must exceed it.
-- **No states.** A window with no staged state at commit time is not
-  stored; a query that reads it gets `NotReady` and is forwarded to the
-  fallback (decision 20).
-- **Late states.** A state that arrives after its window committed is
-  dropped and counted (`late_dropped`), whatever its reason: an export
-  slower than the grace, or a collector clock behind the backend's by more
-  than the allowance. The window then answers without that series' state.
-  A histogram of arrival delay (`end` to arrival) per view shows when the
-  grace must grow. v1 has no late merge (decision 9).
+- **Later states of a committed window.** States that arrive in a later
+  request for a committed window (another series, another collector, or a
+  second partial of a series) take the late merge path of raw samples
+  (`docs/design/repo-layout.md`, Ingestion rules): within the view's
+  retention they are merged into the committed window, which is replaced
+  in the view store and in its file, the change is merged into the windows
+  of the groups reading the view, and cached query results that read it
+  become stale (`late_merged`). The window so converges to the state one
+  request with every state would give.
+- **No states.** A window with no state is not stored; a query that reads
+  it gets `NotReady` and is forwarded to the fallback (decision 20).
+- **Order.** A view's windows commit in window order. A window that gets
+  its first states after a later window of its view was committed is
+  behind the view's committed windows and is not stored: its states are
+  dropped and counted (`late_dropped`), as are states of a window past
+  the view's retention. A histogram of arrival delay (`end` to arrival)
+  per view shows how late states come.
 
 A group of views that reads a collector view closes a window only behind
 every group it reads; a view started by no metric starts with the collector
 view, and one started earlier skips to the collector view's first window.
-Windows skipped as past the view's retention are counted as `expired`, not
-`late_dropped`.
 
 **Envelope hash and implementation.** The envelope hash depends on which
 implementation produced the state: the executor shrinks sealed states, so an
@@ -730,6 +726,7 @@ pub struct CollectorStateIngestReport {
     pub staged: u64,
     pub duplicate: u64,
     pub merged: u64,
+    pub late_merged: u64,
     pub late_dropped: u64,
     /// By reason: `other_plan`, `unknown_view`, `key_mismatch`, `name`,
     /// `window`, `decode`, `merge`.
@@ -753,7 +750,6 @@ pub struct CollectorViewsFile {
     pub planner_wire_version: u32,
     /// `PhysicalASAPDAG::plan_id()` of the installed plan.
     pub plan_id: String,
-    pub commit_grace_ms: u64,
     /// Per metric a `Scan` reads: whether a node off the collector, or a
     /// query-time `Scan`, still reads its raw samples.
     pub backend_reads_raw: BTreeMap<String, bool>,
@@ -869,26 +865,19 @@ pub enum NotOnCollector {
     OutputNotAView,
 }
 
-/// The collector pipeline's export interval and the clock-skew allowance,
-/// the two terms of `commit_grace_ms` that the collector's capabilities do
-/// not give. Default 0 and 2 000.
-pub struct CommitGrace { pub export_interval_ms: u64, pub clock_skew_allowance_ms: u64 }
-
 /// The installed plan's collector sub-DAG and why each other node is not on
 /// it. An error when the plan's views do not derive or the cut does not
 /// stand as a DAG.
 pub fn collector_sub_dag(
     plan: &InstallablePlan,
     capabilities: &CollectorCapabilities,
-    grace: CommitGrace,
 ) -> Result<(CollectorViewsFile, Vec<(PhysicalASAPNodeId, NotOnCollector)>), InstallablePlanError>;
 ```
 
 `DeploymentCapabilities`, `SupportedSummary`, `OperatorKind` and
 `CompareOpKind` are the planner's types, unchanged. CLI:
 `control_plane --plan <plan.json> --collector-capabilities
-<capabilities.json> [--collector-export-interval-ms <ms>]
-[--collector-clock-skew-allowance-ms <ms>] --emit-collector-views <collector-views.json>`; the data plane takes
+<capabilities.json> --emit-collector-views <collector-views.json>`; the data plane takes
 `--collector-views <collector-views.json>`.
 
 ## Worked example: q01
@@ -914,7 +903,7 @@ too and `data` stays raw. The sub-DAG in `collector-views.json` (schemas
 shortened to their field names; the file carries them in full):
 
 ```json
-{"planner_wire_version": 16, "plan_id": "…", "commit_grace_ms": 8000,
+{"planner_wire_version": 16, "plan_id": "…",
  "backend_reads_raw": {"data": true, "data_total": true},
  "outputs": [1],
  "dag": {
@@ -1046,8 +1035,8 @@ Backend:
 3. `ViewStateBatch` in `common`, `InstalledPrecompute::ingest_collector_states` and `CollectorStateIngestReport` in `precompute`; the
    `otlp` adapter's Record branch and the resource-attribute convention in
    its label function (raw path included); lookup by `(plan_id, node_id)`
-   and key check, staging, the hash set, merge before commit, commit at
-   grace, late drop. Test data: real ASAPv1 records the collector emits
+   and key check, staging, the hash set, merge before commit, commit on
+   arrival, late merge within retention. Test data: real ASAPv1 records the collector emits
    (captured OTLP bodies, checked in with the collector commit that wrote
    them), for each of the six sketch types, including two views over one
    metric, one key that differs from the node's (other θ), one state of
@@ -1056,7 +1045,7 @@ Backend:
 4. The control plane's bottom-up rule with `--collector-capabilities`
    (the four conditions, the cut, the view check on outputs),
    `--emit-collector-views` (sub-DAG, `outputs`, `plan_id`,
-   `backend_reads_raw`, `commit_grace_ms`); the data plane's
+   `backend_reads_raw`); the data plane's
    `--collector-views` with the plan-id check; precompute skips the
    collector sub-DAG. Tests: the benchmark plan gives exactly `outputs =
    [n1]` and marks both metrics raw; a q01-only plan marks `data` `false`; a
@@ -1104,10 +1093,7 @@ Collector (ASAPCollector-public):
     executor as a public API, so the collector and the backend share it.
 
 **Future work.** Partial aggregation (collector partial states of a
-non-local mergeable aggregate, merged by a backend `SummaryMerge`). Late merge into a committed window (a store `replace`, a
-view-file rewrite and result-cache invalidation), only if step 5 or
-production shows a late rate worth it, measured by `late_dropped` and the
-arrival-delay histogram. Cost-based choice of collector views. The OTAP Arrow adapter.
+non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based choice of collector views. The OTAP Arrow adapter.
 
 ## Decisions
 
@@ -1141,8 +1127,9 @@ arrival-delay histogram. Cost-based choice of collector views. The OTAP Arrow ad
 8. **The collector declares its capabilities** (`--print-capabilities`);
    the control plane's rule reads them. The rule exists once, in the control
    plane; the collector checks only that it can execute the sub-DAG.
-9. **No late merge in v1.** A state after commit is dropped and counted.
-   The store's put-once contract is unchanged.
+9. **Late merge within retention.** A state after its window committed is
+   merged into it while the window is within its view's retention, as a
+   late raw sample is; beyond it, it is dropped and counted.
 10. **Raw forwarding follows the readers.** The file lists, per metric,
     whether the backend still reads it raw; the collector drops raw
     samples to the backend for metrics marked `false`.
@@ -1202,9 +1189,11 @@ arrival-delay histogram. Cost-based choice of collector views. The OTAP Arrow ad
     down, or that no series had samples. Do not store it; queries over it
     are `NotReady` and forwarded to the fallback, which is correct in both
     cases. Revisit if idle views forward often.
-21. **Clock-skew allowance.** 2 s by default (hosts run NTP, which keeps
-    them within milliseconds); raise it if the arrival-delay histogram or
-    `late_dropped` shows skew.
+21. **Commit on arrival.** A window commits when the request carrying its
+    first states ends, not after a grace (6 s close delay plus 2 s skew
+    allowance cost every window about 6 s of freshness, while states
+    arrive within half a second of the window's end); later states merge
+    in (decision 9).
 22. **One label function for both paths**, with Prometheus's convention for
     resource attributes: not copied into labels; `service.name` (with
     `service.namespace/`) → `job`, `service.instance.id` → `instance`; an
