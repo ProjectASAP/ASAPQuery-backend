@@ -385,7 +385,10 @@ impl InstalledPrecompute {
                 let tasks = precompute.tasks();
                 let candidates: Vec<bool> = (0..tasks.split_by_series.len())
                     .map(|g| {
-                        tasks.split_by_series[g] && !tasks.serial[g] && tasks.reads[g].is_empty()
+                        tasks.split_by_series[g]
+                            && !tasks.serial[g]
+                            && tasks.reads[g].is_empty()
+                            && !precompute.recomputes(g)
                     })
                     .collect();
                 crate::push::probe(
@@ -799,6 +802,12 @@ fn serve_shard(
     let mut newest_ms: Option<i64> = None;
     // A message taken while draining a batch, to run next.
     let mut next: Option<ShardMessage> = None;
+    // Between answering a flush and getting the routing of that pass (the
+    // `Maintain` after it), samples are held, not routed: the pass may
+    // close their windows, and a routing from before it would take them
+    // for open windows the closed ones no longer read.
+    let mut awaiting_routing = false;
+    let mut held: Vec<RawSample> = Vec::new();
     loop {
         let message = match next.take() {
             Some(message) => message,
@@ -808,15 +817,24 @@ fn serve_shard(
             },
         };
         let mut samples = match message {
+            ShardMessage::Samples(samples) if awaiting_routing => {
+                held.extend(samples);
+                continue;
+            }
             ShardMessage::Samples(samples) => samples,
             // Eviction changes no sample time: no report (each would start
-            // another coordinator pass).
+            // another coordinator pass). The samples held since the last
+            // flush are routed now.
             ShardMessage::Maintain {
                 routing,
                 watermark_ms,
             } => {
                 routing.maintain(Arc::make_mut(&mut raw_data), watermark_ms);
-                continue;
+                awaiting_routing = false;
+                if held.is_empty() {
+                    continue;
+                }
+                std::mem::take(&mut held)
             }
             ShardMessage::Flush => {
                 // The raw data travels only with a flush, which a window
@@ -828,6 +846,7 @@ fn serve_shard(
                 {
                     break;
                 }
+                awaiting_routing = true;
                 continue;
             }
             ShardMessage::Seal { windows, through } => {
@@ -1097,11 +1116,18 @@ fn serve_ingest(
             break;
         }
         for (window, samples) in std::mem::take(&mut late) {
-            let mut raw_data = ingestion.late_raw_data();
-            raw_data.append(&samples);
+            // A group computed again reads the raw data whole, which holds
+            // the late samples since this pass's flush.
+            let raw_data = if ingestion.recomputes(window.group) {
+                snapshot.clone()
+            } else {
+                let mut raw_data = ingestion.late_raw_data();
+                raw_data.append(&samples);
+                Arc::new(vec![Arc::new(raw_data)])
+            };
             let job = PrecomputeJob::Late {
                 window,
-                raw_data: Arc::new(vec![Arc::new(raw_data)]),
+                raw_data,
                 samples: samples.len() as u64,
             };
             if jobs.send(job).is_err() {
@@ -1111,7 +1137,8 @@ fn serve_ingest(
         let routing = Arc::new(ingestion.routing());
         *shared.routing.write().unwrap_or_else(|e| e.into_inner()) = routing.clone();
         let watermark_ms = ingestion.watermark_ms();
-        if watermark_ms != sealed_through || !closed.is_empty() {
+        // After a flush, always: the shards hold their samples until then.
+        if flushed_at.is_some() || watermark_ms != sealed_through || !closed.is_empty() {
             sealed_through = watermark_ms;
             for shard in &shards {
                 let _ = shard.send(ShardMessage::Maintain {
@@ -1579,7 +1606,13 @@ fn serve_precompute(
                     samples,
                 }) => {
                     let (parts, count) = late.entry(window).or_default();
-                    parts.extend(raw_data.iter().cloned());
+                    if precompute.recomputes(window.group) {
+                        // The raw data whole, as of the newest pass: it
+                        // holds the late samples of the earlier ones.
+                        *parts = raw_data.iter().cloned().collect();
+                    } else {
+                        parts.extend(raw_data.iter().cloned());
+                    }
                     *count += samples;
                 }
                 PoolEvent::Job(PrecomputeJob::Barrier { barrier_ms, reply }) => {
@@ -1713,7 +1746,7 @@ fn merge_late(
     to_persist: &mut Vec<ToPersist>,
     shared: &Shared,
 ) {
-    let merged = precompute.merge_late(window, raw_data, views);
+    let merged = precompute.merge_late(window, raw_data, views, false);
     let mut stats = shared.stats.lock().unwrap_or_else(|e| e.into_inner());
     match merged {
         Ok(changed) => {

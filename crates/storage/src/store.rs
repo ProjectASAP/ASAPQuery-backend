@@ -283,7 +283,11 @@ impl RawData {
     }
 
     /// Appends `samples`, in order, as one chunk per metric and pane;
-    /// samples of a metric no `Scan` reads are not stored.
+    /// samples of a metric no `Scan` reads are not stored. A pane's rows
+    /// stay in time order (runs read a series' samples in time order): rows
+    /// older than the pane's newest, or out of order among themselves (a
+    /// late sample), make the pane one chunk sorted by time, equal times in
+    /// arrival order.
     pub fn append(&mut self, samples: &[RawSample]) {
         let mut by_pane: BTreeMap<(&str, i64), Vec<&RawSample>> = BTreeMap::new();
         for sample in samples {
@@ -297,12 +301,28 @@ impl RawData {
             let Some(metric) = self.by_metric.get_mut(metric) else {
                 continue;
             };
-            let chunk = Chunk::new(rows.iter().map(|s| (s.labels, s.timestamp_ms, s.value)));
-            metric
-                .panes
-                .entry(pane_end)
-                .or_default()
-                .extend(chunk.map(Arc::new));
+            let pane = metric.panes.entry(pane_end).or_default();
+            let in_order = rows
+                .windows(2)
+                .all(|pair| pair[0].timestamp_ms <= pair[1].timestamp_ms)
+                && pane
+                    .last()
+                    .is_none_or(|last| last.time_bounds_ms.1 <= rows[0].timestamp_ms);
+            if in_order {
+                let chunk = Chunk::new(rows.iter().map(|s| (s.labels, s.timestamp_ms, s.value)));
+                pane.extend(chunk.map(Arc::new));
+                continue;
+            }
+            let mut all: Vec<(&'static Series, i64, f64)> = pane
+                .iter()
+                .flat_map(|chunk| chunk.rows())
+                .chain(rows.iter().map(|s| (s.labels, s.timestamp_ms, s.value)))
+                .collect();
+            all.sort_by_key(|row| row.1);
+            *pane = Chunk::new(all.into_iter())
+                .map(Arc::new)
+                .into_iter()
+                .collect();
         }
     }
 
@@ -1231,25 +1251,34 @@ impl ViewStore {
     /// replaced by the merged rows at `revision` (in memory until written
     /// again, as a committed window), and a result cached from an earlier
     /// revision that read it is stale ([`Self::changed_since`]). Returns
-    /// the merged rows, to write; `None` when the window is not stored
-    /// (past the view's retention, skipped or failed), so `late` is lost.
-    /// `late` holds at least one batch.
+    /// the merged rows, to write. A window not stored is stored with
+    /// `late`'s rows alone when `insert` is set ([`Self::replace_window`]);
+    /// otherwise (past the view's retention, skipped or failed) `late` is
+    /// lost and the result is `None`. `late` holds at least one batch.
     pub fn merge_late(
         &mut self,
-        view: PhysicalASAPNodeId,
-        end_ms: i64,
+        view: &MaterializedView,
+        time_range_ms: (i64, i64),
         revision: u64,
         late: Vec<Batch>,
+        insert: bool,
     ) -> Result<Option<Vec<Batch>>, Error> {
-        let Some(old) = self.slot(view, end_ms) else {
-            return Ok(None);
-        };
-        let stored = old.batches()?;
+        let end_ms = time_range_ms.1;
         let schema = late
             .first()
             .ok_or_else(|| Error::Invalid("no late rows to merge".into()))?
             .schema()
             .clone();
+        let Some(old) = self.slot(view.node_id, end_ms) else {
+            if !insert {
+                return Ok(None);
+            }
+            let rows = merged_rows(late.iter())?;
+            let batches = vec![Batch::try_new(schema, rows)?];
+            return self.replace_window(view, time_range_ms, revision, batches, true);
+        };
+        let view = view.node_id;
+        let stored = old.batches()?;
         let rows = merged_rows(stored.iter().chain(&late))?;
         let merged = if rows.is_empty() {
             Vec::new()
@@ -1261,13 +1290,81 @@ impl ViewStore {
         let at = rows.partition_point(|window| window.time_range_ms.1 < end_ms);
         rows[at].slot = slot;
         old.left_store();
+        self.revised(end_ms);
+        Ok(Some(merged))
+    }
+
+    /// Replaces `view`'s window covering `time_range_ms` by `batches` (its
+    /// rows computed again) at `revision`, or, when it is not stored and
+    /// `insert` is set, stores it behind the newest window: the window of
+    /// a collector view whose first states came after a later window's.
+    /// A result cached from an earlier revision that read it is stale.
+    /// Returns the stored rows, to write; `None` when the window is not
+    /// stored and is not inserted (not `insert`, past the view's
+    /// retention of its newest window, or overlapping a stored one).
+    pub fn replace_window(
+        &mut self,
+        view: &MaterializedView,
+        time_range_ms: (i64, i64),
+        revision: u64,
+        batches: Vec<Batch>,
+        insert: bool,
+    ) -> Result<Option<Vec<Batch>>, Error> {
+        let (start, end) = time_range_ms;
+        let rows = self.by_view.entry(view.node_id).or_default();
+        let at = rows.partition_point(|window| window.time_range_ms.1 < end);
+        let stored = rows
+            .get(at)
+            .is_some_and(|window| window.time_range_ms == time_range_ms);
+        if !stored {
+            let newest = rows.last().map(|window| window.time_range_ms.1);
+            let fits = start < end
+                && at
+                    .checked_sub(1)
+                    .is_none_or(|before| rows[before].time_range_ms.1 <= start)
+                && rows
+                    .get(at)
+                    .is_none_or(|after| end <= after.time_range_ms.0)
+                && newest.is_none_or(|newest| end > oldest_kept_end(view, newest));
+            if !insert || !fits {
+                return Ok(None);
+            }
+        }
+        let schema = batches
+            .first()
+            .map(|batch| batch.schema().clone())
+            .unwrap_or_else(|| {
+                Arc::new(asap_executor::planner::ir::schema::Schema::new(Vec::new()))
+            });
+        let slot =
+            Arc::new(self.committed_slot(view.node_id, end, revision, schema, batches.clone())?);
+        let rows = self.by_view.get_mut(&view.node_id).expect("entered above");
+        if stored {
+            let old = std::mem::replace(&mut rows[at].slot, slot);
+            old.left_store();
+        } else {
+            rows.insert(
+                at,
+                ViewWindow {
+                    time_range_ms,
+                    slot,
+                },
+            );
+            let first = self.first_start.entry(view.node_id).or_insert(start);
+            *first = (*first).min(start);
+        }
+        self.revised(end);
+        Ok(Some(batches))
+    }
+
+    /// Notes a revision of a window ending `end_ms`.
+    fn revised(&mut self, end_ms: i64) {
         self.revision += 1;
         let revisions = Arc::make_mut(&mut self.revisions);
         if revisions.len() == REVISIONS_KEPT {
             revisions.pop_front();
         }
         revisions.push_back((self.revision, end_ms));
-        Ok(Some(merged))
     }
 
     /// How many windows late samples revised so far.
@@ -1967,6 +2064,49 @@ mod tests {
 
     /// A view read returns exactly the stored windows that tile the
     /// requested range, and fails when they do not.
+    /// A window missing behind the newest (a collector view's whose first
+    /// states came late) is inserted in order, so a range across it tiles
+    /// again; one overlapping a stored window, or past the view's retention
+    /// of its newest, is not; without `insert`, nothing missing is stored.
+    #[test]
+    fn a_missing_window_is_inserted_behind_the_newest() {
+        let view: MaterializedView = serde_json::from_value(serde_json::json!({
+            "node_id": 1,
+            "refresh": "on_first_read",
+            "plan_id": "test-plan",
+            "view_state_key": {"definition_id": "test-view", "window": null,
+                "logical_properties": {"parameters": null}},
+            "coverage": {"definition_id": "test-view", "selection": []},
+            "inputs": {"materialized_views": []},
+            "retention_ms": 100,
+        }))
+        .unwrap();
+        let mut views = ViewStore::default();
+        for end in [110, 130] {
+            views.append(&view, (end - 10, end), Vec::new()).unwrap();
+        }
+        assert!(views
+            .replace_window(&view, (110, 120), 0, Vec::new(), false)
+            .unwrap()
+            .is_none());
+        let revision = views.revision();
+        assert!(views
+            .replace_window(&view, (110, 120), 0, Vec::new(), true)
+            .unwrap()
+            .is_some());
+        assert!(views.changed_since(revision, 120));
+        let ends: Vec<i64> = views.rows()[&1].iter().map(|(range, _)| range.1).collect();
+        assert_eq!(ends, [110, 120, 130]);
+        // Overlapping (115, 125], and (20, 30], past retention (130 − 100).
+        for range in [(115, 125), (20, 30)] {
+            assert!(views
+                .replace_window(&view, range, 0, Vec::new(), true)
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(views.rows()[&1].len(), 3);
+    }
+
     #[test]
     fn view_reads_select_the_windows_tiling_the_range() {
         let view: MaterializedView = serde_json::from_value(serde_json::json!({
