@@ -310,11 +310,18 @@ measurements `internal-metrics` keeps, so `internal-metrics` stays a leaf.
 - **Future samples.** A sample more than `--max-future-ms` (default 5 min)
   ahead of the wall clock is dropped and counted
   (`samples_dropped_future`).
-- **Late samples.** A sample older than every window still to close and
-  every query-time `Scan`'s look-back is dropped (`samples_dropped_late`).
-  One a query-time `Scan` still reads is stored as raw data, but in no
-  view, if every window holding it has closed (`samples_late_for_views`).
-  A committed window is never revised.
+- **Late samples.** A sample of a window already committed, while the
+  window is within its views' retention, is merged into it
+  (`samples_merged_late`): the committer batches a window's late samples,
+  runs the window's views over them alone, merges the resulting states
+  into the committed ones (and the change into the committed windows of
+  the groups that read those views), replaces the window in the view
+  store and in its file, and makes the cached query results that read it
+  stale. The window then holds what it would have held had the samples
+  come on time. A sample beyond retention, with no window still to close
+  and no query-time `Scan`'s look-back to take it, is dropped
+  (`samples_dropped_late`). One a query-time `Scan` still reads is also
+  stored as raw data.
 - **First window.** The first window each refresh group sees may have
   started before the data plane did, so it is skipped
   (`windows_skipped_first`), unless `--stream-start-ms` says where the
@@ -327,7 +334,8 @@ measurements `internal-metrics` keeps, so `internal-metrics` stays a leaf.
   acknowledged before it has run, every window with `end <= T` closes, so
   the last window of a series that stopped sending is refreshed. `T` is
   capped at the wall clock; a repeated or lower `T` does nothing; input
-  stays open; a later sample for a closed window is late. With several
+  stays open; a later sample for a closed window is late, and merged
+  into it within retention (Late samples). With several
   producers, send it only after all of them have written through `T`.
 
 ### Query forwarding
@@ -473,16 +481,19 @@ PRs, each reviewed on its own:
      and takes `now` and `a` at that flush, so samples still queued reset
      `a` and close nothing.
    - The barrier is unchanged; the latest of the three closes.
-   - A sample for a window closed this way is late, dropped and counted as
-     any other (`samples_dropped_late`, `samples_late_for_views`).
+   - A sample for a window closed this way is late, as any other: merged
+     into the window within its views' retention (`samples_merged_late`),
+     dropped and counted beyond it (`samples_dropped_late`), so a producer
+     that pauses and resumes loses no window.
    - Windows closed ahead of the samples and barriers are counted
      (`asap_windows_closed_by_wall_clock_total`).
    - Nothing closes before the first sample, and after a restart nothing
      closes by wall clock until a sample arrives; `--stream-start-ms` only
      makes the first window complete, as before.
    - A stream whose event time runs slower than the wall clock with gaps
-     longer than `L + G` breaks the assumption; it needs a larger
-     `--allowed-lateness-ms`.
+     longer than `L + G` breaks the assumption: its windows close early
+     and are answered from part of their samples until the rest merge in.
+     A larger `--allowed-lateness-ms` avoids the partial answers.
 
 ## Alternatives considered
 
