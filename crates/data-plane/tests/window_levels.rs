@@ -240,7 +240,10 @@ async fn a_late_sample_reaches_the_wider_levels_built_from_its_window() {
         post(&app, "/api/v1/write".into(), write(false)).await,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(post(&app, barrier.clone(), Vec::new()).await, StatusCode::OK);
+    assert_eq!(
+        post(&app, barrier.clone(), Vec::new()).await,
+        StatusCode::OK
+    );
     assert_ne!(
         common::per_job(&answer(&app, SUM, END_S).await.1),
         expected(SUM, END_S)
