@@ -887,18 +887,27 @@ async fn idle_shards_seal_empty_and_hold_nothing_back() {
 
 // ── T12: no raw buffer for pushed pipelines ─────────────────────────────
 
-/// T12. Pushed pipelines buffer no raw samples: the dashboard plan, raw
-/// data not kept, 10k series at 1 sample/s, W = 15 s, 4 shards. Before each
-/// close, raw bytes stay below one request's samples (not rate × W × 20 B,
-/// 3 MB per metric) and the open state is reported. With raw data kept,
-/// push holds no more raw data than the window path.
+/// T12. Pushed pipelines buffer no raw samples: the dashboard plan's
+/// queries over `lat`, raw data not kept, 10k series at 1 sample/s,
+/// W = 15 s, 4 shards. Before each close, raw bytes stay below one
+/// request's samples (not rate × W × 20 B, 3 MB per metric) and the open
+/// state is reported. (Its counter queries over `reqs` are not pushed:
+/// their windows are computed again from raw samples kept for their
+/// retention when a late sample comes.) With raw data kept, push holds no
+/// more raw data than the window path.
 #[tokio::test(flavor = "multi_thread")]
 async fn pushed_pipelines_buffer_no_raw_samples() {
     const SERIES: usize = 10_000;
     let workload = workload_file("dashboard", SERIES);
+    let mut gauges = serde_json::to_value(&workload).unwrap();
+    gauges["query_workload"]["repeating_queries"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|query| query["query"].as_str().unwrap().contains("lat"));
+    let gauges: asap_planner::PlanningWorkload = serde_json::from_value(gauges).unwrap();
     let metrics = ["lat", "reqs"];
-    let one_request_bytes = (SERIES * metrics.len() * 20) as f64;
-    let plan = plan_workload(&workload, &common::inputs(false)).unwrap().0;
+    let one_request_bytes = (SERIES * 20) as f64;
+    let plan = plan_workload(&gauges, &common::inputs(false)).unwrap().0;
     let (app, _) = install(&plan, options(PUSH, 4));
     for second in 1..=44i64 {
         assert_eq!(
