@@ -230,9 +230,10 @@ async fn a_late_sample_merges_into_its_closed_window_on_any_shard_count() {
         // Series 5 at 25 s: the window (20, 30] is closed.
         write_seconds(&app, 5..6, 25..=25).await;
         common::barrier(&app, 40_000).await;
+        let stats = state.engine.stats();
         assert_eq!(
-            state.engine.stats().samples_dropped_late,
-            0,
+            (stats.samples_merged_late, stats.samples_dropped_late),
+            (1, 0),
             "{shards} shards"
         );
         for time_s in [30, 40] {
@@ -256,7 +257,11 @@ async fn a_late_sample_past_retention_is_dropped() {
     let before = common::per_job(&answer(&app, 200).await);
     write_seconds(&app, 5..6, 25..=25).await;
     common::barrier(&app, 200_000).await;
-    assert_eq!(state.engine.stats().samples_dropped_late, 1);
+    let stats = state.engine.stats();
+    assert_eq!(
+        (stats.samples_merged_late, stats.samples_dropped_late),
+        (0, 1)
+    );
     assert_eq!(common::per_job(&answer(&app, 200).await), before);
     assert_eq!(before, expected(200));
 }
@@ -653,7 +658,11 @@ async fn samples_after_a_pause_merge_into_the_window_closed_by_wall_clock() {
     clock.set(50_000);
     let started = std::time::Instant::now();
     while status_and_answer(&app, 40).await.0 != StatusCode::OK {
-        assert!(started.elapsed().as_secs() < 10, "{:?}", state.engine.stats());
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "{:?}",
+            state.engine.stats()
+        );
         pass(&app).await;
     }
     assert!(state.engine.stats().windows_closed_by_wall_clock > 0);
@@ -669,5 +678,10 @@ async fn samples_after_a_pause_merge_into_the_window_closed_by_wall_clock() {
             "at {time_s} s"
         );
     }
-    assert_eq!(state.engine.stats().samples_dropped_late, 0);
+    // Series 0..64 at 36..=40 s, into (30, 40].
+    let stats = state.engine.stats();
+    assert_eq!(
+        (stats.samples_merged_late, stats.samples_dropped_late),
+        (64 * 5, 0)
+    );
 }
