@@ -285,13 +285,15 @@ impl PushMetrics {
 }
 
 /// Upper bounds of the collector state arrival delay histogram's buckets,
-/// in seconds: around the commit grace (8 s by default).
+/// in seconds: states usually come within a second of their window's
+/// end; later ones merge into a committed window.
 const ARRIVAL_DELAY_BUCKETS_S: [f64; 9] = [0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 30.0, 60.0];
 
 /// One collector view's states and windows.
 #[derive(Default)]
 struct CollectorViewCounts {
-    /// States by outcome: `staged`, `duplicate`, `merged`, `late_dropped`.
+    /// States by outcome: `staged`, `duplicate`, `merged`, `late_merged`,
+    /// `late_dropped`, `expired`.
     outcomes: BTreeMap<&'static str, u64>,
     /// States rejected, by reason.
     rejected: BTreeMap<&'static str, u64>,
@@ -358,7 +360,7 @@ impl CollectorStateMetrics {
             .iter()
             .map(|(view, counts)| (view.map_or("unknown".into(), |id| id.to_string()), counts))
             .collect();
-        let _ = writeln!(out, "# HELP asap_collector_states_total Collector view states by outcome: staged, duplicate (equal to one staged), merged (into the one staged), late_dropped (after their window committed).\n# TYPE asap_collector_states_total counter");
+        let _ = writeln!(out, "# HELP asap_collector_states_total Collector view states by outcome: staged, duplicate (equal to one staged), merged (into the one staged), late_merged (into their committed window), late_dropped (their window past retention or not stored), expired (staged for a window skipped as past retention).\n# TYPE asap_collector_states_total counter");
         for (view, counts) in &views {
             for (outcome, count) in &counts.outcomes {
                 let _ = writeln!(

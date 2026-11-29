@@ -112,13 +112,24 @@ enum Command {
         barrier_ms: i64,
         reply: oneshot::Sender<i64>,
     },
-    /// Collector states to stage, checked and decoded.
+    /// Collector states to stage, checked and decoded: `reply` gets what
+    /// staging did, `committed` answers once the windows they close are
+    /// committed.
     CollectorStates {
         states: Vec<ArrivedState>,
         reply: oneshot::Sender<CollectorStateIngestReport>,
+        committed: oneshot::Sender<i64>,
     },
     Stop,
 }
+
+/// A collector request the coordinator took: its states, and where to
+/// answer what staging did and when their windows are committed.
+type CollectorRequest = (
+    Vec<ArrivedState>,
+    oneshot::Sender<CollectorStateIngestReport>,
+    oneshot::Sender<i64>,
+);
 
 /// A shard's state after its last message.
 struct ShardReport {
@@ -175,10 +186,12 @@ enum PrecomputeJob {
         closed_at: Instant,
     },
     /// Late samples of a closed window (one or more ingest shards' worth),
-    /// to merge into it once committed.
+    /// or late collector states of a collector view's window, to merge
+    /// into it once committed.
     Late {
         window: ClosedWindow,
         raw_data: RawShards,
+        states: Vec<Staged>,
         samples: u64,
     },
     /// A collector view's window, with the states staged for it.
@@ -682,8 +695,9 @@ impl InstalledPrecompute {
 
     /// Checks, decodes and stages `batch`'s collector states
     /// ([`crate::collector`]), once the ingest coordinator has run the
-    /// commands queued before. `Busy` while the precompute backlog is full;
-    /// `Stopped` when the engine has exited.
+    /// commands queued before, and returns once the windows they close are
+    /// committed (and written, with persisted views). `Busy` while the
+    /// precompute backlog is full; `Stopped` when the engine has exited.
     pub async fn ingest_collector_states(
         &self,
         batch: ViewStateBatch,
@@ -700,10 +714,16 @@ impl InstalledPrecompute {
             return Ok(report);
         }
         let (reply, done) = oneshot::channel();
+        let (committed, windows_committed) = oneshot::channel();
         self.commands
-            .send(Command::CollectorStates { states, reply })
+            .send(Command::CollectorStates {
+                states,
+                reply,
+                committed,
+            })
             .map_err(|_| IngestError::Stopped)?;
         report += done.await.map_err(|_| IngestError::Stopped)?;
+        windows_committed.await.map_err(|_| IngestError::Stopped)?;
         Ok(report)
     }
 
@@ -1122,8 +1142,12 @@ fn serve_ingest(
     // append, and windows would close without them.
     let mut held: Vec<ShardReport> = Vec::new();
     let queries_read_raw_data = ingestion.queries_read_raw_data();
-    // Collector states staged until their window closes.
+    // Collector states staged until their window closes, at the end of
+    // the pass that took them.
     let mut staging = Staging::default();
+    // Collector requests taken this pass: their states, and where to
+    // answer what staging did and when their windows are committed.
+    let mut collector_requests: Vec<CollectorRequest> = Vec::new();
     // Published in place of the raw data when no query reads it.
     let no_raw_data: RawShards = Arc::new(
         (0..shards.len())
@@ -1152,13 +1176,13 @@ fn serve_ingest(
                     barriers.push((barrier_ms, reply));
                     moved = true;
                 }
-                Ok(Command::CollectorStates { states, reply }) => {
-                    let _ = reply.send(staging.stage(
-                        states,
-                        &mut ingestion,
-                        shared.clock.now_ms(),
-                        &shared.metrics,
-                    ));
+                Ok(Command::CollectorStates {
+                    states,
+                    reply,
+                    committed,
+                }) => {
+                    collector_requests.push((states, reply, committed));
+                    moved = true;
                 }
                 Ok(Command::Stop) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -1179,13 +1203,13 @@ fn serve_ingest(
                     barriers.push((barrier_ms, reply));
                     moved = true;
                 }
-                Command::CollectorStates { states, reply } => {
-                    let _ = reply.send(staging.stage(
-                        states,
-                        &mut ingestion,
-                        shared.clock.now_ms(),
-                        &shared.metrics,
-                    ));
+                Command::CollectorStates {
+                    states,
+                    reply,
+                    committed,
+                } => {
+                    collector_requests.push((states, reply, committed));
+                    moved = true;
                 }
                 Command::Stop => break 'serve,
             }
@@ -1219,14 +1243,12 @@ fn serve_ingest(
                     Ok(Command::AdvanceWatermark { barrier_ms, reply }) => {
                         deferred.push_back((barrier_ms, reply))
                     }
-                    Ok(Command::CollectorStates { states, reply }) => {
-                        let _ = reply.send(staging.stage(
-                            states,
-                            &mut ingestion,
-                            shared.clock.now_ms(),
-                            &shared.metrics,
-                        ));
-                    }
+                    // This pass closes their windows: it is moving.
+                    Ok(Command::CollectorStates {
+                        states,
+                        reply,
+                        committed,
+                    }) => collector_requests.push((states, reply, committed)),
                     Ok(Command::Stop) => break 'serve,
                     // A shard that died never answers: stop, failing the
                     // barriers waiting.
@@ -1252,6 +1274,17 @@ fn serve_ingest(
         if let Some(flushed) = flushed_at {
             ingestion.advance_idle(flushed.monotonic_ms);
         }
+        // The collector states this pass took: their windows close below.
+        let mut collector_late: BTreeMap<ClosedWindow, Vec<Staged>> = BTreeMap::new();
+        let mut collector_committed = Vec::new();
+        for (states, reply, committed) in collector_requests.drain(..) {
+            let (report, late) = staging.stage(states, &mut ingestion, &shared.metrics);
+            let _ = reply.send(report);
+            for (window, states) in late {
+                collector_late.entry(window).or_default().extend(states);
+            }
+            collector_committed.push(committed);
+        }
         // The barriers first, so a window one of them closes is not
         // counted as closed by wall-clock time.
         let mut closed = Vec::new();
@@ -1262,7 +1295,7 @@ fn serve_ingest(
             closed.extend(more);
             answered.push((barrier_ms, reply));
         }
-        closed.extend(ingestion.close(shared.clock.now_ms()));
+        closed.extend(ingestion.close());
         let snapshot: RawShards = Arc::new(raw_shards.clone());
         let sealed: Vec<ClosedWindow> = closed
             .iter()
@@ -1326,7 +1359,30 @@ fn serve_ingest(
             let job = PrecomputeJob::Late {
                 window,
                 raw_data,
+                states: Vec::new(),
                 samples: samples.len() as u64,
+            };
+            if jobs.send(job).is_err() {
+                break 'serve;
+            }
+        }
+        for (window, states) in collector_late {
+            let job = PrecomputeJob::Late {
+                window,
+                raw_data: Arc::new(vec![Arc::new(ingestion.late_raw_data())]),
+                states,
+                samples: 0,
+            };
+            if jobs.send(job).is_err() {
+                break 'serve;
+            }
+        }
+        // Each collector request is answered once the windows its states
+        // closed, and the merges queued before, are committed.
+        for committed in collector_committed {
+            let job = PrecomputeJob::Barrier {
+                barrier_ms: 0,
+                reply: committed,
             };
             if jobs.send(job).is_err() {
                 break 'serve;
@@ -1786,9 +1842,9 @@ fn serve_precompute(
         1
     };
     let mut tasks = WindowTasks::new(precompute.tasks().clone(), parts as u32);
-    // Late samples by window, merged once it and the windows built from it
-    // are committed: each window's raw data parts and sample count.
-    let mut late: BTreeMap<ClosedWindow, (Vec<Arc<RawData>>, u64)> = BTreeMap::new();
+    // Late samples and collector states by window, merged once it and the
+    // windows built from it are committed.
+    let mut late: BTreeMap<ClosedWindow, PendingLate> = BTreeMap::new();
     // Per group, the end of the newest window whose job came: the windows
     // closed so far (jobs come in the order windows close).
     let mut closed_through: Vec<Option<i64>> = vec![None; precompute.groups().len()];
@@ -1830,17 +1886,19 @@ fn serve_precompute(
                 PoolEvent::Job(PrecomputeJob::Late {
                     window,
                     raw_data,
+                    states,
                     samples,
                 }) => {
-                    let (parts, count) = late.entry(window).or_default();
+                    let pending = late.entry(window).or_default();
                     if precompute.recomputes(window.group) {
                         // The raw data whole, as of the newest pass: it
                         // holds the late samples of the earlier ones.
-                        *parts = raw_data.iter().cloned().collect();
+                        pending.raw_data = raw_data.iter().cloned().collect();
                     } else {
-                        parts.extend(raw_data.iter().cloned());
+                        pending.raw_data.extend(raw_data.iter().cloned());
                     }
-                    *count += samples;
+                    pending.states.extend(states);
+                    pending.samples += samples;
                 }
                 PoolEvent::Job(PrecomputeJob::Barrier { barrier_ms, reply }) => {
                     tasks.barrier(barrier_ms, reply)
@@ -1908,14 +1966,15 @@ fn serve_precompute(
             .filter(|&window| precompute.late_ready(window, |w| tasks.pending(w)))
             .collect();
         for window in ready {
-            let (parts, samples) = late.remove(&window).expect("listed");
+            let pending = late.remove(&window).expect("listed");
             merge_late(
                 precompute,
                 window,
-                (Arc::new(parts), samples),
+                pending,
                 &mut views,
                 &closed_through,
                 &mut to_persist,
+                options,
                 shared,
             );
             committed = true;
@@ -1949,6 +2008,15 @@ fn serve_precompute(
     tracing::warn!("precompute stopped");
 }
 
+/// Late samples or collector states of one window, waiting on the
+/// committer until it may merge them ([`Precompute::late_ready`]).
+#[derive(Default)]
+struct PendingLate {
+    raw_data: Vec<Arc<RawData>>,
+    states: Vec<Staged>,
+    samples: u64,
+}
+
 /// A window persisted after the views are published: its group, range,
 /// revision, each view's rows, and each view's stored window as committed
 /// (told where it was written; a later merge in the same pass replaces it
@@ -1969,13 +2037,32 @@ type ToPersist = (
 fn merge_late(
     precompute: &Precompute,
     window: ClosedWindow,
-    (raw_data, samples): (RawShards, u64),
+    pending: PendingLate,
     views: &mut Arc<ViewStore>,
     closed_through: &[Option<i64>],
     to_persist: &mut Vec<ToPersist>,
+    options: &PoolOptions,
     shared: &Shared,
 ) {
-    let merged = precompute.merge_late(window, raw_data, views, false, closed_through);
+    let PendingLate {
+        raw_data,
+        states,
+        samples,
+    } = pending;
+    // A collector view's late states are its rows' change.
+    let rows = if states.is_empty() {
+        Ok(Vec::new())
+    } else {
+        match options.collector.rows(window, states) {
+            Ok(Computed::Ran(mut rows)) => Ok(rows.pop().map(|(_, rows)| rows).unwrap_or_default()),
+            Ok(Computed::AlreadyStored) => Ok(Vec::new()),
+            Err(error) => Err(asap_executor::Error::Invalid(error)),
+        }
+    };
+    let merged =
+        rows.and_then(|rows| {
+            precompute.merge_late(window, Arc::new(raw_data), rows, views, false, closed_through)
+        });
     let mut stats = shared.stats.lock().unwrap_or_else(|e| e.into_inner());
     match merged {
         Ok(changed) => {
@@ -2618,7 +2705,7 @@ mod tests {
         ingestion.advance_newest_sample(Some(25_000));
         ingestion.advance_clock(25_000);
         let closed: Vec<(usize, i64)> = ingestion
-            .close(25_000)
+            .close()
             .iter()
             .map(|w| (w.group, w.end_ms))
             .collect();

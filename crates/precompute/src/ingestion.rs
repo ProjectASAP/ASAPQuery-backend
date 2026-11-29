@@ -27,9 +27,10 @@
 //! `Scan` (back to its `retention_ms`) reads them.
 //!
 //! A view a collector builds ([`CollectorViewOptions`]) is a refresh group
-//! of its own that no run computes: its window closes once the wall clock
-//! passes its end by the commit grace, and its rows are the states the
-//! collector sent for it ([`crate::collector`]). Its `Scan`s keep no raw
+//! of its own that no run computes: its windows close through the newest
+//! one a collector request staged states of, when that request ends, and
+//! its rows are the states the collector sent for it
+//! ([`crate::collector`]). Its `Scan`s keep no raw
 //! samples unless another reader needs them, and a group reading it closes
 //! a window only once that view's window has closed.
 //!
@@ -211,8 +212,11 @@ struct RefreshGroup {
     /// first sample of a metric it scans (a collector view's group: before
     /// its first state).
     refreshed_through: Option<i64>,
-    /// A collector view's group: its windows close by the wall clock.
+    /// A collector view's group: its windows close as states arrive.
     collector: bool,
+    /// A collector view's group: the end of the newest window states were
+    /// staged for; its windows close through it.
+    collector_arrived_through: Option<i64>,
     /// It reads a collector view's group, directly or through other
     /// groups: its windows close only once those groups closed them.
     reads_collector: bool,
@@ -261,8 +265,6 @@ pub(crate) struct Ingestion {
     /// Groups whose windows the ingest shards build by push: they read no
     /// raw data, so they keep none.
     push_groups: Vec<bool>,
-    /// How long after its end a collector view's window closes.
-    commit_grace_ms: i64,
     pub stats: IngestionStats,
 }
 
@@ -407,6 +409,7 @@ impl Ingestion {
                 retention_ms,
                 refreshed_through: None,
                 collector: from_collector,
+                collector_arrived_through: None,
                 collector_start: None,
             });
         }
@@ -450,7 +453,6 @@ impl Ingestion {
             arrived: None,
             idle_watermark_ms: None,
             push_groups: Vec::new(),
-            commit_grace_ms: millis(collector.commit_grace_ms),
             stats: IngestionStats::default(),
         };
         // Each view's readers: the groups whose runs read it.
@@ -761,7 +763,7 @@ impl Ingestion {
     /// newest closed one, and the groups reading them (transitively) keep
     /// theirs, which the change reaches though the group's own window is
     /// gone. `None` before the group's first window.
-    fn kept_after_ms(&self) -> Vec<Option<i64>> {
+    pub(crate) fn kept_after_ms(&self) -> Vec<Option<i64>> {
         let mut kept: Vec<Option<i64>> = self
             .groups
             .iter()
@@ -801,11 +803,11 @@ impl Ingestion {
     }
 
     /// Closes and returns every window the watermark has passed (a
-    /// collector view's: wall-clock `now_ms` less the commit grace), oldest
-    /// first within each group, groups in plan order (a group may read the
-    /// views of an earlier one).
-    pub(crate) fn close(&mut self, now_ms: i64) -> Vec<ClosedWindow> {
-        self.close_windows_at(now_ms)
+    /// collector view's: through the newest its states were staged for),
+    /// oldest first within each group, groups in plan order (a group may
+    /// read the views of an earlier one).
+    pub(crate) fn close(&mut self) -> Vec<ClosedWindow> {
+        self.close_windows()
     }
 
     /// Whether group `group` is a collector view's.
@@ -830,7 +832,7 @@ impl Ingestion {
             return (current, Vec::new());
         }
         self.barrier_ms = Some(barrier_ms);
-        (barrier_ms, self.close_windows_at(now_ms))
+        (barrier_ms, self.close_windows())
     }
 
     /// Starts each group scanning `metric` at its first sample: its first
@@ -911,22 +913,15 @@ impl Ingestion {
     }
 
     /// Starts collector view group `group` at its first states, the oldest
-    /// of the window ending at `end_ms`, at wall-clock time `now_ms`: that
-    /// window is its first, or, when that window is still open by the
-    /// clock, the first window not yet closed by the clock (a state of an
-    /// earlier open window may still come). Then aligns the groups reading
-    /// it ([`Self::align_to_collector_reads`]), in plan order.
-    pub(crate) fn start_collector_group(&mut self, group: usize, end_ms: i64, now_ms: i64) {
+    /// of the window ending at `end_ms`: that window is its first. Then
+    /// aligns the groups reading it ([`Self::align_to_collector_reads`]),
+    /// in plan order.
+    pub(crate) fn start_collector_group(&mut self, group: usize, end_ms: i64) {
         let started = &mut self.groups[group];
         if started.refreshed_through.is_some() {
             return;
         }
-        let width_ms = started.width_ms;
-        let closed_by_clock = now_ms
-            .saturating_sub(self.commit_grace_ms)
-            .div_euclid(width_ms)
-            .saturating_mul(width_ms);
-        let start = (end_ms - width_ms).min(closed_by_clock);
+        let start = end_ms - started.width_ms;
         started.refreshed_through = Some(start);
         started.collector_start = Some(start);
         for reader in group + 1..self.groups.len() {
@@ -968,23 +963,29 @@ impl Ingestion {
         }
     }
 
+    /// Collector view group `group` staged states of its window ending
+    /// `end_ms`: its windows close through it at the next close.
+    pub(crate) fn collector_arrived(&mut self, group: usize, end_ms: i64) {
+        let group = &mut self.groups[group];
+        group.collector_arrived_through = group.collector_arrived_through.max(Some(end_ms));
+    }
+
     /// End of group `group`'s newest window closed or skipped.
     pub(crate) fn closed_through(&self, group: usize) -> Option<i64> {
         self.groups[group].refreshed_through
     }
 
     /// Closes every window the watermark has passed, and every collector
-    /// view's window wall-clock `now_ms` has passed by the commit grace.
-    pub(crate) fn close_windows_at(&mut self, now_ms: i64) -> Vec<ClosedWindow> {
+    /// view's window through the newest its states were staged for.
+    pub(crate) fn close_windows(&mut self) -> Vec<ClosedWindow> {
         let watermark = self.watermark_ms();
-        let collector_through = now_ms.saturating_sub(self.commit_grace_ms);
         // Per group, the time its windows close through.
         let closes_through: Vec<Option<i64>> = self
             .groups
             .iter()
             .map(|group| {
                 if group.collector {
-                    Some(collector_through)
+                    group.collector_arrived_through
                 } else {
                     watermark
                 }
@@ -1663,8 +1664,11 @@ impl Precompute {
     ///   included), replacing the window ([`ViewStore::replace_window`]).
     ///
     /// A reader's window not closed yet (past `closed_through`, by group)
-    /// takes no change: it reads the changed window when it closes. With
-    /// `insert`, a window not stored is stored with the change. Returns
+    /// takes no change: it reads the changed window when it closes. A
+    /// collector view's group runs nothing: its change is `late_rows`, the
+    /// rows of its late states. With `insert`, a window not stored is
+    /// stored with the change (a collector view's whose first states came
+    /// after a later window's, and the windows read from it). Returns
     /// each changed window, to write again; a view whose window is no
     /// longer stored takes no change (a merged change still reaches its
     /// readers).
@@ -1672,6 +1676,7 @@ impl Precompute {
         &self,
         window: ClosedWindow,
         raw_data: RawShards,
+        late_rows: Vec<Batch>,
         views: &mut Arc<ViewStore>,
         insert: bool,
         closed_through: &[Option<i64>],
@@ -1738,21 +1743,25 @@ impl Precompute {
                         window_start = window_end;
                     }
                 }
-                let raw = if source {
-                    raw_data.clone()
+                if source && !late_rows.is_empty() {
+                    vec![(run.views[0].node_id, late_rows.clone())]
                 } else {
-                    empty_raw.clone()
-                };
-                let outputs = self.run(group, end, raw, Arc::new(read), None)?;
-                let Computed::Ran(rows) =
-                    self.computed(group, (0..run.views.len()).collect(), outputs)
-                else {
-                    continue;
-                };
-                rows.into_iter()
-                    .map(|(index, batches)| (run.views[index].node_id, batches))
-                    .filter(|(_, batches)| batches.iter().any(|b| b.num_rows() > 0))
-                    .collect()
+                    let raw = if source {
+                        raw_data.clone()
+                    } else {
+                        empty_raw.clone()
+                    };
+                    let outputs = self.run(group, end, raw, Arc::new(read), None)?;
+                    let Computed::Ran(rows) =
+                        self.computed(group, (0..run.views.len()).collect(), outputs)
+                    else {
+                        continue;
+                    };
+                    rows.into_iter()
+                        .map(|(index, batches)| (run.views[index].node_id, batches))
+                        .filter(|(_, batches)| batches.iter().any(|b| b.num_rows() > 0))
+                        .collect()
+                }
             };
             if late.is_empty() {
                 continue;
