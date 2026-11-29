@@ -211,6 +211,8 @@ struct Shared {
     precompute_gate: Mutex<()>,
     metrics: Arc<Metrics>,
     clock: WallClock,
+    /// For tests ([`PrecomputeOptions::routing_delay_after_flush_ms`]).
+    routing_delay_after_flush: std::time::Duration,
 }
 
 /// Marks the engine stopped when its thread exits, panics included.
@@ -245,6 +247,9 @@ pub struct PrecomputeOptions {
     pub check_task_inputs: bool,
     /// For tests: how long every shard but the first waits per batch.
     pub shard_delay_ms: u64,
+    /// For tests: how long the coordinator waits, after every shard
+    /// answered a flush, before it closes windows and publishes the routing.
+    pub routing_delay_after_flush_ms: u64,
     /// How the views of a closed window are built.
     pub precompute_mode: PrecomputeMode,
     /// Push mode: how each shard coalesces samples into morsels.
@@ -468,6 +473,9 @@ impl InstalledPrecompute {
             precompute_gate: Mutex::new(()),
             metrics,
             clock: options.clock.clone(),
+            routing_delay_after_flush: std::time::Duration::from_millis(
+                options.routing_delay_after_flush_ms,
+            ),
         });
         let (commands, command_receiver) = channel();
         let (jobs, job_receiver) = sync_channel(options.max_precompute_backlog.max(1));
@@ -1044,6 +1052,9 @@ fn serve_ingest(
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'serve,
                 }
+            }
+            if !shared.routing_delay_after_flush.is_zero() {
+                std::thread::sleep(shared.routing_delay_after_flush);
             }
             ingestion.advance_clock(flush_sent.wall_ms);
             if arrived {
@@ -2323,6 +2334,7 @@ mod tests {
             slow_refreshes: Vec::new(),
             check_task_inputs: false,
             shard_delay_ms: 0,
+            routing_delay_after_flush_ms: 0,
             precompute_mode: PrecomputeMode::Window,
             push_batching: crate::push::MorselBatching::default(),
             precompute_memory_budget_bytes: None,
