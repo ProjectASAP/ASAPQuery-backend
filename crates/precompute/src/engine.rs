@@ -1278,7 +1278,8 @@ fn serve_ingest(
         let mut collector_late: BTreeMap<ClosedWindow, Vec<Staged>> = BTreeMap::new();
         let mut collector_committed = Vec::new();
         for (states, reply, committed) in collector_requests.drain(..) {
-            let (report, late) = staging.stage(states, &mut ingestion, &shared.metrics);
+            let (report, late) =
+                staging.stage(states, &mut ingestion, shared.clock.read(), &shared.metrics);
             let _ = reply.send(report);
             for (window, states) in late {
                 collector_late.entry(window).or_default().extend(states);
