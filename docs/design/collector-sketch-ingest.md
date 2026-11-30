@@ -615,7 +615,15 @@ no commit grace (states arrive within a second of the window's end).
   of the groups reading the view, and cached query results that read it
   become stale (`late_merged`). The window so converges to the state one
   request with every state would give.
-- **No states.** A window that closes with no state (a feed gap) is stored
+- **Idle close.** While no state arrives, a view's windows also close on
+  the engine's monotonic clock, as decision 5 of the repo layout closes an
+  idle raw stream's: once the newest state's window end, plus the time
+  since it arrived, passes a window's end by the collector's
+  `window_close_delay_ms` and a skew allowance (6 s + 2 s today). So a
+  stopped collector's windows close too. Nothing closes this way before a
+  view's first states.
+- **No states.** A window that closes with no state (a feed gap, or a
+  stopped collector) is stored
   empty, as ASAPQuery-backend stores an idle window it builds itself, so a
   query over the gap answers from the samples there were; states or
   corrections coming later merge into it (decision 20).
