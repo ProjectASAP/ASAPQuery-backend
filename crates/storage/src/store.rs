@@ -85,7 +85,7 @@ struct Chunk {
 impl Chunk {
     /// `rows` (series, time, value), in order; `None` when there is none.
     fn new(rows: impl Iterator<Item = (&'static Series, i64, f64)>) -> Option<Self> {
-        let mut code_of: HashMap<u32, u32> = HashMap::new();
+        let mut code_of: ahash::HashMap<u32, u32> = ahash::HashMap::default();
         let mut series: Vec<&'static Series> = Vec::new();
         let (mut times, mut values, mut codes) = (Vec::new(), Vec::new(), Vec::new());
         for (row_series, time, value) in rows {
@@ -380,15 +380,28 @@ impl RawData {
     /// late sample), make the pane one chunk sorted by time, equal times in
     /// arrival order.
     pub fn append(&mut self, samples: &[RawSample]) {
-        let mut by_pane: BTreeMap<(&str, i64), Vec<&RawSample>> = BTreeMap::new();
+        // Grouped by the interned metric ([`Series::metric_key`]), not by
+        // comparing names; a request's samples mostly run in one group.
+        type Group<'a> = ((usize, i64), &'a str, Vec<&'a RawSample>);
+        let mut groups: Vec<Group> = Vec::new();
+        let mut group_of: ahash::HashMap<(usize, i64), usize> = ahash::HashMap::default();
+        let mut last: Option<usize> = None;
         for sample in samples {
-            let pane_end = window_end(sample.timestamp_ms, self.pane_width_ms);
-            by_pane
-                .entry((&sample.labels.metric, pane_end))
-                .or_default()
-                .push(sample);
+            let key = (
+                sample.labels.metric_key(),
+                window_end(sample.timestamp_ms, self.pane_width_ms),
+            );
+            let index = match last {
+                Some(index) if groups[index].0 == key => index,
+                _ => *group_of.entry(key).or_insert_with(|| {
+                    groups.push((key, &sample.labels.metric, Vec::new()));
+                    groups.len() - 1
+                }),
+            };
+            groups[index].2.push(sample);
+            last = Some(index);
         }
-        for ((metric, pane_end), rows) in by_pane {
+        for ((_, pane_end), metric, rows) in groups {
             let Some(metric) = self.by_metric.get_mut(metric) else {
                 continue;
             };

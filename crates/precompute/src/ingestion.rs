@@ -1001,14 +1001,15 @@ impl Routing {
             ..Routed::default()
         };
         // Samples of one metric usually come together: the last metric is
-        // checked by pointer first.
+        // checked first. Metric names are interned, so they compare by
+        // pointer.
         let mut metrics: Vec<MetricRoute<'_>> = Vec::new();
         let mut last: Option<usize> = None;
         for sample in samples {
             let metric = &sample.labels.metric;
             let known = last
                 .filter(|&i| Arc::ptr_eq(&metrics[i].metric, metric))
-                .or_else(|| metrics.iter().position(|m| m.metric == *metric));
+                .or_else(|| metrics.iter().position(|m| Arc::ptr_eq(&m.metric, metric)));
             let index = match known {
                 Some(index) => index,
                 None => {
