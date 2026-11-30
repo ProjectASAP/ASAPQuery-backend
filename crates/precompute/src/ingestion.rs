@@ -217,6 +217,13 @@ struct RefreshGroup {
     /// A collector view's group: the end of the newest window states were
     /// staged for; its windows close through it.
     collector_arrived_through: Option<i64>,
+    /// A collector view's group: when its newest states arrived (with the
+    /// end of their newest window, capped at that wall-clock time), for
+    /// closing its windows on the clock while none arrive.
+    collector_arrived: Option<(i64, ClockReading)>,
+    /// A collector view's group: the end its windows close through on the
+    /// clock ([`Ingestion::advance_idle`]); it never goes back.
+    collector_idle_through: Option<i64>,
     /// It reads a collector view's group, directly or through other
     /// groups: its windows close only once those groups closed them.
     reads_collector: bool,
@@ -265,6 +272,9 @@ pub(crate) struct Ingestion {
     /// Groups whose windows the ingest shards build by push: they read no
     /// raw data, so they keep none.
     push_groups: Vec<bool>,
+    /// How long after a collector view's window end, with no state
+    /// arriving, it closes on the clock ([`CollectorViewOptions`]).
+    collector_idle_close_ms: i64,
     pub stats: IngestionStats,
 }
 
@@ -410,6 +420,8 @@ impl Ingestion {
                 refreshed_through: None,
                 collector: from_collector,
                 collector_arrived_through: None,
+                collector_arrived: None,
+                collector_idle_through: None,
                 collector_start: None,
             });
         }
@@ -453,6 +465,7 @@ impl Ingestion {
             arrived: None,
             idle_watermark_ms: None,
             push_groups: Vec::new(),
+            collector_idle_close_ms: millis(collector.idle_close_ms),
             stats: IngestionStats::default(),
         };
         // Each view's readers: the groups whose runs read it.
@@ -639,16 +652,31 @@ impl Ingestion {
     /// at that flush ([`Self::advance_idle`]), so samples still queued
     /// count first.
     pub(crate) fn idle_closes_at(&self, now_monotonic_ms: i64) -> bool {
-        let Some(idle) = self.idle_watermark_at(now_monotonic_ms) else {
-            return false;
-        };
-        // A collector view's windows close by the clock, every tick.
+        let idle = self.idle_watermark_at(now_monotonic_ms);
         self.groups.iter().any(|group| {
-            !group.collector
-                && group
-                    .refreshed_through
-                    .is_some_and(|through| through.saturating_add(group.width_ms) <= idle)
+            let idle = if group.collector {
+                self.collector_idle_at(group, now_monotonic_ms)
+            } else {
+                idle
+            };
+            match (group.refreshed_through, idle) {
+                (Some(through), Some(idle)) => through.saturating_add(group.width_ms) <= idle,
+                _ => false,
+            }
         })
+    }
+
+    /// Collector view group `group`'s idle watermark at monotonic
+    /// `now_monotonic_ms`: as [`Self::idle_watermark_at`], from the newest
+    /// state's window end and when it arrived, less the collector's close
+    /// delay and skew allowance. `None` before its first states.
+    fn collector_idle_at(&self, group: &RefreshGroup, now_monotonic_ms: i64) -> Option<i64> {
+        let (end, arrived) = group.collector_arrived?;
+        Some(
+            end.min(arrived.wall_ms)
+                .saturating_add(now_monotonic_ms.saturating_sub(arrived.monotonic_ms))
+                .saturating_sub(self.collector_idle_close_ms),
+        )
     }
 
     /// Notes that the flush sent at `flushed` ran a sample.
@@ -663,6 +691,11 @@ impl Ingestion {
         self.idle_watermark_ms = self
             .idle_watermark_ms
             .max(self.idle_watermark_at(flushed_monotonic_ms));
+        for index in 0..self.groups.len() {
+            let idle = self.collector_idle_at(&self.groups[index], flushed_monotonic_ms);
+            let group = &mut self.groups[index];
+            group.collector_idle_through = group.collector_idle_through.max(idle);
+        }
     }
 
     /// What the ingest shards need to route samples now: the metrics a
@@ -964,10 +997,13 @@ impl Ingestion {
     }
 
     /// Collector view group `group` staged states of its window ending
-    /// `end_ms`: its windows close through it at the next close.
-    pub(crate) fn collector_arrived(&mut self, group: usize, end_ms: i64) {
+    /// `end_ms` at `now`: its windows close through it at the next close,
+    /// and on the clock from then while no state arrives.
+    pub(crate) fn collector_arrived(&mut self, group: usize, end_ms: i64, now: ClockReading) {
         let group = &mut self.groups[group];
         group.collector_arrived_through = group.collector_arrived_through.max(Some(end_ms));
+        let newest = group.collector_arrived_through.expect("set above");
+        group.collector_arrived = Some((newest, now));
     }
 
     /// End of group `group`'s newest window closed or skipped.
@@ -985,7 +1021,9 @@ impl Ingestion {
             .iter()
             .map(|group| {
                 if group.collector {
-                    group.collector_arrived_through
+                    group
+                        .collector_arrived_through
+                        .max(group.collector_idle_through)
                 } else {
                     watermark
                 }
@@ -2083,7 +2121,7 @@ fn gcd(a: i64, b: i64) -> i64 {
 }
 
 /// One reading of both clocks of a [`WallClock`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ClockReading {
     pub wall_ms: i64,
     pub monotonic_ms: i64,

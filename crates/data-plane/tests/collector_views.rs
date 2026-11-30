@@ -119,6 +119,7 @@ fn collector_data_plane(plan: &InstallablePlan, node: usize) -> (Router, Arc<Dat
         precompute_mode: PrecomputeMode::Push,
         collector: CollectorViewOptions {
             views: BTreeSet::from([node]),
+            ..CollectorViewOptions::default()
         },
         ..no_forward(0)
     };

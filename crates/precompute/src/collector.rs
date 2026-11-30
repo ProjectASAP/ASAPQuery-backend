@@ -40,12 +40,29 @@ use internal_metrics::Metrics;
 use storage::persist::Asapv1Decoder;
 use storage::series_ids::{intern_pairs, Series};
 
-use crate::ingestion::{ClosedWindow, Computed, DagIndex, Ingestion, Precompute};
+use crate::ingestion::{ClockReading, ClosedWindow, Computed, DagIndex, Ingestion, Precompute};
 
-/// Which views of the installed plan a collector builds.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Which views of the installed plan a collector builds, and how long after
+/// a window's end, with no state arriving, it closes on the clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectorViewOptions {
     pub views: BTreeSet<PhysicalASAPNodeId>,
+    /// While no state arrives, a window closes once its end plus this has
+    /// passed on the monotonic clock, counted from the newest state's
+    /// window: the collector's window close delay and an allowance for
+    /// clock skew. States of it coming later merge in.
+    pub idle_close_ms: u64,
+}
+
+impl Default for CollectorViewOptions {
+    /// No collector views; today's collector closes a window 6 s after its
+    /// end, and 2 s are allowed for clock skew.
+    fn default() -> Self {
+        Self {
+            views: BTreeSet::new(),
+            idle_close_ms: 8_000,
+        }
+    }
 }
 
 /// Why a state was rejected, as `asap_collector_states_rejected_total`'s
@@ -461,6 +478,7 @@ impl Staging {
         &mut self,
         states: Vec<ArrivedState>,
         ingestion: &mut Ingestion,
+        now: ClockReading,
         metrics: &Metrics,
     ) -> (
         CollectorStateIngestReport,
@@ -564,7 +582,7 @@ impl Staging {
             }
         }
         for (group, end_ms) in newest {
-            ingestion.collector_arrived(group, end_ms);
+            ingestion.collector_arrived(group, end_ms, now);
         }
         (report, late)
     }
@@ -629,6 +647,7 @@ mod tests {
         let chain = views[0].node_id;
         let collector = CollectorViewOptions {
             views: BTreeSet::from([chain]),
+            ..CollectorViewOptions::default()
         };
         let (ingestion, precompute) = Ingestion::new(
             &plan.dag,
@@ -678,6 +697,7 @@ mod tests {
         let chain = views[0].node_id;
         let options = CollectorViewOptions {
             views: BTreeSet::from([chain]),
+            ..CollectorViewOptions::default()
         };
         let (ingestion, precompute) = Ingestion::new(
             &plan.dag,
@@ -784,6 +804,7 @@ mod tests {
                 state(0, newest, 1),
             ],
             &mut ingestion,
+            ClockReading::default(),
             &metrics,
         );
         assert_eq!((report.staged, report.merged, report.duplicate), (2, 1, 1));
@@ -806,6 +827,7 @@ mod tests {
                 state(0, newest, 4),
             ],
             &mut ingestion,
+            ClockReading::default(),
             &metrics,
         );
         assert_eq!((report.late_merged, report.duplicate), (1, 3));
@@ -815,7 +837,12 @@ mod tests {
         // state; its states coming later are to store it with, and a
         // repeat of one is a duplicate.
         let latest = newest + 2 * width;
-        staging.stage(vec![state(0, latest, 5)], &mut ingestion, &metrics);
+        staging.stage(
+            vec![state(0, latest, 5)],
+            &mut ingestion,
+            ClockReading::default(),
+            &metrics,
+        );
         let closed = ingestion.close();
         assert_eq!(closed.len(), 2);
         for window in &closed {
@@ -825,6 +852,7 @@ mod tests {
         let (report, late) = staging.stage(
             vec![state(0, between, 6), state(0, between, 6)],
             &mut ingestion,
+            ClockReading::default(),
             &metrics,
         );
         assert_eq!((report.late_merged, report.duplicate), (1, 1));
@@ -833,6 +861,7 @@ mod tests {
         let (report, late) = staging.stage(
             vec![state(0, earlier - 100 * width, 7)],
             &mut ingestion,
+            ClockReading::default(),
             &metrics,
         );
         assert_eq!(report.late_dropped, 1);
