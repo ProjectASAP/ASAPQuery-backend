@@ -791,9 +791,14 @@ mod tests {
     /// The plan of `quantile_over_time(0.99, data[1m])` within 5% over many
     /// series and no raw data: one DDSketch chain, one level.
     fn quantile_sketch_plan() -> common::InstallablePlan {
+        sketch_plan("quantile_over_time(0.99, data[1m])")
+    }
+
+    /// The plan of `query` within 5% over many series and no raw data.
+    fn sketch_plan(query: &str) -> common::InstallablePlan {
         let workload = serde_json::from_value(serde_json::json!({
             "query_workload": {"language": "promql", "repeating_queries": [{
-                "query": "quantile_over_time(0.99, data[1m])",
+                "query": query,
                 "demand": {"fixed_interval_at": {"interval": 10000, "evaluation_phase": 0}},
                 "requirements": {"accuracy": {"max_error": 0.05, "failure_probability": 0.3,
                     "accuracy_scope": "whole_result"}},
@@ -1121,5 +1126,82 @@ mod tests {
         };
         assert_eq!(CollectorViewOptions::from(&file).idle_close_ms, 5_000);
         assert_eq!(CollectorViewOptions::default().idle_close_ms, 8_000);
+    }
+
+    /// A grouped query's chain keeps the grouping labels beside the series
+    /// identity: as a collector view it is installed, and each row takes
+    /// its labels from its state's series, empty when the series lacks
+    /// one, as a raw-data read fills a label column.
+    #[test]
+    fn a_collector_views_label_columns_come_from_its_series_labels() {
+        let plan = sketch_plan("max by (region, service) (quantile_over_time(0.99, data[1m]))");
+        let views = plan.materialized_views().unwrap();
+        let [view] = views.as_slice() else {
+            panic!("one chain: {views:?}");
+        };
+        let options = CollectorViewOptions {
+            plan_id: None,
+            views: BTreeSet::from([view.node_id]),
+            ..CollectorViewOptions::default()
+        };
+        let (ingestion, precompute) = Ingestion::new(
+            &plan.dag,
+            &views,
+            plan.ingestion_refresh_groups().unwrap(),
+            IngestionOptions::default(),
+            asap_executor::runtime::Limits { max_bytes: 1 << 30 },
+            &options,
+        )
+        .unwrap();
+        let collector = CollectorViews::new(&plan.dag, &ingestion, &precompute, 0).unwrap();
+        let installed = &collector.views[&view.node_id];
+        let column = |name: &str| {
+            let at = installed.schema.fields.iter().position(|f| f.name == name);
+            at.unwrap_or_else(|| panic!("the chain keeps no {name}: {:?}", installed.schema))
+        };
+        let (region, service) = (column("region"), column("service"));
+        let state = || {
+            let mut sketch = DdSketch::new(0.01);
+            sketch.try_add(&1.5).unwrap();
+            installed
+                .decoder
+                .decode(&sketch.to_asapv1().unwrap())
+                .unwrap()
+        };
+        let full = intern_pairs(&[("__name__", "data"), ("region", "eu"), ("service", "api")]);
+        let partial = intern_pairs(&[("__name__", "data"), ("region", "us")]);
+        let staged = [full, partial]
+            .into_iter()
+            .map(|series| Staged {
+                series,
+                state: state(),
+                lineages: Vec::new(),
+            })
+            .collect();
+        let window = ClosedWindow {
+            group: installed.group,
+            end_ms: 10 * installed.width_ms,
+        };
+        let Computed::Ran(mut ran) = collector.rows(window, staged).unwrap() else {
+            unreachable!("a collector window is run");
+        };
+        let rows = ran.remove(0).1.remove(0).to_rows();
+        let text = |value: &Value| match value {
+            Value::Utf8(text) => text.to_string(),
+            other => panic!("not a text: {other:?}"),
+        };
+        let labels: Vec<[String; 3]> = rows
+            .iter()
+            .map(|row| {
+                [installed.identity_column, region, service].map(|column| text(&row[column]))
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                [full.identity.to_string(), "eu".into(), "api".into()],
+                [partial.identity.to_string(), "us".into(), String::new()],
+            ]
+        );
     }
 }
