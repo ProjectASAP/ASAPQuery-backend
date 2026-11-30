@@ -416,15 +416,15 @@ structure of raw samples; only the Record content differs:
 |---|---|---|---|---|
 | Schema (per metric) | `Metric`: name, type, unit | the source metric's unit and description; name `<metric>.asap_view.<node_id>`, type Summary; `metadata`: `asap.plan_id`, `asap.node_id`, `asap.view_state_key`, `asap.producer_epoch` | `views[]`: `plan_id`, `node_id`, `key`, `producer_epoch` | Find the view, check the key and name |
 | Dictionary (per series) | Resource + Scope + point attributes → labels | identical: the source samples' Resource, Scope and point attributes, as received | `views[].series[].labels` | The raw path's label function; interned as the raw path interns |
-| Record (per point) | `time_unix_nano` + value | window `(start_time_unix_nano, time_unix_nano]`; point attributes `sketch.envelope` (ASAPv1 bytes), `asap.sequence`, `asap.state_kind`, `asap.base_sequence` (deltas only); `count` (samples) | `series[].records[]`: `window_end_ms`, `asapv1`, `sample_count`, `sequence`, `kind` | Stage, apply by lineage, merge, commit (§6, §8) |
+| Record (per point) | `time_unix_nano` + value | window `(start_time_unix_nano, time_unix_nano]`; point attribute `sketch.envelope` (the ASAPv1 bytes behind the record's lineage frame: sequence, full or delta, base); `count` (samples) | `series[].records[]`: `window_end_ms`, `asapv1`, `sample_count`, `sequence`, `kind` | Stage, apply by lineage, merge, commit (§6, §8) |
 
 **Which view.** A record belongs to its Metric entry, whose metadata
 carries the view identity, so every record names its view through its
 metric, with no per-record identity attribute. Two views over one source
 metric (DDSketch α 0.05 and KLL, or two window widths) are two Metric
-entries. A state adds to its point `sketch.envelope` and its place in its
-lineage (`asap.sequence`, `asap.state_kind`, `asap.base_sequence`, §8);
-none of them is a label.
+entries. A state adds to its point `sketch.envelope`, which holds its place
+in its lineage in a binary frame in front of its ASAPv1 bytes (§8); it is
+no label.
 
 **Metric metadata survives the path.** OTLP `Metric.metadata` is
 `repeated KeyValue metadata = 12` in the protobuf both sides build
@@ -489,10 +489,10 @@ erDiagram
     }
     RECORD{
         window_end_ms i64 "inclusive; start = end - width"
-        asapv1 bytes "sketch.envelope: the full state (or an exact value)"
+        asapv1 bytes "sketch.envelope behind its lineage frame: a full or a delta state"
         sample_count u64 "count"
-        sequence u64 "asap.sequence; 0 for a full (section 8)"
-        kind StateKind "asap.state_kind, asap.base_sequence"
+        sequence u64 "lineage frame; 0 for a full (section 8)"
+        kind StateKind "lineage frame: full, or delta with its base"
     }
 ```
 
@@ -728,12 +728,36 @@ every later record is a **delta** on the record before it.
 |---|---|---|
 | Schema | aggregation kind, parameters, encoding, policy | `asap.plan_id`, `asap.node_id`, `asap.view_state_key` (§4), and `asap.producer_epoch` (decimal text): one epoch per collector instance, so per view metric |
 | Dictionary | series | the received Resource, Scope and point attributes (§4) |
-| Record | window, full/delta, payload, producer/epoch, sequence, base for deltas | window times, `sketch.envelope`, `count`, and point attributes `asap.sequence` (int), `asap.state_kind` (`"full"` or `"delta"`), `asap.base_sequence` (int, deltas only) |
+| Record | window, full/delta, payload, producer/epoch, sequence, base for deltas | window times, `count`, and `sketch.envelope`: the lineage frame (kind, sequence, base for deltas) in front of the ASAPv1 bytes |
 
 A full has sequence 0 and no base; a delta has sequence `n ≥ 1` and base
-`n − 1`. A record without the three attributes, or with a kind that does
-not match its sequence and base, is refused with the request (400), as a
-record without `sketch.envelope` is.
+`n − 1`.
+
+**Lineage frame.** The kind, sequence and base travel in a binary frame in
+front of the record's ASAPv1 bytes, in `sketch.envelope`:
+
+```text
+[ 0xA1 | flags:u8 (bit 0: delta) | sequence:uleb128
+       | base_sequence:uleb128 (deltas only) | ASAPv1 bytes ]
+```
+
+`0xA1` is the frame's marker (high nibble `0xA`) and version (low nibble,
+1). An ASAPv1 envelope starts with `b'A'` (`0x41`), so a bare ASAPv1 state
+is never read as a frame. A full costs 3 bytes (`A1 00 00`), a delta below
+sequence 128 costs 4. The producer epoch stays metric metadata: it is the
+same for every point of a metric, so it is sent once per metric (about 40
+bytes) rather than once per record (a random `u64` is a 10-byte varint);
+the frame would be cheaper only for metrics of fewer than about four
+records. A record whose `sketch.envelope` is a bare ASAPv1 state (a
+collector from before the frame), a frame of another version, unknown
+flags, or a kind that does not match its sequence and base, is refused with
+the request (400), as a record without `sketch.envelope` is. A later frame
+version is a new low nibble; a reader refuses versions it does not know.
+
+On the golden test's on-time states (three messages of 80 DDSketch states,
+OTLP protobuf), the lineage as three point attributes cost 48.7 bytes per
+state over no lineage (215.9 to 264.6 bytes, +22.6%); as the frame plus the
+metric's epoch it costs 3.8 (219.7 bytes, +1.8%).
 
 **Example.** The collector, epoch `9241…`, emits the window `(0 s, 5 s]` of
 series `{job="a"}` of view 1 three times:
@@ -755,9 +779,11 @@ current run, and the next sample starts a new one.
   counts. A full plus its deltas is therefore the DDSketch of all the
   window's samples, byte-equal once encoded.
 - **KLL.** The reference protocol sends KLL as full states in its MVP,
-  because KLL has no compact, order-independent diff. Collector views use
-  the other correct option: a KLL delta is a KLL sketch of the new samples
-  alone, and the receiver merges it. KLL is fully mergeable: the merge of
+  because KLL has no compact, order-independent diff. Collector views
+  depart from it here (decision 33): a KLL delta is a KLL sketch of the
+  new samples alone, a partial sketch, and the receiver merges it. The
+  reference protocol document is unchanged; this section records the
+  departure. KLL is fully mergeable: the merge of
   sketches of disjoint sample sets is a sketch of their union with the same
   rank-error bound, whatever the order and shape of the merges. A full plus
   its deltas is therefore not byte-equal to the KLL the collector would
@@ -798,24 +824,40 @@ merged ones). For a record of epoch `e` and sequence `n`:
 | full, `n = 0` | none | a new lineage; merged into the window (staged, or the late merge path once committed) |
 | any | last applied ≥ `n` | duplicate: ignored and counted (`duplicate`) |
 | delta, base `n − 1` | last applied = `n − 1` | applied: merged into the window |
-| delta | none (unknown base, a new epoch without its full, or a backend restart) | **incomplete** |
-| delta | last applied < `n − 1` (a gap) | **incomplete** |
+| delta | none (its full has not come: a new epoch, or a backend restart) | **held** for its base |
+| delta | last applied < `n − 1` (its base has not come) | **held** for its base |
+| held delta | its base not applied within the reorder wait | **incomplete** |
 
 A delta is never merged onto a plausible base of another epoch or sequence.
-Records of one lineage are sent in order, one request at a time; one that
-arrives before its base is a gap.
+
+**Reorder buffer.** A collector may export concurrently (several requests
+in flight, and retries), so a lineage's records can arrive out of order. A
+delta whose base has not been applied is held, per lineage and sequence,
+and is applied as soon as its base is, followed by the records held after
+it. A repeat of a held record is a duplicate. Only when one has been held
+for the collector's declared `window_close_delay_ms` (copied into the
+collector-views file, decision 29) on the data plane's monotonic clock with
+its base still missing does its window become incomplete; the window's
+other held records are then dropped. A record waits at most that long,
+which bounds the buffer to the records of that long. While a record is
+held, a query of its window answers from the records applied so far, as it
+does for an open window. Held records live in memory only: after a backend
+restart their lineages' bases are unknown, so the deltas that come next
+are held and, with no full to apply, make their windows incomplete after
+the wait.
 
 **Incomplete windows.** A `(view, series, window)` whose lineage broke
 makes the view's window **incomplete**: the backend marks it, and the
 windows built from it (the windows of the groups reading the view that
-cover it), in the view store. A query run reading an incomplete window
+cover it), in the view store, and writes the marks to the view files
+(decision 30), so a restarted backend reads the window back incomplete. A query run reading an incomplete window
 fails as one reading a window not stored (`NotReady`), so the dispatcher
 forwards the query to the fallback store and no plausible result is
 returned from the plan. Cached results that read the window become stale.
 The mark stays until the window leaves the view's retention; later records
 of the window are no longer applied, since none can clear it. Each record
 that breaks a lineage, or comes for an incomplete window, is counted
-(`incomplete`).
+(`incomplete`); a record held is counted `held` when it is held.
 
 **Resynchronization.** The reference protocol resynchronizes a broken
 lineage with a full checkpoint. Collector views have no channel from the
@@ -833,18 +875,23 @@ collector sends a full checkpoint at these points, and no other:
    and a delta of the new epoch whose full was lost is incomplete, never
    applied to the previous epoch's state.
 
+**Delivery.** v1 delivery is at-least-once: the collector's OTLP exporter
+retries a request that failed (a timeout, a 5xx or 429 reply) and the
+backend drops the repeats by `(epoch, sequence)`; the reorder buffer holds
+a retried request's successors until it arrives. The backend never asks
+the collector for a full state: there is no resync request (decision 32).
+
 A broken lineage is not repaired: the samples of the lost record are not
 anywhere the backend can read. The window stays incomplete and its queries
-are forwarded until it leaves retention. A feedback channel (the backend
-asks for a full and the collector resends the window's whole state) would
-need the collector to keep each window's state for the view's retention;
-it is future work, as is a backend restart that keeps the marks (today a
-restarted backend reads persisted windows back complete; deltas after the
-restart have no known base and mark their windows incomplete again).
+are forwarded until it leaves retention, also across a backend restart. A
+feedback channel (the backend asks for a full and the collector resends
+the window's whole state) would need the collector to keep each window's
+state for the view's retention; it is future work.
 
 **Composition with the other paths.** A full of a window the idle clock
 closed empty (§6, No states) is a new lineage and merges in through the
-late merge path; a delta for it has no known base and is incomplete. A
+late merge path; a delta for it with no full is held, and its window is
+incomplete if no full comes within the reorder wait. A
 window stored behind the newest (§6, Order) keeps its lineages like any
 other. States past retention are dropped (`late_dropped`) before any
 lineage rule.
@@ -898,9 +945,9 @@ pub struct ViewStateRecord {
     pub asapv1: Vec<u8>,
     /// Samples folded into the state, as the collector counted them.
     pub sample_count: u64,
-    /// `asap.sequence`: its place in its lineage, 0 for a full.
+    /// Its place in its lineage (lineage frame), 0 for a full.
     pub sequence: u64,
-    /// `asap.state_kind` and `asap.base_sequence`.
+    /// Full, or delta with its base (lineage frame).
     pub kind: StateKind,
 }
 
@@ -921,8 +968,10 @@ pub struct CollectorStateIngestReport {
     pub merged: u64,
     pub late_merged: u64,
     pub late_dropped: u64,
-    /// Deltas whose base was not the lineage's last applied record: their
-    /// windows are marked incomplete (§8).
+    /// Deltas held for their base (§8, reorder buffer): applied when it
+    /// comes, or their window is marked incomplete after the reorder wait.
+    pub held: u64,
+    /// Records of a window already incomplete (§8).
     pub incomplete: u64,
     /// By reason: `other_plan`, `unknown_view`, `key_mismatch`, `name`,
     /// `window`, `decode`, `merge`.
@@ -961,7 +1010,28 @@ pub struct CollectorViewsFile {
 
 `storage::ViewStore` gains the incomplete marks (§8): `mark_incomplete(view,
 end_ms)`, and a read of a range holding a marked window fails as a read of a
-missing window does.
+missing window does. The view files keep them (decision 30): a record head
+lists the views whose window it marks incomplete, and a record may hold
+marks alone; `ViewFiles::mark_incomplete(group, range_ms, views)` appends
+one per retention, and `ViewFiles::index` collects them for the restarted
+store.
+
+```rust
+pub(crate) struct RecordHead {
+    // ... start_ms, end_ms, texts, grids, views, revision ...
+    /// Views whose window `(start_ms, end_ms]` is incomplete; version 5
+    /// records read as none.
+    #[serde(default)]
+    pub incomplete: Vec<PhysicalASAPNodeId>,
+}
+/// 6: record heads carry incomplete marks; version 5 segments are read.
+pub(crate) const FORMAT_VERSION: u32 = 6;
+```
+
+`common` gains the lineage frame's reader: `unframe_lineage(bytes) ->
+Result<(sequence, StateKind, asapv1), String>` (and `frame_lineage` for
+tests). `CollectorViewOptions` gains `reorder_wait_ms`, the file's
+`window_close_delay_ms`.
 
 ### `crates/adapters/ingest/otlp`
 
@@ -1300,7 +1370,8 @@ Both repositories:
     sequences, corrections as deltas, and `open_window_emit_interval_ms`;
     it accepts `window_close_delay_ms` in the file. Backend: the lineage
     attributes in the `otlp` adapter, the receiver rules in place of the
-    hash set, the incomplete marks in the view store, and the idle close
+    hash set, the incomplete marks in the view store and the view files,
+    the reorder buffer, the lineage frame, and the idle close
     from the file's `window_close_delay_ms` (decision 29). Tests: a full
     and its deltas equal the full (DDSketch byte-equal, KLL within its
     bound), a repeated sequence is a duplicate, two corrections with equal
@@ -1308,7 +1379,10 @@ Both repositories:
     starts a new lineage, open-window deltas answer and end at the
     at-close answer, the delay round-trips through the file, and the
     on-time states with open-window emission off are today's bytes apart
-    from the lineage attributes.
+    from the epoch and the full's 3-byte lineage frame. Records out of
+    order in separate requests answer as in-order ones, a base still
+    missing after the reorder wait marks the window incomplete, and an
+    incomplete window stays incomplete after a backend restart.
 
 **Future work.** Partial aggregation (collector partial states of a
 non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based choice of collector views. The OTAP Arrow adapter.
@@ -1461,15 +1535,15 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     requires weight 1 (count) for a label-input sketch. Today's collector
     loader refuses label-input sketches anyway, so no current cut changes.
 28. **Sequence numbers and delta transmission (§8).** Each record carries
-    its producer epoch (Schema metadata), sequence, kind and base (Record
-    attributes); a lineage is one instance's records of one
+    its producer epoch (Schema metadata), sequence, kind and base (Record:
+    the lineage frame in `sketch.envelope`, decision 34); a lineage is one instance's records of one
     `(view, series, window)`, starting with a full. A delta is the state of
     the samples since its base, merged by the view's kernel: bucket-count
     increments for DDSketch (byte-equal to the full), a mergeable partial
     sketch for KLL (within its rank-error bound). The backend applies a
-    delta only on its exact base; a gap, an unknown base or a new epoch
-    without its full marks the window incomplete, and queries reading it
-    are forwarded. Resynchronization is a full at every window and at
+    delta only on its exact base, holding one that comes early (decision
+    31); a base still missing after the reorder wait marks the window
+    incomplete, and queries reading it are forwarded. Resynchronization is a full at every window and at
     every collector restart; there is no backend-to-collector signal. Open
     windows are emitted every `open_window_emit_interval_ms` when the
     collector sets it (off by default).
@@ -1477,6 +1551,55 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     declared delay.** The control plane copies `window_close_delay_ms`
     from the capabilities into the collector-views file; the data plane
     closes after it plus 2 s, instead of a fixed 8 s.
+30. **Incomplete marks survive a restart.** The marks are written to the
+    view files next to the window records: a record head lists the views
+    whose window it marks, and a mark may be a record alone, so marking
+    never rewrites a window. They expire with their segments, like the
+    windows. Why: without them a restarted backend read an incomplete
+    window back complete and answered from it, a plausible but wrong
+    result; the reference protocol's rule is that a window whose lineage
+    broke is never answered. `FORMAT_VERSION` goes from 5 to 6: a version 5
+    data plane cannot decode the new heads and would cut a segment at the
+    first one, so the bump makes it set version 6 segments aside instead.
+    Version 6 reads version 5 segments (their heads have no marks), so an
+    upgrade keeps its persisted windows.
+31. **A receiver reorder buffer.** A delta that comes before its base is
+    held until the base comes, and its window is marked incomplete only
+    once the collector-declared close delay (`window_close_delay_ms`) has
+    passed with the base still missing. Why: a collector exporting
+    concurrently (several requests in flight, exporter retries) delivers a
+    lineage's records out of order; treating each early record as a gap
+    would make windows incomplete that every record of reaches. The close
+    delay is the longest the collector itself waits before it emits a
+    window, so it is the collector's own bound on its records' spread; the
+    buffer holds at most that long.
+32. **v1 delivery is at-least-once, with no resync request.** The
+    collector's exporter retries failed requests; the backend drops repeats
+    by `(epoch, sequence)` and never asks the collector for a full state.
+    Why: the collector has no channel from the backend back to the
+    processor (§8, Resynchronization), and a resync would need it to keep
+    every window's state for the view's retention. A full at every window
+    and every restart bounds what a lost record breaks to one window.
+33. **A KLL delta is a partial sketch of the new samples, merged at the
+    receiver.** This departs from the reference protocol, which sends KLL
+    as full states in its MVP; the reference document is not changed and
+    this decision records the departure. Why: KLL is fully mergeable, so
+    the merged lineage is within the sketch's rank-error bound, and full
+    KLL replacements would need the collector to keep every closed
+    window's KLL and the backend to keep each lineage's state apart (§8,
+    What a delta holds).
+34. **The lineage travels in a binary frame in `sketch.envelope`, not in
+    OTLP string attributes.** Sequence and base are unsigned LEB128
+    varints and the kind a flag bit, behind a version byte (`0xA1`); the
+    producer epoch stays metric metadata. Why: the three attributes cost
+    48.7 bytes per state (+22.6%) on the golden on-time states, the frame
+    and epoch 3.8 bytes (+1.8%); the epoch is per collector instance, so
+    per metric it is sent once instead of per state. The version byte
+    makes a bare ASAPv1 state (a collector from before the frame) or an
+    unknown frame version an explicit refusal, not a misread. The frame is
+    not part of ASAPv1 itself: ASAPv1 encodes a sketch's state, which the
+    backend also stores and the collector also merges, while the lineage
+    belongs to one transmission.
 
 ## Open questions
 
