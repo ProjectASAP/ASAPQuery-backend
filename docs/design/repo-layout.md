@@ -323,9 +323,14 @@ measurements `internal-metrics` keeps, so `internal-metrics` stays a leaf.
   stale. The window then holds what it would have held had the samples
   come on time. A group whose states depend on the order of their
   samples (counters for `rate`/`increase`, `irate`) is not merged: it
-  keeps its raw samples for its views' retention, and its window is
-  computed again from them, late samples included, replacing the stored
-  one (and the windows built from it are computed again). KLL sketches
+  keeps its raw samples for its views' retention, those behind every
+  window still to close as compressed XOR chunks (Prometheus-style:
+  delta-of-delta timestamps, XOR'd values), and its window is computed
+  again from them, late samples included, replacing the stored one. The
+  windows built from it are computed again from the narrower windows,
+  which are kept as long as those wider windows reach back (their
+  retention plus their width), so a late sample within the widest
+  level's retention always reaches every level. KLL sketches
   (within their error bound) and floating-point sums (in their last bits)
   are merged. A sample beyond retention, with no window still to close
   and no query-time `Scan`'s look-back to take it, is dropped
