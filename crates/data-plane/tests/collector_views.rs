@@ -135,6 +135,11 @@ fn samples(job: &str, from_ms: i64, to_ms: i64) -> Vec<(i64, f64)> {
 /// The answer of [`QUERY`] at `time_ms` from a data plane that builds the
 /// view itself from the samples in `(time_ms − 5 m, time_ms]`.
 async fn built_here(plan: &InstallablePlan, time_ms: i64) -> Value {
+    built_here_without(plan, time_ms, (0, 0)).await
+}
+
+/// [`built_here`] with no sample in `(gap.0, gap.1]`: the feed stopped.
+async fn built_here_without(plan: &InstallablePlan, time_ms: i64, gap: (i64, i64)) -> Value {
     let (app, _state) = data_plane(plan, no_forward(time_ms - RANGE_MS));
     let timeseries = JOBS
         .iter()
@@ -151,6 +156,7 @@ async fn built_here(plan: &InstallablePlan, time_ms: i64) -> Value {
             ],
             samples: samples(job, time_ms - RANGE_MS, time_ms)
                 .into_iter()
+                .filter(|(timestamp, _)| !(gap.0 < *timestamp && *timestamp <= gap.1))
                 .map(|(timestamp, value)| Sample { timestamp, value })
                 .collect(),
         })
@@ -601,6 +607,28 @@ async fn a_correction_state_merges_into_its_emitted_window() {
     };
     assert_eq!(metric(&state, &line("late_merged")), 1.0);
     assert_eq!(metric(&state, &line("duplicate")), 1.0);
+    let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, expected);
+}
+
+/// A feed gap of 30 s (six 5 s windows with no state at all): the gap's
+/// windows are stored empty, as the data plane stores the idle windows it
+/// builds itself, so a query over the gap answers, and equals the answer
+/// of a data plane that built the view from the same samples.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_gap_is_stored_empty_and_answered() {
+    let (plan, node, width_ms, alpha) = plan();
+    let time_ms = query_time_ms();
+    let gap = (time_ms - 120_000, time_ms - 120_000 + 6 * width_ms);
+    let expected = built_here_without(&plan, time_ms, gap).await;
+
+    let (app, _state) = collector_data_plane(&plan, node);
+    let states: Vec<State> = states(alpha, width_ms, time_ms)
+        .into_iter()
+        .filter(|s| !(gap.0 < s.end_ms && s.end_ms <= gap.1))
+        .collect();
+    assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer, expected);
