@@ -393,6 +393,12 @@ struct MetricPanes {
     /// Panes ending at or before `sealed_through_ms` that a late sample
     /// gave another chunk: the next seal compacts them.
     unsealed: BTreeSet<i64>,
+    /// Panes whose chunks are not in time order with each other (a
+    /// request older than the pane's newest sample added one), each with
+    /// its chunks merged in time order, built by the first read of the
+    /// pane as it stands and shared by later reads (and by clones); an
+    /// append replaces it. Sealing compacts such a pane in time order.
+    unsorted: BTreeMap<i64, Arc<std::sync::OnceLock<Option<Arc<Chunk>>>>>,
 }
 
 /// The raw samples of each metric the plan scans, columnar, by pane: the
@@ -409,12 +415,25 @@ pub struct RawData {
     bytes: usize,
 }
 
-/// Compacts `pane` into one chunk; returns its bytes before and after.
-fn compact(pane: &mut Pane) -> (usize, usize) {
+/// Compacts `pane` into one chunk, in time order when `unsorted` (equal
+/// times in chunk order); returns its bytes before and after.
+fn compact(pane: &mut Pane, unsorted: bool) -> (usize, usize) {
     let (_, bytes) = pane_totals(pane);
-    let compacted = Chunk::new(pane.iter().flat_map(|chunk| chunk.rows()));
-    *pane = compacted.map(Arc::new).into_iter().collect();
+    *pane = merged(pane, unsorted).into_iter().collect();
     (bytes, pane_totals(pane).1)
+}
+
+/// `pane`'s rows as one chunk, in time order when `unsorted`.
+fn merged(pane: &Pane, unsorted: bool) -> Option<Arc<Chunk>> {
+    let rows = pane.iter().flat_map(|chunk| chunk.rows());
+    let compacted = if unsorted {
+        let mut rows: Vec<(&'static Series, i64, f64)> = rows.collect();
+        rows.sort_by_key(|row| row.1);
+        Chunk::new(rows.into_iter())
+    } else {
+        Chunk::new(rows)
+    };
+    compacted.map(Arc::new)
 }
 
 /// Samples and bytes of `pane`'s chunks.
@@ -505,38 +524,37 @@ impl RawData {
                 }
             }
             let pane = metric.panes.entry(pane_end).or_default();
-            let in_order = rows
+            // Rows out of order among themselves are sorted (equal times in
+            // arrival order); rows older than the pane's newest make the
+            // pane unsorted: its chunks are merged in time order when read
+            // or sealed, not here per request.
+            let sorted = rows
                 .windows(2)
-                .all(|pair| pair[0].timestamp_ms <= pair[1].timestamp_ms)
-                && pane
+                .all(|pair| pair[0].timestamp_ms <= pair[1].timestamp_ms);
+            let chunk = if sorted {
+                Chunk::new(rows.iter().map(|s| (s.labels, s.timestamp_ms, s.value)))
+            } else {
+                let mut rows: Vec<(&'static Series, i64, f64)> = rows
+                    .iter()
+                    .map(|s| (s.labels, s.timestamp_ms, s.value))
+                    .collect();
+                rows.sort_by_key(|row| row.1);
+                Chunk::new(rows.into_iter())
+            };
+            let Some(chunk) = chunk else { continue };
+            if metric.unsorted.contains_key(&pane_end)
+                || pane
                     .last()
-                    .is_none_or(|last| last.time_bounds_ms.1 <= rows[0].timestamp_ms);
-            if in_order {
-                let chunk = Chunk::new(rows.iter().map(|s| (s.labels, s.timestamp_ms, s.value)));
-                if let Some(chunk) = chunk {
-                    self.samples += chunk.len();
-                    self.bytes += chunk.bytes();
-                    pane.push(Arc::new(chunk));
-                }
-                if pane.len() > 1 && metric.sealed_through_ms.is_some_and(|s| pane_end <= s) {
-                    metric.unsealed.insert(pane_end);
-                }
-                continue;
+                    .is_some_and(|last| last.time_bounds_ms.1 > chunk.time_bounds_ms.0)
+            {
+                metric.unsorted.insert(pane_end, Arc::default());
             }
-            let mut all: Vec<(&'static Series, i64, f64)> = pane
-                .iter()
-                .flat_map(|chunk| chunk.rows())
-                .chain(rows.iter().map(|s| (s.labels, s.timestamp_ms, s.value)))
-                .collect();
-            all.sort_by_key(|row| row.1);
-            let (samples, bytes) = pane_totals(pane);
-            *pane = Chunk::new(all.into_iter())
-                .map(Arc::new)
-                .into_iter()
-                .collect();
-            let (new_samples, new_bytes) = pane_totals(pane);
-            self.samples = self.samples - samples + new_samples;
-            self.bytes = self.bytes - bytes + new_bytes;
+            self.samples += chunk.len();
+            self.bytes += chunk.bytes();
+            pane.push(Arc::new(chunk));
+            if pane.len() > 1 && metric.sealed_through_ms.is_some_and(|s| pane_end <= s) {
+                metric.unsealed.insert(pane_end);
+            }
         }
     }
 
@@ -548,15 +566,24 @@ impl RawData {
         for metric in self.by_metric.values_mut() {
             let newer = metric.unsealed.split_off(&watermark_ms.saturating_add(1));
             let late = std::mem::replace(&mut metric.unsealed, newer);
-            let mut changed = |pane: &mut Pane| {
+            let unsorted = &mut metric.unsorted;
+            let mut changed = |end: i64, pane: &mut Pane| {
                 if pane.len() > 1 {
-                    let (before, after) = compact(pane);
+                    let (before, after) = match unsorted.remove(&end) {
+                        // A read merged it already.
+                        Some(once) if once.get().is_some_and(Option::is_some) => {
+                            let (_, before) = pane_totals(pane);
+                            *pane = once.get().cloned().flatten().into_iter().collect();
+                            (before, pane_totals(pane).1)
+                        }
+                        unsorted => compact(pane, unsorted.is_some()),
+                    };
                     self.bytes = self.bytes - before + after;
                 }
             };
             for end in late {
                 if let Some(pane) = metric.panes.get_mut(&end) {
-                    changed(pane);
+                    changed(end, pane);
                 }
             }
             let start = match metric.sealed_through_ms {
@@ -564,11 +591,11 @@ impl RawData {
                 Some(sealed) => Bound::Excluded(sealed),
                 None => Bound::Unbounded,
             };
-            for (_, pane) in metric
+            for (&end, pane) in metric
                 .panes
                 .range_mut((start, Bound::Included(watermark_ms)))
             {
-                changed(pane);
+                changed(end, pane);
             }
             metric.sealed_through_ms = Some(watermark_ms);
         }
@@ -593,6 +620,7 @@ impl RawData {
                 metric.compressed_panes -= block.pane_ends.len();
             }
             metric.unsealed = metric.unsealed.split_off(&oldest_kept_ms.saturating_add(1));
+            metric.unsorted = metric.unsorted.split_off(&oldest_kept_ms.saturating_add(1));
             metric.evicted_through_ms = metric.evicted_through_ms.max(Some(oldest_kept_ms));
         }
     }
@@ -638,6 +666,10 @@ impl RawData {
         let mut block: Vec<(i64, Pane)> = Vec::new();
         let (mut samples, mut needed) = (0, 0);
         for (&end, pane) in metric.panes.range(..=through_ms) {
+            // Not sealed in time order yet: compressed once it is.
+            if metric.unsorted.contains_key(&end) {
+                break;
+            }
             if block.is_empty() {
                 let series = pane.iter().map(|chunk| chunk.series.len()).max();
                 needed = samples_per_series * series.unwrap_or(1);
@@ -767,12 +799,20 @@ impl RawData {
             .take_while(|(_, block)| block.first_end() < end.saturating_add(self.pane_width_ms))
             .filter_map(|(_, block)| block.chunk())
             .collect();
+        // An unsorted pane's chunks are merged in time order for this read.
+        let mut chunks: Vec<(Arc<Chunk>, bool)> = Vec::new();
+        for (end, pane) in metric_data.panes.range(range) {
+            if let Some(merged_once) = metric_data.unsorted.get(end) {
+                let chunk = merged_once.get_or_init(|| merged(pane, true));
+                chunks.extend(chunk.iter().map(|chunk| (chunk.clone(), true)));
+            } else {
+                chunks.extend(pane.iter().map(|chunk| (chunk.clone(), true)));
+            }
+        }
+        chunks.extend(decoded.into_iter().map(|chunk| (chunk, false)));
         let mut batches = Vec::new();
-        let stored_chunks = metric_data.panes.range(range).flat_map(|(_, pane)| pane);
-        for (stored, cached) in stored_chunks
-            .map(|chunk| (chunk, true))
-            .chain(decoded.iter().map(|chunk| (chunk, false)))
-        {
+        for (stored, cached) in &chunks {
+            let (stored, cached) = (stored, *cached);
             let Some(chunk) = stored.in_range((start, end)) else {
                 continue;
             };
@@ -2377,7 +2417,20 @@ mod tests {
                 }
             }
             let converted: usize = shared.shards.iter().map(|s| s.lock().unwrap().len()).sum();
-            assert_eq!(converted, raw.chunks().count(), "each chunk converted once");
+            // An unsorted pane is read as one chunk, its chunks merged.
+            let metric = &raw.by_metric["m_store_test"];
+            let read_chunks: usize = metric
+                .panes
+                .iter()
+                .map(|(end, pane)| {
+                    if metric.unsorted.contains_key(end) {
+                        1
+                    } else {
+                        pane.len()
+                    }
+                })
+                .sum();
+            assert_eq!(converted, read_chunks, "each chunk converted once");
         }
         // A closed pane is compacted into one chunk; the open ones are not.
         let panes = &raw.by_metric["m_store_test"].panes;
