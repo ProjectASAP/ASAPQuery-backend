@@ -38,8 +38,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asap_executor::arrow::buffer::{Buffer, ScalarBuffer};
-use asap_executor::planner::ir::schema::{FieldDataType, PROMQL_SERIES_IDENTITY};
-use asap_executor::planner::ir::{ASAPOp, Operator};
+use asap_executor::planner::ir::schema::{DataType, FieldDataType, PROMQL_SERIES_IDENTITY};
+use asap_executor::planner::ir::{ASAPOp, NonASAPOp, Operator};
 use asap_executor::planner::plan::materialized_view::ViewStateKey;
 use asap_executor::planner::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_executor::planner::summary_type::ExactKind;
@@ -295,6 +295,9 @@ struct CollectorView {
     window_end_column: Option<usize>,
     identity_column: usize,
     state_column: usize,
+    /// Where each label it keeps beside the series identity is, by label
+    /// name (a grouped query's chain keeps its grouping labels).
+    label_columns: Vec<(usize, String)>,
 }
 
 /// How a collector view's state bytes are read into its kernel.
@@ -369,19 +372,21 @@ impl CollectorViews {
             let fail = |why: String| anyhow::anyhow!("collector view {id}: {why}");
             let width_ms = precompute.width_ms(group);
             let node = index.nodes[&id];
-            let (summary_type, input) = match &node.payload {
+            let (summary_type, input, child) = match &node.payload {
                 Operator::ASAP(
                     ASAPOp::SummaryTumblingWindowChain {
                         summary_type,
                         input,
+                        child,
                         ..
                     }
                     | ASAPOp::SummaryAgg {
                         summary_type,
                         input,
+                        child,
                         ..
                     },
-                ) => (summary_type, input),
+                ) => (summary_type, input, child),
                 other => return Err(fail(format!("builds no summary: {other:?}"))),
             };
             let template =
@@ -406,14 +411,24 @@ impl CollectorViews {
             let metrics = index.metrics_below(&[id], &BTreeSet::new());
             let [source_metric] = <[String; 1]>::try_from(metrics.into_iter().collect::<Vec<_>>())
                 .map_err(|metrics| fail(format!("reads metrics {metrics:?}, not one")))?;
+            // Over a `Scan`, a text column is a label of the series, as a
+            // raw-data read fills it: the row of a series' state carries it.
+            let over_scan = matches!(
+                index.nodes[child].payload,
+                Operator::NonASAP(NonASAPOp::Scan { .. })
+            );
             let mut identity_column = None;
             let mut state_column = None;
+            let mut label_columns = Vec::new();
             // A chain's rows start with their window's end, its time index.
             let window_end_column = schema.time_index;
             for (column, field) in schema.fields.iter().enumerate() {
                 match &field.dtype {
                     _ if Some(column) == window_end_column => {}
                     _ if field.name == PROMQL_SERIES_IDENTITY => identity_column = Some(column),
+                    FieldDataType::Plain(DataType::Utf8) if over_scan => {
+                        label_columns.push((column, field.name.clone()))
+                    }
                     FieldDataType::Plain(_) => {
                         return Err(fail(format!(
                             "its rows have column {}, which a collector state does not carry",
@@ -441,6 +456,7 @@ impl CollectorViews {
                     window_end_column,
                     identity_column,
                     state_column,
+                    label_columns,
                 },
             );
         }
@@ -605,6 +621,10 @@ impl CollectorViews {
                     row[column] = Value::Timestamp(window.end_ms);
                 }
                 row[view.identity_column] = Value::Utf8(staged.series.identity.clone());
+                let labels = staged.series.labels();
+                for (column, name) in &view.label_columns {
+                    row[*column] = Value::Utf8(labels.get(name).map_or("", String::as_str).into());
+                }
                 row[view.state_column] = Value::Summary {
                     family: family.clone(),
                     state: staged.state,
