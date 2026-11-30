@@ -365,7 +365,10 @@ fn an_order_sensitive_view_stays_in_the_backend() {
     assert!(file.outputs.is_empty(), "{:?}", file.outputs);
     assert_eq!(file.backend_reads_raw["data_total"], true);
     for counter in counters {
-        let reason = reasons.iter().find(|(id, _)| *id == counter).map(|(_, r)| r);
+        let reason = reasons
+            .iter()
+            .find(|(id, _)| *id == counter)
+            .map(|(_, r)| r);
         assert_eq!(format!("{reason:?}"), "Some(OrderSensitive)", "{reasons:?}");
     }
 }

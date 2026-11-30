@@ -192,6 +192,26 @@ pub enum NotOnCollector {
     NotLocalToPartition,
     /// v1: an output that is not a materialized view, or a node above one.
     OutputNotAView,
+    /// Rule (e): its states depend on the order of their samples (a
+    /// counter's, an instant rate's), so the backend computes its windows
+    /// again from raw samples when late ones come, whatever the
+    /// capabilities declare.
+    OrderSensitive,
+}
+
+/// Whether `node`'s output holds a state whose value depends on the order
+/// of its samples (`rate`/`increase`'s counter, `irate`'s last two).
+fn order_sensitive(node: &PhysicalASAPDAGNode) -> bool {
+    node.output_schema.fields.iter().any(|field| {
+        matches!(
+            field.dtype,
+            FieldDataType::ExactAggregate(
+                asap_types::summary_type::ExactKind::Counter
+                    | asap_types::summary_type::ExactKind::IRate,
+                _
+            )
+        )
+    })
 }
 
 /// Errors reading the capabilities.
@@ -259,9 +279,13 @@ pub fn collector_sub_dag(
     let mut reasons: BTreeMap<PhysicalASAPNodeId, NotOnCollector> = BTreeMap::new();
     for &id in &index.bottom_up {
         let node = index.nodes[&id];
-        let reason = within_capabilities(node, &index, capabilities)
-            .err()
-            .map(NotOnCollector::NotInCapabilities)
+        let reason = order_sensitive(node)
+            .then_some(NotOnCollector::OrderSensitive)
+            .or_else(|| {
+                within_capabilities(node, &index, capabilities)
+                    .err()
+                    .map(NotOnCollector::NotInCapabilities)
+            })
             .or_else(|| {
                 (!index
                     .inputs(id)
