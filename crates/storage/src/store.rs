@@ -236,11 +236,73 @@ impl Chunk {
 /// The samples of one pane `(end - width, end]` of a metric, as chunks.
 type Pane = Vec<Arc<Chunk>>;
 
+/// A closed pane's samples kept only for windows computed again from raw
+/// samples (late samples of an order-sensitive view): one XOR chunk per
+/// series ([`crate::xor_chunk`]), decoded when read.
+#[derive(Debug)]
+struct CompressedPane {
+    series: Vec<(&'static Series, Vec<u8>)>,
+    samples: usize,
+}
+
+impl CompressedPane {
+    /// `pane`'s rows, per series in time order.
+    fn new(pane: &Pane) -> Self {
+        type SeriesSamples = (&'static Series, Vec<(i64, f64)>);
+        let mut by_series: BTreeMap<u32, SeriesSamples> = BTreeMap::new();
+        let mut samples = 0;
+        for (series, time, value) in pane.iter().flat_map(|chunk| chunk.rows()) {
+            by_series
+                .entry(series.id)
+                .or_insert_with(|| (series, Vec::new()))
+                .1
+                .push((time, value));
+            samples += 1;
+        }
+        Self {
+            series: by_series
+                .into_values()
+                .map(|(series, mut rows)| {
+                    rows.sort_by_key(|row| row.0);
+                    (series, crate::xor_chunk::encode(&rows))
+                })
+                .collect(),
+            samples,
+        }
+    }
+
+    /// Its rows as one chunk in time order (equal times by series).
+    fn chunk(&self) -> Option<Arc<Chunk>> {
+        let mut rows: Vec<(&'static Series, i64, f64)> = self
+            .series
+            .iter()
+            .flat_map(|(series, chunk)| {
+                crate::xor_chunk::decode(chunk)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(move |(time, value)| (*series, time, value))
+            })
+            .collect();
+        rows.sort_by_key(|row| row.1);
+        Chunk::new(rows.into_iter()).map(Arc::new)
+    }
+
+    fn bytes(&self) -> usize {
+        self.series
+            .iter()
+            .map(|(_, chunk)| chunk.capacity() + std::mem::size_of::<(&Series, Vec<u8>)>())
+            .sum()
+    }
+}
+
 /// One metric's samples.
 #[derive(Debug, Clone, Default)]
 struct MetricPanes {
     /// Panes by end.
     panes: BTreeMap<i64, Pane>,
+    /// Closed panes kept compressed ([`RawData::compress_through`]), by end;
+    /// never also in `panes`.
+    compressed: BTreeMap<i64, Arc<CompressedPane>>,
     /// Samples at or before this are evicted: a read never returns them,
     /// though the oldest pane kept may still hold some.
     evicted_through_ms: Option<i64>,
@@ -301,6 +363,12 @@ impl RawData {
             let Some(metric) = self.by_metric.get_mut(metric) else {
                 continue;
             };
+            // A late sample of a compressed pane: the pane is columnar again.
+            if let Some(compressed) = metric.compressed.remove(&pane_end) {
+                metric
+                    .panes
+                    .insert(pane_end, compressed.chunk().into_iter().collect());
+            }
             let pane = metric.panes.entry(pane_end).or_default();
             let in_order = rows
                 .windows(2)
@@ -345,7 +413,27 @@ impl RawData {
     pub fn evict_through(&mut self, metric: &str, oldest_kept_ms: i64) {
         if let Some(metric) = self.by_metric.get_mut(metric) {
             metric.panes = metric.panes.split_off(&oldest_kept_ms.saturating_add(1));
+            metric.compressed = metric
+                .compressed
+                .split_off(&oldest_kept_ms.saturating_add(1));
             metric.evicted_through_ms = metric.evicted_through_ms.max(Some(oldest_kept_ms));
+        }
+    }
+
+    /// Compresses `metric`'s panes ending at or before `through_ms`
+    /// ([`CompressedPane`]): only windows computed again from raw samples
+    /// read them, and reads decode them.
+    pub fn compress_through(&mut self, metric: &str, through_ms: i64) {
+        let Some(metric) = self.by_metric.get_mut(metric) else {
+            return;
+        };
+        let newer = metric.panes.split_off(&through_ms.saturating_add(1));
+        for (end, pane) in std::mem::replace(&mut metric.panes, newer) {
+            if !pane.is_empty() {
+                metric
+                    .compressed
+                    .insert(end, Arc::new(CompressedPane::new(&pane)));
+            }
         }
     }
 
@@ -358,12 +446,22 @@ impl RawData {
 
     /// Panes held, over every metric.
     pub fn panes(&self) -> usize {
-        self.by_metric.values().map(|m| m.panes.len()).sum()
+        self.by_metric
+            .values()
+            .map(|m| m.panes.len() + m.compressed.len())
+            .sum()
+    }
+
+    fn compressed(&self) -> impl Iterator<Item = &Arc<CompressedPane>> {
+        self.by_metric
+            .values()
+            .flat_map(|metric| metric.compressed.values())
     }
 
     /// Samples held, over every metric.
     pub fn len(&self) -> usize {
-        self.chunks().map(|chunk| chunk.len()).sum()
+        self.chunks().map(|chunk| chunk.len()).sum::<usize>()
+            + self.compressed().map(|pane| pane.samples).sum::<usize>()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -372,7 +470,8 @@ impl RawData {
 
     /// Bytes of the samples held.
     pub fn bytes(&self) -> usize {
-        self.chunks().map(|chunk| chunk.bytes()).sum()
+        self.chunks().map(|chunk| chunk.bytes()).sum::<usize>()
+            + self.compressed().map(|pane| pane.bytes()).sum::<usize>()
     }
 
     /// `metric`'s samples in `time_range_ms` (`(start, end]`, every sample
@@ -405,17 +504,27 @@ impl RawData {
         }
         // Pane `(e - w, e]` overlaps `(start, end]` when
         // `start < e < end + w`.
-        let panes = metric_data.panes.range((
+        let range = (
             Bound::Excluded(start),
             Bound::Excluded(end.saturating_add(self.pane_width_ms)),
-        ));
+        );
+        // Compressed panes are decoded for this read only.
+        let decoded: Vec<Arc<Chunk>> = metric_data
+            .compressed
+            .range(range)
+            .filter_map(|(_, pane)| pane.chunk())
+            .collect();
         let mut batches = Vec::new();
-        for stored in panes.flat_map(|(_, pane)| pane) {
+        let stored_chunks = metric_data.panes.range(range).flat_map(|(_, pane)| pane);
+        for (stored, cached) in stored_chunks
+            .map(|chunk| (chunk, true))
+            .chain(decoded.iter().map(|chunk| (chunk, false)))
+        {
             let Some(chunk) = stored.in_range((start, end)) else {
                 continue;
             };
             let Some(chunk) = (match partition {
-                Some(partition) if Arc::ptr_eq(stored, &chunk) => partition.chunk(stored),
+                Some(partition) if cached && Arc::ptr_eq(stored, &chunk) => partition.chunk(stored),
                 Some(partition) => chunk.in_partition(partition.partition),
                 None => Some(chunk),
             }) else {
@@ -429,7 +538,7 @@ impl RawData {
                 Batch::try_from_columns(request.schema.clone(), columns)
             };
             let batch = match reads {
-                Some(reads) if Arc::ptr_eq(stored, &chunk) => {
+                Some(reads) if cached && Arc::ptr_eq(stored, &chunk) => {
                     reads.get_or_convert(stored, request.schema, convert)?
                 }
                 _ => convert()?,
@@ -2028,6 +2137,32 @@ mod tests {
     /// before the cutoff: a read of a range starting before it fails (its
     /// window would be partial), a read of every sample returns the kept
     /// ones.
+    /// Panes kept compressed read back as the columnar panes did, row for
+    /// row, take fewer bytes, and a late sample of a compressed pane joins
+    /// it in time order.
+    #[test]
+    fn compressed_panes_read_as_the_columnar_ones() {
+        let schema = schema();
+        let mut columnar = RawData::for_metrics(&["m_store_test".to_string()], 5_000);
+        for request in samples() {
+            columnar.append(&request);
+        }
+        let mut compressed = columnar.clone();
+        compressed.compress_through("m_store_test", 20_000);
+        let read = |raw: &RawData| sorted(read_rows(raw, &schema, Some((0, 30_000)), None));
+        assert_eq!(read(&compressed), read(&columnar));
+        assert!(compressed.bytes() < columnar.bytes());
+        assert_eq!(compressed.len(), columnar.len());
+        let late = RawSample {
+            timestamp_ms: 7_350,
+            value: 99.0,
+            ..samples()[0][0].clone()
+        };
+        columnar.append(std::slice::from_ref(&late));
+        compressed.append(std::slice::from_ref(&late));
+        assert_eq!(read(&compressed), read(&columnar));
+    }
+
     #[test]
     fn evicts_whole_panes() {
         let schema = schema();
