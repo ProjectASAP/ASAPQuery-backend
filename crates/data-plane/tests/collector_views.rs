@@ -562,6 +562,50 @@ async fn a_window_whose_first_states_come_after_a_later_windows_is_stored() {
     assert_eq!(answer, expected);
 }
 
+/// A collector that got late samples of a window it already emitted sends
+/// a correction: a state of the late samples alone, for the same series
+/// and window. It is a new state (other bytes), so it merges into the
+/// committed window, which then answers as if every sample had come on
+/// time; the correction sent again is a duplicate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_state_merges_into_its_emitted_window() {
+    let (plan, node, width_ms, alpha) = plan();
+    let time_ms = query_time_ms();
+    let expected = built_here(&plan, time_ms).await;
+
+    let (app, state) = collector_data_plane(&plan, node);
+    let mut emitted = states(alpha, width_ms, time_ms);
+    let newest = emitted
+        .iter()
+        .position(|s| s.job == "a" && s.end_ms == time_ms)
+        .unwrap();
+    let whole = samples("a", time_ms - width_ms, time_ms);
+    let (on_time, late) = whole.split_at(whole.len() * 2 / 3);
+    emitted[newest].asapv1 = sketch_state(alpha, on_time);
+    assert_eq!(post(&app, body(&plan, node, width_ms, &emitted)).await, 0);
+    let correction = || State {
+        job: "a",
+        end_ms: time_ms,
+        asapv1: sketch_state(alpha, late),
+    };
+    assert_eq!(
+        post(&app, body(&plan, node, width_ms, &[correction()])).await,
+        0
+    );
+    assert_eq!(
+        post(&app, body(&plan, node, width_ms, &[correction()])).await,
+        0
+    );
+    let line = |outcome: &str| {
+        format!("asap_collector_states_total{{view=\"{node}\",outcome=\"{outcome}\"}}")
+    };
+    assert_eq!(metric(&state, &line("late_merged")), 1.0);
+    assert_eq!(metric(&state, &line("duplicate")), 1.0);
+    let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, expected);
+}
+
 /// States failing a check are rejected with their reason and reported as
 /// rejected points: another plan's, an unknown view's, another key's (θ),
 /// a window not on the view's grid, and bytes that are not the view's
