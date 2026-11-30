@@ -836,8 +836,9 @@ delta whose base has not been applied is held, per lineage and sequence,
 and is applied as soon as its base is, followed by the records held after
 it. A repeat of a held record is a duplicate. Only when one has been held
 for the collector's declared `window_close_delay_ms` (copied into the
-collector-views file, decision 29) on the data plane's monotonic clock with
-its base still missing does its window become incomplete; the window's
+collector-views file, decision 29) plus the same 2 s clock-skew allowance as
+the idle close, on the data plane's monotonic clock, with its base still
+missing does its window become incomplete; the window's
 other held records are then dropped. A record waits at most that long,
 which bounds the buffer to the records of that long. While a record is
 held, a query of its window answers from the records applied so far, as it
@@ -1565,14 +1566,20 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     upgrade keeps its persisted windows.
 31. **A receiver reorder buffer.** A delta that comes before its base is
     held until the base comes, and its window is marked incomplete only
-    once the collector-declared close delay (`window_close_delay_ms`) has
-    passed with the base still missing. Why: a collector exporting
+    once the collector-declared close delay (`window_close_delay_ms`) plus
+    the 2 s clock-skew allowance has passed with the base still missing
+    (the same wait as the idle close, decision 29). Why: a collector exporting
     concurrently (several requests in flight, exporter retries) delivers a
     lineage's records out of order; treating each early record as a gap
     would make windows incomplete that every record of reaches. The close
     delay is the longest the collector itself waits before it emits a
     window, so it is the collector's own bound on its records' spread; the
-    buffer holds at most that long.
+    skew allowance is added for consistency with the idle close, which
+    waits as long for a stopped collector's windows. The buffer holds a
+    record at most that long. In v1 held records live in memory only: a
+    backend restart drops them, and the deltas that follow have no known
+    base, so their windows become incomplete after the wait. Persisting the
+    buffer is not worth it for a wait of seconds.
 32. **v1 delivery is at-least-once, with no resync request.** The
     collector's exporter retries failed requests; the backend drops repeats
     by `(epoch, sequence)` and never asks the collector for a full state.
@@ -1600,6 +1607,9 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     not part of ASAPv1 itself: ASAPv1 encodes a sketch's state, which the
     backend also stores and the collector also merges, while the lineage
     belongs to one transmission.
+    The collector's frame and the backend's decoder are deployed
+    together: a backend that reads the frame refuses an unframed state
+    under a producer epoch, and an older backend refuses framed states.
 
 ## Open questions
 
