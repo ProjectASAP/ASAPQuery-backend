@@ -14,11 +14,15 @@
 //!    last applied record continues it, and either is merged into the
 //!    series' state (staged, or, for a committed window still kept, merged
 //!    into it later: [`crate::ingestion::Precompute::merge_late`]). A
-//!    record already applied is a duplicate. A delta with no known base or
-//!    after a gap is never applied: its window is marked incomplete
-//!    ([`crate::ingestion::Precompute::mark_incomplete`]), so no query
-//!    answers from it, and its later records are dropped. A state of a
-//!    window past retention is dropped as late.
+//!    record already applied is a duplicate. A delta that comes before its
+//!    base (a collector exporting concurrently, or retrying) is held in a
+//!    reorder buffer and applied when its base is. Once one has waited the
+//!    collector's declared close delay with its base still missing
+//!    ([`Staging::expire_held`]), its window is marked incomplete
+//!    ([`crate::ingestion::Precompute::mark_incomplete`], kept in the view
+//!    files across a restart), so no query answers from it, and its later
+//!    records are dropped. A state of a window past retention is dropped
+//!    as late.
 //! 3. The windows a request staged close when the request ends
 //!    ([`crate::ingestion`]): their staged states become the window's rows
 //!    ([`CollectorViews::rows`]), committed by the precompute committer as
@@ -57,9 +61,15 @@ pub struct CollectorViewOptions {
     /// window: the collector's window close delay and an allowance for
     /// clock skew. States of it coming later merge in.
     pub idle_close_ms: u64,
-    /// Not implemented yet: how long a record waits for its base.
+    /// How long a record that came before its base (a collector exporting
+    /// concurrently) is held for its base, on the monotonic clock: the
+    /// collector's declared window close delay. Its window is marked
+    /// incomplete only once this has passed with the base still missing.
     pub reorder_wait_ms: u64,
 }
+
+/// The default collector's window close delay.
+const DEFAULT_WINDOW_CLOSE_DELAY_MS: u64 = 6_000;
 
 /// What the idle close allows for clock skew between the collector and
 /// the data plane, on top of the collector's close delay.
@@ -72,8 +82,8 @@ impl Default for CollectorViewOptions {
         Self {
             plan_id: None,
             views: BTreeSet::new(),
-            idle_close_ms: 6_000 + CLOCK_SKEW_ALLOWANCE_MS,
-            reorder_wait_ms: 0,
+            idle_close_ms: DEFAULT_WINDOW_CLOSE_DELAY_MS + CLOCK_SKEW_ALLOWANCE_MS,
+            reorder_wait_ms: DEFAULT_WINDOW_CLOSE_DELAY_MS,
         }
     }
 }
@@ -81,7 +91,8 @@ impl Default for CollectorViewOptions {
 impl From<&common::CollectorViewsFile> for CollectorViewOptions {
     /// The collector views a collector-views file lists, of its plan;
     /// windows close on the clock after the collector's declared close
-    /// delay plus the skew allowance.
+    /// delay plus the skew allowance, and a record is held for its base
+    /// for the close delay.
     fn from(file: &common::CollectorViewsFile) -> Self {
         Self {
             plan_id: Some(file.plan_id.clone()),
@@ -89,7 +100,7 @@ impl From<&common::CollectorViewsFile> for CollectorViewOptions {
             idle_close_ms: file
                 .window_close_delay_ms
                 .saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
-            reorder_wait_ms: 0,
+            reorder_wait_ms: file.window_close_delay_ms,
         }
     }
 }
@@ -129,13 +140,14 @@ pub struct CollectorStateIngestReport {
     pub late_merged: u64,
     /// Dropped: its window is past its view's retention.
     pub late_dropped: u64,
-    /// Not applied: a delta whose base is not its lineage's last applied
-    /// record (a gap, or no lineage: a lost full, a new epoch without its
-    /// full), or any record of a window already incomplete. Its window is
-    /// marked incomplete.
-    pub incomplete: u64,
-    /// Not implemented yet: held for its base.
+    /// Held for its base: a delta that came before its lineage's previous
+    /// record (or before its lineage's full). It is applied when the base
+    /// comes, or its window is marked incomplete once the reorder wait
+    /// passes ([`CollectorViewOptions::reorder_wait_ms`]); either is
+    /// counted then, in the outcome metric.
     pub held: u64,
+    /// Not applied: a record of a window already incomplete.
+    pub incomplete: u64,
     /// Rejected, by reason ([`reject`]).
     pub rejected: BTreeMap<&'static str, u64>,
 }
@@ -154,6 +166,7 @@ impl std::ops::AddAssign for CollectorStateIngestReport {
         self.merged += other.merged;
         self.late_merged += other.late_merged;
         self.late_dropped += other.late_dropped;
+        self.held += other.held;
         self.incomplete += other.incomplete;
         for (reason, count) in other.rejected {
             *self.rejected.entry(reason).or_default() += count;
@@ -171,7 +184,10 @@ pub mod outcome {
     pub const LATE_MERGED: &str = "late_merged";
     /// Its window was past its view's retention when it arrived.
     pub const LATE_DROPPED: &str = "late_dropped";
-    /// Not applied: its lineage broke, or its window is incomplete.
+    /// Held for its base (counted again when applied or not).
+    pub const HELD: &str = "held";
+    /// Not applied: its base never came within the reorder wait, or its
+    /// window is incomplete.
     pub const INCOMPLETE: &str = "incomplete";
     /// Staged for a window skipped as past the view's retention.
     pub const EXPIRED: &str = "expired";
@@ -211,9 +227,9 @@ enum Applies {
     Merged,
     /// Its `(epoch, sequence)` was applied already.
     Duplicate,
-    /// A delta whose base is not its lineage's last applied record, or of
-    /// an epoch with no lineage: never applied.
-    Broken,
+    /// A delta past its lineage's next record, or of an epoch with no
+    /// lineage yet: its base has not come, so it waits for it.
+    Ahead,
 }
 
 impl ArrivedState {
@@ -227,7 +243,7 @@ impl ArrivedState {
                     lineage.last_sequence = self.sequence;
                     Applies::Merged
                 }
-                _ => Applies::Broken,
+                _ => Applies::Ahead,
             },
             None => match self.kind {
                 StateKind::Full => {
@@ -237,10 +253,24 @@ impl ArrivedState {
                     });
                     Applies::Merged
                 }
-                StateKind::Delta { .. } => Applies::Broken,
+                StateKind::Delta { .. } => Applies::Ahead,
             },
         }
     }
+
+    /// Where it is held while it waits for its base.
+    fn held_key(&self) -> HeldKey {
+        (self.group, self.end_ms, self.series.id, self.epoch)
+    }
+}
+
+/// A held record's lineage: `(group, window end, series id, epoch)`.
+type HeldKey = (usize, i64, u32, u64);
+
+/// A record held for its base, since monotonic `since_ms`.
+struct Held {
+    state: ArrivedState,
+    since_ms: i64,
 }
 
 /// One installed collector view.
@@ -557,8 +587,11 @@ pub(crate) struct Staging {
     /// The windows a broken lineage made incomplete, while kept: their
     /// records are no longer applied.
     incomplete: BTreeSet<(usize, i64)>,
-    /// Not implemented yet: the reorder buffer.
-    held: BTreeMap<(usize, i64), ()>,
+    /// The records that came before their base, by lineage and sequence:
+    /// the reorder buffer. Each is applied when its base is, or marks its
+    /// window incomplete once the reorder wait passes
+    /// ([`Self::expire_held`]).
+    held: BTreeMap<HeldKey, BTreeMap<u64, Held>>,
 }
 
 /// What [`Staging::stage`] did with a request's states.
@@ -568,18 +601,35 @@ pub(crate) struct StagedRequest {
     /// States of closed windows still kept, by window, to merge into them
     /// (or to store them with, when they closed without states).
     pub late: BTreeMap<ClosedWindow, Vec<Staged>>,
-    /// Windows this request made incomplete, to mark in the view store.
-    pub incomplete: Vec<ClosedWindow>,
+}
+
+/// What applying one record needs of the ingestion, read once per request.
+struct WindowsNow {
+    /// Per group, its windows ending after this are kept.
+    kept_after: Vec<Option<i64>>,
+    /// Per group, its windows ending at or before this are closed.
+    closed_through: Vec<Option<i64>>,
+}
+
+impl WindowsNow {
+    fn kept(&self, &(group, end): &(usize, i64)) -> bool {
+        self.kept_after[group].is_none_or(|after| end > after)
+    }
+
+    fn closed(&self, group: usize, end_ms: i64) -> bool {
+        self.closed_through[group].is_some_and(|through| end_ms <= through)
+    }
 }
 
 impl Staging {
     /// Stages `states`, applying each to its series' lineages in its
     /// window (§8): a merged one is staged, merged into the staged state,
     /// or, for a closed window still kept, returned to merge into it; one
-    /// of a window past retention is late; a broken one marks its window
-    /// incomplete. A view's group starts at the oldest window of its first
-    /// states, and each group with staged windows is to close through its
-    /// newest. Counts each state's outcome in `metrics`.
+    /// of a window past retention is late; one that came before its base
+    /// is held until the base comes, and applied then (with the records
+    /// held after it), at `now`. A view's group starts at the oldest window
+    /// of its first states, and each group with staged windows is to close
+    /// through its newest. Counts each state's outcome in `metrics`.
     pub fn stage(
         &mut self,
         states: Vec<ArrivedState>,
@@ -588,7 +638,6 @@ impl Staging {
         metrics: &Metrics,
     ) -> StagedRequest {
         let mut request = StagedRequest::default();
-        let report = &mut request.report;
         let mut oldest: BTreeMap<usize, i64> = BTreeMap::new();
         for state in &states {
             let end = oldest.entry(state.group).or_insert(state.end_ms);
@@ -597,119 +646,33 @@ impl Staging {
         for (group, end_ms) in oldest {
             ingestion.start_collector_group(group, end_ms);
         }
+        let windows = WindowsNow {
+            kept_after: ingestion.kept_after_ms(),
+            closed_through: (0..ingestion.group_count())
+                .map(|group| ingestion.closed_through(group))
+                .collect(),
+        };
         // Committed windows no longer kept take no more states.
-        let kept_after = ingestion.kept_after_ms();
-        let kept = |&(group, end): &(usize, i64)| kept_after[group].is_none_or(|after| end > after);
-        self.committed.retain(|window, _| kept(window));
-        self.incomplete.retain(kept);
+        self.committed.retain(|window, _| windows.kept(window));
+        self.incomplete.retain(|window| windows.kept(window));
         let mut newest: BTreeMap<usize, i64> = BTreeMap::new();
         for arrived in states {
-            let view = arrived.node_id;
-            let key = (arrived.group, arrived.end_ms);
-            let window = ClosedWindow {
-                group: arrived.group,
-                end_ms: arrived.end_ms,
-            };
-            let closed = ingestion
-                .closed_through(arrived.group)
-                .is_some_and(|through| arrived.end_ms <= through);
-            if closed && !kept(&key) {
-                report.late_dropped += 1;
-                metrics
-                    .collector_states
-                    .outcome(view, outcome::LATE_DROPPED, 1);
-                continue;
-            }
-            if self.incomplete.contains(&key) {
-                report.incomplete += 1;
-                metrics
-                    .collector_states
-                    .outcome(view, outcome::INCOMPLETE, 1);
-                continue;
-            }
-            let applies = if closed {
-                // A window closed without states (its first come after a
-                // later window's) is stored with them.
-                let lineages = self
-                    .committed
-                    .entry(key)
-                    .or_default()
-                    .entry(arrived.series.id)
-                    .or_default();
-                let applies = arrived.apply_to(lineages);
-                if applies == Applies::Merged {
-                    report.late_merged += 1;
-                    metrics
-                        .collector_states
-                        .outcome(view, outcome::LATE_MERGED, 1);
-                    request.late.entry(window).or_default().push(Staged {
-                        series: arrived.series,
-                        state: arrived.state,
-                        lineages: Vec::new(),
-                    });
-                }
-                applies
-            } else {
+            if !windows.closed(arrived.group, arrived.end_ms) {
                 let newest = newest.entry(arrived.group).or_insert(arrived.end_ms);
                 *newest = (*newest).max(arrived.end_ms);
-                let series = self.windows.entry(key).or_default();
-                match series.get_mut(&arrived.series.id) {
-                    None => {
-                        let mut lineages = Vec::new();
-                        let applies = arrived.apply_to(&mut lineages);
-                        if applies == Applies::Merged {
-                            series.insert(
-                                arrived.series.id,
-                                Staged {
-                                    series: arrived.series,
-                                    state: arrived.state,
-                                    lineages,
-                                },
-                            );
-                            report.staged += 1;
-                            metrics.collector_states.outcome(view, outcome::STAGED, 1);
+            }
+            // Applied, it releases the record held after it, if any.
+            let mut next = Some(arrived);
+            while let Some(arrived) = next.take() {
+                let (key, sequence) = (arrived.held_key(), arrived.sequence);
+                let applies = self.apply(arrived, &windows, now, &mut request, metrics);
+                if applies == Some(Applies::Merged) {
+                    if let Some(held) = self.held.get_mut(&key) {
+                        next = held.remove(&(sequence + 1)).map(|held| held.state);
+                        if held.is_empty() {
+                            self.held.remove(&key);
                         }
-                        applies
                     }
-                    Some(staged) => {
-                        let mut lineages = staged.lineages.clone();
-                        let applies = arrived.apply_to(&mut lineages);
-                        if applies == Applies::Merged {
-                            match staged.state.merge_with(&*arrived.state) {
-                                Ok(merged) => {
-                                    staged.state = Arc::from(merged);
-                                    staged.lineages = lineages;
-                                    report.merged += 1;
-                                    metrics.collector_states.outcome(view, outcome::MERGED, 1);
-                                }
-                                Err(error) => {
-                                    *report.rejected.entry(reject::MERGE).or_default() += 1;
-                                    metrics
-                                        .collector_states
-                                        .rejected(Some(view), reject::MERGE, 1);
-                                    tracing::warn!(view, %error, "a collector state does not merge with the staged one");
-                                }
-                            }
-                        }
-                        applies
-                    }
-                }
-            };
-            match applies {
-                Applies::Merged => {}
-                Applies::Duplicate => {
-                    report.duplicate += 1;
-                    metrics
-                        .collector_states
-                        .outcome(view, outcome::DUPLICATE, 1);
-                }
-                Applies::Broken => {
-                    report.incomplete += 1;
-                    metrics
-                        .collector_states
-                        .outcome(view, outcome::INCOMPLETE, 1);
-                    self.incomplete.insert(key);
-                    request.incomplete.push(window);
                 }
             }
         }
@@ -719,14 +682,191 @@ impl Staging {
         request
     }
 
-    /// Not implemented yet: nothing is held.
+    /// Applies one record (see [`Self::stage`]); what it did to its
+    /// lineages, `None` when it was dropped before any lineage rule (late,
+    /// or of an incomplete window) or did not merge.
+    fn apply(
+        &mut self,
+        arrived: ArrivedState,
+        windows: &WindowsNow,
+        now: ClockReading,
+        request: &mut StagedRequest,
+        metrics: &Metrics,
+    ) -> Option<Applies> {
+        let view = arrived.node_id;
+        let key = (arrived.group, arrived.end_ms);
+        let report = &mut request.report;
+        let closed = windows.closed(arrived.group, arrived.end_ms);
+        if closed && !windows.kept(&key) {
+            report.late_dropped += 1;
+            metrics
+                .collector_states
+                .outcome(view, outcome::LATE_DROPPED, 1);
+            return None;
+        }
+        if self.incomplete.contains(&key) {
+            report.incomplete += 1;
+            metrics
+                .collector_states
+                .outcome(view, outcome::INCOMPLETE, 1);
+            return None;
+        }
+        let series = arrived.series.id;
+        let mut lineages_after = if closed {
+            self.committed
+                .get(&key)
+                .and_then(|lineages| lineages.get(&series))
+                .cloned()
+        } else {
+            self.windows
+                .get(&key)
+                .and_then(|staged| staged.get(&series))
+                .map(|staged| staged.lineages.clone())
+        }
+        .unwrap_or_default();
+        let applies = arrived.apply_to(&mut lineages_after);
+        match applies {
+            Applies::Duplicate => {
+                report.duplicate += 1;
+                metrics
+                    .collector_states
+                    .outcome(view, outcome::DUPLICATE, 1);
+            }
+            Applies::Ahead => {
+                let held = self.held.entry(arrived.held_key()).or_default();
+                match held.entry(arrived.sequence) {
+                    std::collections::btree_map::Entry::Occupied(_) => {
+                        report.duplicate += 1;
+                        metrics
+                            .collector_states
+                            .outcome(view, outcome::DUPLICATE, 1);
+                    }
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        report.held += 1;
+                        metrics.collector_states.outcome(view, outcome::HELD, 1);
+                        slot.insert(Held {
+                            state: arrived,
+                            since_ms: now.monotonic_ms,
+                        });
+                    }
+                }
+            }
+            Applies::Merged if closed => {
+                // A window closed without states (its first come after a
+                // later window's) is stored with them.
+                self.committed
+                    .entry(key)
+                    .or_default()
+                    .insert(series, lineages_after);
+                report.late_merged += 1;
+                metrics
+                    .collector_states
+                    .outcome(view, outcome::LATE_MERGED, 1);
+                request
+                    .late
+                    .entry(ClosedWindow {
+                        group: arrived.group,
+                        end_ms: arrived.end_ms,
+                    })
+                    .or_default()
+                    .push(Staged {
+                        series: arrived.series,
+                        state: arrived.state,
+                        lineages: Vec::new(),
+                    });
+            }
+            Applies::Merged => {
+                let series = self.windows.entry(key).or_default();
+                match series.get_mut(&arrived.series.id) {
+                    None => {
+                        series.insert(
+                            arrived.series.id,
+                            Staged {
+                                series: arrived.series,
+                                state: arrived.state,
+                                lineages: lineages_after,
+                            },
+                        );
+                        report.staged += 1;
+                        metrics.collector_states.outcome(view, outcome::STAGED, 1);
+                    }
+                    Some(staged) => match staged.state.merge_with(&*arrived.state) {
+                        Ok(merged) => {
+                            staged.state = Arc::from(merged);
+                            staged.lineages = lineages_after;
+                            report.merged += 1;
+                            metrics.collector_states.outcome(view, outcome::MERGED, 1);
+                        }
+                        Err(error) => {
+                            *report.rejected.entry(reject::MERGE).or_default() += 1;
+                            metrics
+                                .collector_states
+                                .rejected(Some(view), reject::MERGE, 1);
+                            tracing::warn!(view, %error, "a collector state does not merge with the staged one");
+                            return None;
+                        }
+                    },
+                }
+            }
+        }
+        Some(applies)
+    }
+
+    /// Gives up on the records held longer than the reorder wait at `now`
+    /// (their base never came): each one's window, if still kept, is marked
+    /// incomplete, and every record held for it is dropped, counted
+    /// `incomplete` (or `late_dropped` for a window past retention).
+    /// Returns the windows newly marked, for the view store.
     pub fn expire_held(
         &mut self,
-        _ingestion: &Ingestion,
-        _now: ClockReading,
-        _metrics: &Metrics,
+        ingestion: &Ingestion,
+        now: ClockReading,
+        metrics: &Metrics,
     ) -> Vec<ClosedWindow> {
-        Vec::new()
+        let wait_ms = ingestion.collector_reorder_wait_ms();
+        let expired: BTreeSet<(usize, i64)> = self
+            .held
+            .iter()
+            .filter(|(_, held)| {
+                held.values()
+                    .any(|h| now.monotonic_ms.saturating_sub(h.since_ms) >= wait_ms)
+            })
+            .map(|(&(group, end_ms, ..), _)| (group, end_ms))
+            .collect();
+        if expired.is_empty() {
+            return Vec::new();
+        }
+        let kept_after = ingestion.kept_after_ms();
+        let mut marked = Vec::new();
+        for (group, end_ms) in expired {
+            let kept = kept_after[group].is_none_or(|after| end_ms > after);
+            let keys: Vec<HeldKey> = self
+                .held
+                .range((group, end_ms, 0, 0)..=(group, end_ms, u32::MAX, u64::MAX))
+                .map(|(&key, _)| key)
+                .collect();
+            for key in keys {
+                for held in self
+                    .held
+                    .remove(&key)
+                    .into_iter()
+                    .flat_map(|h| h.into_values())
+                {
+                    let what = if kept {
+                        outcome::INCOMPLETE
+                    } else {
+                        outcome::LATE_DROPPED
+                    };
+                    metrics
+                        .collector_states
+                        .outcome(held.state.node_id, what, 1);
+                }
+            }
+            if kept && self.incomplete.insert((group, end_ms)) {
+                marked.push(ClosedWindow { group, end_ms });
+            }
+        }
+        marked
     }
 
     /// The states staged for `window`, removed, for it to commit; empty
