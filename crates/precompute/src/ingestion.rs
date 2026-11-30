@@ -49,7 +49,8 @@ use asap_executor::runtime::{Limits, RunContext, Scope};
 use asap_executor::values::{Batch, SchemaRef};
 use futures::executor::block_on;
 use storage::store::{
-    millis, window_end, RawData, RawSample, RawShards, RunStore, SeriesPartition, ViewStore,
+    millis, window_end, PanesToCompress, RawData, RawSample, RawShards, RunStore, SeriesPartition,
+    ViewStore,
 };
 
 use common::MAX_TIME_MS;
@@ -1092,19 +1093,26 @@ impl Routing {
 
     /// Seals and evicts `raw_data` as the ingestion stands: compacts the
     /// panes the watermark has passed and drops the panes at or before
-    /// each metric's cutoff.
-    pub(crate) fn maintain(&self, raw_data: &mut RawData, watermark_ms: Option<i64>) {
+    /// each metric's cutoff. Returns the panes kept only for windows
+    /// computed again, to compress off the ingest thread
+    /// ([`RawData::install_compressed`]).
+    pub(crate) fn maintain(
+        &self,
+        raw_data: &mut RawData,
+        watermark_ms: Option<i64>,
+    ) -> Vec<PanesToCompress> {
         if let Some(watermark_ms) = watermark_ms {
             raw_data.seal_through(watermark_ms);
-        }
-        for (metric, through) in &self.compress_through {
-            raw_data.compress_through(metric, *through);
         }
         for (metric, cutoff) in &self.cutoffs {
             if let Some(cutoff) = cutoff {
                 raw_data.evict_through(metric, *cutoff);
             }
         }
+        self.compress_through
+            .iter()
+            .filter_map(|(metric, through)| raw_data.panes_to_compress(metric, *through))
+            .collect()
     }
 }
 

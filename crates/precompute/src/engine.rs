@@ -38,7 +38,8 @@ use storage::memory_budget::serve_view_cache;
 use storage::persist::ViewFiles;
 use storage::persist_pool::{PersistBacklog, PersistOptions, PersistPool};
 use storage::store::{
-    PublishedStore, RawData, RawSample, RawShards, SeriesPartition, ViewStore, ViewTier, WindowSlot,
+    CompressedPanes, PanesToCompress, PublishedStore, RawData, RawSample, RawShards,
+    SeriesPartition, ViewStore, ViewTier, WindowSlot,
 };
 use tokio::sync::oneshot;
 
@@ -483,9 +484,17 @@ impl InstalledPrecompute {
         let (commands, command_receiver) = channel();
         let (jobs, job_receiver) = sync_channel(options.max_precompute_backlog.max(1));
 
+        // Raw panes kept only for windows computed again are compressed on
+        // one thread of their own, off the ingest shards: each shard sends
+        // the panes to compress and installs what comes back.
+        let (to_compress, compress_inbox) = channel::<(usize, Vec<PanesToCompress>)>();
+        let mut compressed_outboxes = Vec::new();
         let mut shards = Vec::new();
         for (index, raw_data) in raw_shards.iter().enumerate() {
             let (shard, messages) = channel();
+            let (compressed_outbox, compressed) = channel::<CompressedPanes>();
+            compressed_outboxes.push(compressed_outbox);
+            let to_compress = to_compress.clone();
             let (coordinator, raw_data) = (commands.clone(), raw_data.clone());
             let shard_shared = shared.clone();
             let guard = RunningGuard(running.clone());
@@ -522,10 +531,22 @@ impl InstalledPrecompute {
                         &shard_shared,
                         delay,
                         push,
+                        (to_compress, compressed),
                     );
                 })?;
             shards.push(shard);
         }
+        drop(to_compress);
+        // Ends when every shard has.
+        std::thread::Builder::new()
+            .name("raw-compress".into())
+            .spawn(move || {
+                for (shard, panes) in compress_inbox {
+                    for panes in panes {
+                        let _ = compressed_outboxes[shard].send(panes.encode());
+                    }
+                }
+            })?;
         let ingest_guard = RunningGuard(running.clone());
         let ingest_shared = shared.clone();
         let coordinator_shards = shards.clone();
@@ -790,6 +811,7 @@ fn flush(shards: &[Sender<ShardMessage>], shared: &Shared) -> ClockReading {
 /// An ingest shard: routes and appends the samples of its series to its
 /// own raw data, seals and evicts it when told, and reports its state to
 /// the coordinator after each message.
+#[allow(clippy::too_many_arguments)]
 fn serve_shard(
     index: usize,
     mut raw_data: Arc<RawData>,
@@ -798,6 +820,10 @@ fn serve_shard(
     shared: &Shared,
     delay: std::time::Duration,
     mut push: Option<PushShard>,
+    (to_compress, compressed): (
+        Sender<(usize, Vec<PanesToCompress>)>,
+        Receiver<CompressedPanes>,
+    ),
 ) {
     let mut newest_ms: Option<i64> = None;
     // A message taken while draining a batch, to run next.
@@ -829,7 +855,14 @@ fn serve_shard(
                 routing,
                 watermark_ms,
             } => {
-                routing.maintain(Arc::make_mut(&mut raw_data), watermark_ms);
+                let raw = Arc::make_mut(&mut raw_data);
+                for panes in compressed.try_iter() {
+                    raw.install_compressed(panes);
+                }
+                let panes = routing.maintain(raw, watermark_ms);
+                if !panes.is_empty() {
+                    let _ = to_compress.send((index, panes));
+                }
                 awaiting_routing = false;
                 if held.is_empty() {
                     continue;
