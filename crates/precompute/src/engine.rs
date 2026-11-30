@@ -1312,18 +1312,21 @@ fn serve_ingest(
             }
         }
         // Each closed collector view window's staged states, for the
-        // committer to make its rows; a window with none is not stored.
+        // committer to make its rows. A window with none (a feed gap) is
+        // stored empty, as an idle window built here is; states coming
+        // later merge into it.
         let mut collector_states = HashMap::new();
         let collector_states_metrics = &shared.metrics.collector_states;
         for &window in closed.iter().filter(|w| ingestion.is_collector(w.group)) {
             let states = staging.take(window);
             let view = collector.view_of_group(window.group);
-            if states.is_empty() {
-                collector_states_metrics.window(view, outcome::EMPTY);
+            let outcome = if states.is_empty() {
+                outcome::EMPTY
             } else {
-                collector_states_metrics.window(view, outcome::COMMITTED);
-                collector_states.insert(window, states);
-            }
+                outcome::COMMITTED
+            };
+            collector_states_metrics.window(view, outcome);
+            collector_states.insert(window, states);
         }
         // States of windows skipped as past their view's retention.
         for group in (0..pushed.len()).filter(|&g| ingestion.is_collector(g)) {
@@ -1335,7 +1338,6 @@ fn serve_ingest(
                 }
             }
         }
-        closed.retain(|w| !ingestion.is_collector(w.group) || collector_states.contains_key(w));
         if !queue_refreshes(
             &closed,
             &snapshot,

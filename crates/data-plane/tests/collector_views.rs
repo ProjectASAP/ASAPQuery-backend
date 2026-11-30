@@ -540,9 +540,9 @@ async fn a_window_answers_once_its_request_returns() {
 /// Two collectors, the second lagging more than a window behind: the first
 /// sends every window but one, `(E − W, E]`, three windows before the
 /// newest; the second's states of that window come after the later windows
-/// committed. The window is stored behind the newest, the wider level
-/// built from it is computed again, and the answer equals one data plane's
-/// that got every state on time: no window is lost.
+/// committed. The window, stored empty meanwhile, takes the states, the
+/// wider level built from it is computed again, and the answer equals one
+/// data plane's that got every state on time: no window is lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_window_whose_first_states_come_after_a_later_windows_is_stored() {
     let (plan, node, width_ms, alpha) = plan_for(&common::inputs(false));
@@ -555,8 +555,9 @@ async fn a_window_whose_first_states_come_after_a_later_windows_is_stored() {
         .into_iter()
         .partition(|s| s.end_ms == lagging_end);
     assert_eq!(post(&app, body(&plan, node, width_ms, &on_time)).await, 0);
-    let (status, _, _) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
-    assert_ne!(status, StatusCode::OK, "a window is missing");
+    // The lagging window is stored empty meanwhile: answered without it.
+    let (status, _, before) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
     assert_eq!(post(&app, body(&plan, node, width_ms, &lagging)).await, 0);
     let line = |outcome: &str| {
         format!("asap_collector_states_total{{view=\"{node}\",outcome=\"{outcome}\"}}")
@@ -637,10 +638,10 @@ async fn a_feed_gap_is_stored_empty_and_answered() {
 /// States failing a check are rejected with their reason and reported as
 /// rejected points: another plan's, an unknown view's, another key's (θ),
 /// a window not on the view's grid, and bytes that are not the view's
-/// sketch. A window with no state is not stored, so the query reading it
-/// is not answered.
+/// sketch. A window with no state is counted `empty` (and stored empty:
+/// [`a_feed_gap_is_stored_empty_and_answered`]).
 #[tokio::test(flavor = "multi_thread")]
-async fn bad_states_are_rejected_and_a_window_without_states_is_missing() {
+async fn bad_states_are_rejected_and_a_window_without_states_is_counted() {
     let (plan, node, width_ms, alpha) = plan();
     let time_ms = query_time_ms();
     let (app, state) = collector_data_plane(&plan, node);
@@ -725,8 +726,6 @@ async fn bad_states_are_rejected_and_a_window_without_states_is_missing() {
         1.0,
     )
     .await;
-    let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
-    assert_ne!(status, StatusCode::OK, "{answer}");
 }
 
 /// `body` with its one metric changed by `edit`.
