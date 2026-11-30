@@ -812,9 +812,10 @@ cover it), in the view store. A query run reading an incomplete window
 fails as one reading a window not stored (`NotReady`), so the dispatcher
 forwards the query to the fallback store and no plausible result is
 returned from the plan. Cached results that read the window become stale.
-The mark stays until the window leaves the view's retention; records of
-the window are still applied, but do not clear it. Each record that breaks
-a lineage is counted (`incomplete`).
+The mark stays until the window leaves the view's retention; later records
+of the window are no longer applied, since none can clear it. Each record
+that breaks a lineage, or comes for an incomplete window, is counted
+(`incomplete`).
 
 **Resynchronization.** The reference protocol resynchronizes a broken
 lineage with a full checkpoint. Collector views have no channel from the
