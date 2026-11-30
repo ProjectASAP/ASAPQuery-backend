@@ -30,8 +30,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use asap_executor::planner::ir::schema::{FieldDataType, PROMQL_SERIES_IDENTITY};
-use asap_executor::planner::ir::{ASAPOp, Operator};
+use asap_executor::planner::ir::schema::{DataType, FieldDataType, PROMQL_SERIES_IDENTITY};
+use asap_executor::planner::ir::{ASAPOp, NonASAPOp, Operator};
 use asap_executor::planner::plan::materialized_view::ViewStateKey;
 use asap_executor::planner::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_executor::summary_kernels::factory::create_planner_accumulator;
@@ -251,6 +251,9 @@ struct CollectorView {
     window_end_column: Option<usize>,
     identity_column: usize,
     state_column: usize,
+    /// Where each label it keeps beside the series identity is, by label
+    /// name (a grouped query's chain keeps its grouping labels).
+    label_columns: Vec<(usize, String)>,
 }
 
 /// The installed plan's collector views: what checks a state and turns
@@ -292,19 +295,21 @@ impl CollectorViews {
             let fail = |why: String| anyhow::anyhow!("collector view {id}: {why}");
             let width_ms = precompute.width_ms(group);
             let node = index.nodes[&id];
-            let (summary_type, input) = match &node.payload {
+            let (summary_type, input, child) = match &node.payload {
                 Operator::ASAP(
                     ASAPOp::SummaryTumblingWindowChain {
                         summary_type,
                         input,
+                        child,
                         ..
                     }
                     | ASAPOp::SummaryAgg {
                         summary_type,
                         input,
+                        child,
                         ..
                     },
-                ) => (summary_type, input),
+                ) => (summary_type, input, child),
                 other => return Err(fail(format!("builds no summary: {other:?}"))),
             };
             let template =
@@ -316,14 +321,24 @@ impl CollectorViews {
             let metrics = index.metrics_below(&[id], &BTreeSet::new());
             let [source_metric] = <[String; 1]>::try_from(metrics.into_iter().collect::<Vec<_>>())
                 .map_err(|metrics| fail(format!("reads metrics {metrics:?}, not one")))?;
+            // Over a `Scan`, a text column is a label of the series, as a
+            // raw-data read fills it: the row of a series' state carries it.
+            let over_scan = matches!(
+                index.nodes[child].payload,
+                Operator::NonASAP(NonASAPOp::Scan { .. })
+            );
             let mut identity_column = None;
             let mut state_column = None;
+            let mut label_columns = Vec::new();
             // A chain's rows start with their window's end, its time index.
             let window_end_column = schema.time_index;
             for (column, field) in schema.fields.iter().enumerate() {
                 match &field.dtype {
                     _ if Some(column) == window_end_column => {}
                     _ if field.name == PROMQL_SERIES_IDENTITY => identity_column = Some(column),
+                    FieldDataType::Plain(DataType::Utf8) if over_scan => {
+                        label_columns.push((column, field.name.clone()))
+                    }
                     FieldDataType::Plain(_) => {
                         return Err(fail(format!(
                             "its rows have column {}, which a collector state does not carry",
@@ -351,6 +366,7 @@ impl CollectorViews {
                     window_end_column,
                     identity_column,
                     state_column,
+                    label_columns,
                 },
             );
         }
@@ -515,6 +531,10 @@ impl CollectorViews {
                     row[column] = Value::Timestamp(window.end_ms);
                 }
                 row[view.identity_column] = Value::Utf8(staged.series.identity.clone());
+                let labels = staged.series.labels();
+                for (column, name) in &view.label_columns {
+                    row[*column] = Value::Utf8(labels.get(name).map_or("", String::as_str).into());
+                }
                 row[view.state_column] = Value::Summary {
                     family: family.clone(),
                     state: staged.state,
@@ -791,9 +811,14 @@ mod tests {
     /// The plan of `quantile_over_time(0.99, data[1m])` within 5% over many
     /// series and no raw data: one DDSketch chain, one level.
     fn quantile_sketch_plan() -> common::InstallablePlan {
+        sketch_plan("quantile_over_time(0.99, data[1m])")
+    }
+
+    /// The plan of `query` within 5% over many series and no raw data.
+    fn sketch_plan(query: &str) -> common::InstallablePlan {
         let workload = serde_json::from_value(serde_json::json!({
             "query_workload": {"language": "promql", "repeating_queries": [{
-                "query": "quantile_over_time(0.99, data[1m])",
+                "query": query,
                 "demand": {"fixed_interval_at": {"interval": 10000, "evaluation_phase": 0}},
                 "requirements": {"accuracy": {"max_error": 0.05, "failure_probability": 0.3,
                     "accuracy_scope": "whole_result"}},
@@ -1121,5 +1146,82 @@ mod tests {
         };
         assert_eq!(CollectorViewOptions::from(&file).idle_close_ms, 5_000);
         assert_eq!(CollectorViewOptions::default().idle_close_ms, 8_000);
+    }
+
+    /// A grouped query's chain keeps the grouping labels beside the series
+    /// identity: as a collector view it is installed, and each row takes
+    /// its labels from its state's series, empty when the series lacks
+    /// one, as a raw-data read fills a label column.
+    #[test]
+    fn a_collector_views_label_columns_come_from_its_series_labels() {
+        let plan = sketch_plan("max by (region, service) (quantile_over_time(0.99, data[1m]))");
+        let views = plan.materialized_views().unwrap();
+        let [view] = views.as_slice() else {
+            panic!("one chain: {views:?}");
+        };
+        let options = CollectorViewOptions {
+            plan_id: None,
+            views: BTreeSet::from([view.node_id]),
+            ..CollectorViewOptions::default()
+        };
+        let (ingestion, precompute) = Ingestion::new(
+            &plan.dag,
+            &views,
+            plan.ingestion_refresh_groups().unwrap(),
+            IngestionOptions::default(),
+            asap_executor::runtime::Limits { max_bytes: 1 << 30 },
+            &options,
+        )
+        .unwrap();
+        let collector = CollectorViews::new(&plan.dag, &ingestion, &precompute, 0).unwrap();
+        let installed = &collector.views[&view.node_id];
+        let column = |name: &str| {
+            let at = installed.schema.fields.iter().position(|f| f.name == name);
+            at.unwrap_or_else(|| panic!("the chain keeps no {name}: {:?}", installed.schema))
+        };
+        let (region, service) = (column("region"), column("service"));
+        let state = || {
+            let mut sketch = DdSketch::new(0.01);
+            sketch.try_add(&1.5).unwrap();
+            installed
+                .decoder
+                .decode(&sketch.to_asapv1().unwrap())
+                .unwrap()
+        };
+        let full = intern_pairs(&[("__name__", "data"), ("region", "eu"), ("service", "api")]);
+        let partial = intern_pairs(&[("__name__", "data"), ("region", "us")]);
+        let staged = [full, partial]
+            .into_iter()
+            .map(|series| Staged {
+                series,
+                state: state(),
+                lineages: Vec::new(),
+            })
+            .collect();
+        let window = ClosedWindow {
+            group: installed.group,
+            end_ms: 10 * installed.width_ms,
+        };
+        let Computed::Ran(mut ran) = collector.rows(window, staged).unwrap() else {
+            unreachable!("a collector window is run");
+        };
+        let rows = ran.remove(0).1.remove(0).to_rows();
+        let text = |value: &Value| match value {
+            Value::Utf8(text) => text.to_string(),
+            other => panic!("not a text: {other:?}"),
+        };
+        let labels: Vec<[String; 3]> = rows
+            .iter()
+            .map(|row| {
+                [installed.identity_column, region, service].map(|column| text(&row[column]))
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                [full.identity.to_string(), "eu".into(), "api".into()],
+                [partial.identity.to_string(), "us".into(), String::new()],
+            ]
+        );
     }
 }
