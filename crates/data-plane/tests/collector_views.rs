@@ -635,6 +635,44 @@ async fn a_feed_gap_is_stored_empty_and_answered() {
     assert_eq!(answer, expected);
 }
 
+/// The collector's stream stops: no state comes for 30 s. Its windows close
+/// on the engine's monotonic clock once they end plus the collector's close
+/// delay and skew allowance (8 s) have passed, are stored empty, and a
+/// query over the stop answers as ASAPQuery-backend alone answers from the
+/// same samples (none in the stop).
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_of_a_stopped_collector_close_by_the_clock() {
+    let (plan, node, width_ms, alpha) = plan();
+    let stopped_at = query_time_ms() - 30_000;
+    let at = stopped_at + 30_000;
+    let expected = built_here_without(&plan, at, (stopped_at, at)).await;
+
+    let clock = precompute::ingestion::WallClock::manual(stopped_at + 500);
+    let options = EngineOptions {
+        precompute_mode: PrecomputeMode::Push,
+        collector: CollectorViewOptions {
+            views: BTreeSet::from([node]),
+            ..CollectorViewOptions::default()
+        },
+        clock: clock.clone(),
+        ..no_forward(0)
+    };
+    let (app, _state) = data_plane(&plan, options);
+    let states: Vec<State> = states(alpha, width_ms, at)
+        .into_iter()
+        .filter(|s| s.end_ms <= stopped_at)
+        .collect();
+    assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
+    let (status, _, _) = common::get(&app, &common::instant_uri(QUERY, at / 1000)).await;
+    assert_ne!(status, StatusCode::OK, "the stop's windows are still open");
+    // The clock passes the stop's last window end by the 8 s allowance.
+    clock.set(stopped_at + 500 + 30_000 + 8_000);
+    common::barrier(&app, 0).await;
+    let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, at / 1000)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, expected);
+}
+
 /// States failing a check are rejected with their reason and reported as
 /// rejected points: another plan's, an unknown view's, another key's (θ),
 /// a window not on the view's grid, and bytes that are not the view's
