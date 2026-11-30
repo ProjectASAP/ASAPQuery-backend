@@ -17,7 +17,8 @@
 //!    record already applied is a duplicate. A delta that comes before its
 //!    base (a collector exporting concurrently, or retrying) is held in a
 //!    reorder buffer and applied when its base is. Once one has waited the
-//!    collector's declared close delay with its base still missing
+//!    collector's declared close delay plus the skew allowance with its
+//!    base still missing
 //!    ([`Staging::expire_held`]), its window is marked incomplete
 //!    ([`crate::ingestion::Precompute::mark_incomplete`], kept in the view
 //!    files across a restart), so no query answers from it, and its later
@@ -63,8 +64,9 @@ pub struct CollectorViewOptions {
     pub idle_close_ms: u64,
     /// How long a record that came before its base (a collector exporting
     /// concurrently) is held for its base, on the monotonic clock: the
-    /// collector's declared window close delay. Its window is marked
-    /// incomplete only once this has passed with the base still missing.
+    /// collector's declared window close delay plus the skew allowance, as
+    /// the idle close. Its window is marked incomplete only once this has
+    /// passed with the base still missing.
     pub reorder_wait_ms: u64,
 }
 
@@ -83,7 +85,7 @@ impl Default for CollectorViewOptions {
             plan_id: None,
             views: BTreeSet::new(),
             idle_close_ms: DEFAULT_WINDOW_CLOSE_DELAY_MS + CLOCK_SKEW_ALLOWANCE_MS,
-            reorder_wait_ms: DEFAULT_WINDOW_CLOSE_DELAY_MS,
+            reorder_wait_ms: DEFAULT_WINDOW_CLOSE_DELAY_MS + CLOCK_SKEW_ALLOWANCE_MS,
         }
     }
 }
@@ -92,7 +94,7 @@ impl From<&common::CollectorViewsFile> for CollectorViewOptions {
     /// The collector views a collector-views file lists, of its plan;
     /// windows close on the clock after the collector's declared close
     /// delay plus the skew allowance, and a record is held for its base
-    /// for the close delay.
+    /// as long.
     fn from(file: &common::CollectorViewsFile) -> Self {
         Self {
             plan_id: Some(file.plan_id.clone()),
@@ -100,7 +102,9 @@ impl From<&common::CollectorViewsFile> for CollectorViewOptions {
             idle_close_ms: file
                 .window_close_delay_ms
                 .saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
-            reorder_wait_ms: file.window_close_delay_ms,
+            reorder_wait_ms: file
+                .window_close_delay_ms
+                .saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
         }
     }
 }
@@ -1298,7 +1302,8 @@ mod tests {
     }
 
     /// A held record whose base has not come once the reorder wait (the
-    /// collector's declared close delay) has passed marks its window
+    /// collector's declared close delay plus the skew allowance) has passed
+    /// marks its window
     /// incomplete, once, and the window's other held records are dropped;
     /// later records of the window are not applied. Before the wait,
     /// nothing is marked; other windows are untouched.

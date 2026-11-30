@@ -256,7 +256,7 @@ state is a record of its series' lineage in its window (a full, then
 deltas, numbered per collector instance, in a binary lineage frame in
 front of the state's bytes): a repeated record is ignored, a delta that
 comes before its base is held until the base comes, and a base still
-missing after the collector's declared close delay marks the window
+missing after the collector's declared close delay plus 2 s marks the window
 incomplete, so queries reading it are forwarded (also after a restart:
 the mark is kept in the view files). A stopped collector's windows close after its
 declared delay plus 2 s. It refuses a file of another plan.
