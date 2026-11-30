@@ -57,6 +57,8 @@ pub struct CollectorViewOptions {
     /// window: the collector's window close delay and an allowance for
     /// clock skew. States of it coming later merge in.
     pub idle_close_ms: u64,
+    /// Not implemented yet: how long a record waits for its base.
+    pub reorder_wait_ms: u64,
 }
 
 /// What the idle close allows for clock skew between the collector and
@@ -71,6 +73,7 @@ impl Default for CollectorViewOptions {
             plan_id: None,
             views: BTreeSet::new(),
             idle_close_ms: 6_000 + CLOCK_SKEW_ALLOWANCE_MS,
+            reorder_wait_ms: 0,
         }
     }
 }
@@ -86,6 +89,7 @@ impl From<&common::CollectorViewsFile> for CollectorViewOptions {
             idle_close_ms: file
                 .window_close_delay_ms
                 .saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
+            reorder_wait_ms: 0,
         }
     }
 }
@@ -130,6 +134,8 @@ pub struct CollectorStateIngestReport {
     /// full), or any record of a window already incomplete. Its window is
     /// marked incomplete.
     pub incomplete: u64,
+    /// Not implemented yet: held for its base.
+    pub held: u64,
     /// Rejected, by reason ([`reject`]).
     pub rejected: BTreeMap<&'static str, u64>,
 }
@@ -551,6 +557,8 @@ pub(crate) struct Staging {
     /// The windows a broken lineage made incomplete, while kept: their
     /// records are no longer applied.
     incomplete: BTreeSet<(usize, i64)>,
+    /// Not implemented yet: the reorder buffer.
+    held: BTreeMap<(usize, i64), ()>,
 }
 
 /// What [`Staging::stage`] did with a request's states.
@@ -709,6 +717,16 @@ impl Staging {
             ingestion.collector_arrived(group, end_ms, now);
         }
         request
+    }
+
+    /// Not implemented yet: nothing is held.
+    pub fn expire_held(
+        &mut self,
+        _ingestion: &Ingestion,
+        _now: ClockReading,
+        _metrics: &Metrics,
+    ) -> Vec<ClosedWindow> {
+        Vec::new()
     }
 
     /// The states staged for `window`, removed, for it to commit; empty
@@ -1047,22 +1065,29 @@ mod tests {
         assert_eq!(request.late.values().map(Vec::len).sum::<usize>(), 2);
     }
 
-    /// A delta after a gap (sequence 2 with 1 lost), a delta of an epoch
-    /// whose full never came (a restarted collector's lost full), and a
-    /// delta of a window with no lineage are never applied: each marks its
-    /// window incomplete, once, and later records of the window are not
-    /// applied either. Windows with whole lineages are untouched, staged or
-    /// committed.
+    /// Monotonic (and wall-clock) time `ms`.
+    fn at(ms: i64) -> ClockReading {
+        ClockReading {
+            wall_ms: ms,
+            monotonic_ms: ms,
+        }
+    }
+
+    /// A collector exporting concurrently: a delta that comes before its
+    /// lineage's previous record, and a new epoch's delta before its full,
+    /// are held, then applied in order once their bases come (in a closed
+    /// window through the late merge path, in an open one staged). A
+    /// repeat of a held record is a duplicate. Nothing is incomplete.
     #[test]
-    fn a_broken_lineage_marks_its_window_incomplete() {
+    fn records_before_their_base_wait_for_it() {
         let (mut ingestion, width) = ingestion();
         let metrics = Metrics::new(&[]);
         let mut staging = Staging::default();
-        let (first, second, third) = (100 * width, 101 * width, 102 * width);
+        let (first, second) = (100 * width, 101 * width);
         staging.stage(
-            vec![record(0, first, 1, 0), record(0, second, 1, 0)],
+            vec![record(0, first, 1, 0)],
             &mut ingestion,
-            ClockReading::default(),
+            at(0),
             &metrics,
         );
         for window in ingestion.close() {
@@ -1070,44 +1095,143 @@ mod tests {
         }
         let request = staging.stage(
             vec![
-                // A gap in the committed first window.
+                record(0, first, 1, 3),
                 record(0, first, 1, 2),
-                // The second window's lineage of epoch 1 is whole; a new
-                // epoch's delta has no full.
-                record(0, second, 1, 1),
-                record(0, second, 2, 1),
-                // A staged window: a delta before any full.
-                record(0, third, 1, 1),
-                // The first window again: incomplete, not applied.
-                record(0, first, 3, 0),
+                record(0, first, 2, 1),
+                record(0, first, 1, 3),
             ],
             &mut ingestion,
-            ClockReading::default(),
+            at(10),
             &metrics,
         );
         let report = &request.report;
-        assert_eq!((report.late_merged, report.incomplete), (1, 4));
         assert_eq!(
-            request
-                .incomplete
-                .iter()
-                .map(|w| w.end_ms)
-                .collect::<Vec<_>>(),
-            [first, second, third]
+            (report.held, report.duplicate, report.late_merged),
+            (3, 1, 0)
         );
-        // The first window's lineage stayed at sequence 0: the gap's delta
-        // was not taken as its base.
+        assert!(request.late.is_empty());
+        let request = staging.stage(
+            vec![record(0, first, 1, 1), record(0, first, 2, 0)],
+            &mut ingestion,
+            at(20),
+            &metrics,
+        );
+        let report = &request.report;
+        assert_eq!(
+            (report.late_merged, report.held, report.incomplete),
+            (5, 0, 0)
+        );
+        assert_eq!(
+            request.late[&ClosedWindow {
+                group: 0,
+                end_ms: first
+            }]
+                .len(),
+            5
+        );
+        assert!(staging.held.is_empty());
         assert_eq!(
             staging.committed[&(0, first)].values().next().unwrap(),
-            &vec![Lineage {
-                epoch: 1,
-                last_sequence: 0
+            &vec![
+                Lineage {
+                    epoch: 1,
+                    last_sequence: 3
+                },
+                Lineage {
+                    epoch: 2,
+                    last_sequence: 1
+                }
+            ]
+        );
+        // An open window: the delta first, then its full, in one request.
+        let request = staging.stage(
+            vec![record(0, second, 1, 1), record(0, second, 1, 0)],
+            &mut ingestion,
+            at(30),
+            &metrics,
+        );
+        let report = &request.report;
+        assert_eq!((report.held, report.staged, report.merged), (1, 1, 1));
+        assert!(staging
+            .expire_held(&ingestion, at(1_000_000), &metrics)
+            .is_empty());
+    }
+
+    /// A held record whose base has not come once the reorder wait (the
+    /// collector's declared close delay) has passed marks its window
+    /// incomplete, once, and the window's other held records are dropped;
+    /// later records of the window are not applied. Before the wait,
+    /// nothing is marked; other windows are untouched.
+    #[test]
+    fn a_base_missing_past_the_reorder_wait_marks_its_window_incomplete() {
+        let (mut ingestion, width) = ingestion();
+        let wait = CollectorViewOptions::default().reorder_wait_ms as i64;
+        let metrics = Metrics::new(&[]);
+        let mut staging = Staging::default();
+        let (first, second, third) = (100 * width, 101 * width, 102 * width);
+        staging.stage(
+            vec![record(0, first, 1, 0), record(0, second, 1, 0)],
+            &mut ingestion,
+            at(0),
+            &metrics,
+        );
+        for window in ingestion.close() {
+            staging.take(window);
+        }
+        // A gap in the first window (sequence 1 lost), and a new epoch's
+        // delta whose full was lost.
+        let request = staging.stage(
+            vec![record(0, first, 1, 2), record(0, first, 2, 1)],
+            &mut ingestion,
+            at(100),
+            &metrics,
+        );
+        assert_eq!(request.report.held, 2);
+        assert!(staging
+            .expire_held(&ingestion, at(100 + wait - 1), &metrics)
+            .is_empty());
+        assert_eq!(
+            staging.expire_held(&ingestion, at(100 + wait), &metrics),
+            [ClosedWindow {
+                group: 0,
+                end_ms: first
             }]
         );
+        assert!(staging.held.is_empty());
+        // Its base, late: the window is incomplete, nothing is applied.
+        let request = staging.stage(
+            vec![record(0, first, 1, 1), record(0, second, 1, 1)],
+            &mut ingestion,
+            at(200 + wait),
+            &metrics,
+        );
+        let report = &request.report;
+        assert_eq!((report.incomplete, report.late_merged), (1, 1));
+        assert_eq!(
+            request.late.keys().map(|w| w.end_ms).collect::<Vec<_>>(),
+            [second]
+        );
+        // An open window's delta whose full never comes.
+        staging.stage(
+            vec![record(0, third, 1, 1)],
+            &mut ingestion,
+            at(300 + wait),
+            &metrics,
+        );
+        assert_eq!(
+            staging.expire_held(&ingestion, at(300 + 2 * wait), &metrics),
+            [ClosedWindow {
+                group: 0,
+                end_ms: third
+            }]
+        );
+        assert!(staging
+            .expire_held(&ingestion, at(400 + 2 * wait), &metrics)
+            .is_empty());
     }
 
     /// A collector-views file's declared close delay, plus the skew
-    /// allowance, is the idle close.
+    /// allowance, is the idle close; the delay alone is the reorder wait.
     #[test]
     fn the_idle_close_is_the_files_close_delay_plus_skew() {
         let plan = one_query_plan("sum_over_time(data[1m])", false);
@@ -1119,7 +1243,15 @@ mod tests {
             outputs: Vec::new(),
             dag: plan.dag.clone(),
         };
-        assert_eq!(CollectorViewOptions::from(&file).idle_close_ms, 5_000);
-        assert_eq!(CollectorViewOptions::default().idle_close_ms, 8_000);
+        let options = CollectorViewOptions::from(&file);
+        assert_eq!(
+            (options.idle_close_ms, options.reorder_wait_ms),
+            (5_000, 3_000)
+        );
+        let default = CollectorViewOptions::default();
+        assert_eq!(
+            (default.idle_close_ms, default.reorder_wait_ms),
+            (8_000, 6_000)
+        );
     }
 }
