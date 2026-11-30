@@ -2417,6 +2417,88 @@ mod tests {
         assert_eq!(read(&compressed), read(&columnar));
     }
 
+    /// Requests out of time order (concurrent senders) each add a chunk of
+    /// their own rather than rebuilding the pane: reads return exactly the
+    /// rows, in the order, one pane sorted by time (equal times in arrival
+    /// order) returns, before and after sealing, and after a late request
+    /// into a sealed pane; sealing leaves one chunk per pane.
+    #[test]
+    fn out_of_order_requests_read_as_one_sorted_pane() {
+        let schema = schema();
+        let mut requests = samples();
+        // Each pair of requests arrives swapped.
+        for pair in requests.chunks_mut(2) {
+            pair.reverse();
+        }
+        let late = vec![
+            RawSample {
+                timestamp_ms: 9_100,
+                value: 42.0,
+                ..requests[0][0].clone()
+            },
+            RawSample {
+                timestamp_ms: 6_000,
+                value: 43.0,
+                ..requests[0][1].clone()
+            },
+        ];
+        let mut raw = RawData::for_metrics(&["m_store_test".to_string()], 5_000);
+        for request in &requests {
+            let before: Vec<Arc<Chunk>> = raw.chunks().cloned().collect();
+            raw.append(request);
+            // No pane is rebuilt: every chunk held before is still held.
+            let after: Vec<Arc<Chunk>> = raw.chunks().cloned().collect();
+            assert!(before
+                .iter()
+                .all(|chunk| after.iter().any(|kept| Arc::ptr_eq(chunk, kept))));
+        }
+        // What the pane held when each request rebuilt it: every row so
+        // far, stably sorted by time.
+        let sorted_pane = |requests: &[Vec<RawSample>]| {
+            let mut all: Vec<RawSample> = requests.iter().flatten().cloned().collect();
+            all.sort_by_key(|sample| sample.timestamp_ms);
+            let mut reference = RawData::for_metrics(&["m_store_test".to_string()], 5_000);
+            reference.append(&all);
+            reference
+        };
+        let ranges = [
+            None,
+            Some((5_000, 10_000)),
+            Some((2_100, 27_001)),
+            Some((25_000, 40_000)),
+        ];
+        let same = |raw: &RawData, reference: &RawData, step: &str| {
+            for range in ranges {
+                let in_order = |raw: &RawData| -> Vec<String> {
+                    read_rows(raw, &schema, range, None)
+                        .iter()
+                        .map(|row| format!("{row:?}"))
+                        .collect()
+                };
+                assert_eq!(
+                    in_order(raw),
+                    in_order(reference),
+                    "{step}, range {range:?}"
+                );
+            }
+            assert_eq!((raw.len(), raw.bytes()), walked_totals(raw), "{step}");
+        };
+        same(&raw, &sorted_pane(&requests), "unsealed");
+        raw.seal_through(20_000);
+        let panes = &raw.by_metric["m_store_test"].panes;
+        assert!(panes.range(..=20_000).all(|(_, pane)| pane.len() == 1));
+        same(&raw, &sorted_pane(&requests), "sealed");
+        raw.append(&late);
+        requests.push(late);
+        same(
+            &raw,
+            &sorted_pane(&requests),
+            "a late request into sealed panes",
+        );
+        raw.seal_through(20_000);
+        same(&raw, &sorted_pane(&requests), "sealed again");
+    }
+
     /// Compresses the test metric's panes through `through_ms`, here and
     /// now, in blocks of `samples_per_series`.
     fn compress_in_blocks_of(raw: &mut RawData, through_ms: i64, samples_per_series: usize) {
