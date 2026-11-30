@@ -1025,6 +1025,64 @@ async fn late_samples_count_in_the_window_paths_windows() {
     }
 }
 
+/// A refresh group mixing an order-sensitive view (a counter's `rate`,
+/// computed again from raw samples on late data) with other views is run
+/// as two: in push mode the other views are built by push, the
+/// order-sensitive one on the window path, and every answer equals the
+/// window path's, late samples included.
+#[tokio::test(flavor = "multi_thread")]
+async fn order_sensitive_views_leave_the_rest_of_their_group_pushed() {
+    let queries: [Query; 2] = [
+        ("sum_over_time(data[30s])", 10_000),
+        ("rate(data_total[30s])", 10_000),
+    ];
+    let metrics = ["data", "data_total"];
+    let plan = plan(&queries, &metrics, 16, 1000, false);
+    assert!(
+        plan.ingestion_refresh_groups()
+            .unwrap()
+            .iter()
+            .any(|group| group.views.len() >= 2),
+        "the Planner groups both views' windows together"
+    );
+    let times: Vec<i64> = (3..=6).map(|t| t * 10_000).collect();
+    let mut results = Vec::new();
+    for mode in [WINDOW, PUSH] {
+        let (app, _) = install(
+            &plan,
+            EngineOptions {
+                ingestion: IngestionOptions {
+                    allowed_lateness_ms: 5_000,
+                    stream_start_ms: Some(0),
+                    ..IngestionOptions::default()
+                },
+                ..options(mode, 4)
+            },
+        );
+        write_seconds(&app, &metrics, 16, 0, 61).await;
+        barrier(&app, 61_000).await;
+        // Late, into the sealed window (40, 50].
+        post(&app, body(&metrics, 0..4, &[40_500])).await;
+        barrier(&app, 61_000).await;
+        let text = metrics_text(&app).await;
+        let pushed = metric_sum(
+            &text,
+            "asap_phase_runs_total",
+            &["phase=\"precompute_push\""],
+        )
+        .unwrap_or(0.0);
+        results.push((answers(&app, &plan, &times).await, pushed));
+    }
+    assert_eq!(
+        results[1].0, results[0].0,
+        "push answers equal the window path's"
+    );
+    assert!(
+        results[1].1 > 0.0,
+        "the non-order-sensitive views are built by push"
+    );
+}
+
 // ── T14, T15: backpressure and memory reservations ──────────────────────
 
 /// T14. Backpressure goes from the commit backlog to the shard queues to
