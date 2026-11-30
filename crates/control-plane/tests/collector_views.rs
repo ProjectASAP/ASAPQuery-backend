@@ -327,3 +327,45 @@ fn unknown_capabilities_are_refused() {
         .push(json!({"kind": "Filter"}));
     assert!(CollectorCapabilities::from_json(&twice.to_string()).is_err());
 }
+
+/// A view whose states depend on the order of their samples (a counter's,
+/// for `rate`/`increase`) stays in the backend whatever the collector's
+/// capabilities, so a late sample can still compute its window again from
+/// raw samples: the plan of a `rate` gets no collector view, and its
+/// metric is still read raw.
+#[test]
+fn an_order_sensitive_view_stays_in_the_backend() {
+    let workload = serde_json::from_value(json!({
+        "query_workload": {"language": "promql", "repeating_queries": [{
+            "query": "sum by (job) (rate(data_total[5m]))",
+            "demand": {"fixed_interval_at": {"interval": 10000, "evaluation_phase": 0}},
+            "requirements": {},
+            "predictability": {"predictable": {"known_at": null}},
+        }]},
+        "data_workload": {"arrival": {"ingesting": {"rows_per_second": 100000.0}},
+          "sources": {"data_total": {"series_count": 10000, "sample_interval": 100,
+            "metric_type": "counter", "column_signs": {"value": "non_negative"}}}},
+    }))
+    .unwrap();
+    let plan = plan_workload(&workload, &inputs(false)).unwrap().0;
+    let counters: Vec<PhysicalASAPNodeId> = plan
+        .dag
+        .nodes
+        .iter()
+        .filter(|node| {
+            serde_json::to_string(&node.output_schema)
+                .unwrap()
+                .contains("\"Counter\"")
+                && node.is_view()
+        })
+        .map(|node| node.id)
+        .collect();
+    assert!(!counters.is_empty(), "the plan keeps a counter view");
+    let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities())).unwrap();
+    assert!(file.outputs.is_empty(), "{:?}", file.outputs);
+    assert_eq!(file.backend_reads_raw["data_total"], true);
+    for counter in counters {
+        let reason = reasons.iter().find(|(id, _)| *id == counter).map(|(_, r)| r);
+        assert_eq!(format!("{reason:?}"), "Some(OrderSensitive)", "{reasons:?}");
+    }
+}
