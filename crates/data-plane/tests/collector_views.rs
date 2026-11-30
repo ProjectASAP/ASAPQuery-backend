@@ -843,6 +843,7 @@ fn a_collector_views_file_of_another_plan_is_refused() {
         collector: CollectorViewOptions {
             plan_id: Some("another plan".into()),
             views: BTreeSet::from([node]),
+            ..CollectorViewOptions::default()
         },
         ..no_forward(0)
     };
