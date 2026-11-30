@@ -239,6 +239,12 @@ assigned if and only if all of these hold:
    `{"labels": L}`, `L ⊆ G`; with `"series"`, never. A non-local but
    mergeable aggregate is future work (partial aggregation: the collector
    sends a partial state, a backend `SummaryMerge` combines them).
+5. **Not order-sensitive.** Its states do not depend on the order of their
+   samples. A counter's state (`rate`, `increase`) or an instant rate's
+   (`irate`) stays in the backend whatever the capabilities declare: the
+   backend computes such a window again from raw samples when a late one
+   comes, which a collector state cannot give. Its metric is read raw
+   (`backend_reads_raw: true`).
 
 The assigned nodes form the maximal collector sub-DAG. Each cut edge's
 producer is an output: a `Scan` output is the raw path (its metric is
@@ -593,6 +599,13 @@ no commit grace (states arrive within a second of the window's end).
   is merged into the staged one (sketch merge): a collector that restarted
   inside a window, or two collectors that each saw part of one series.
   States are full, not deltas, and each partial covers other samples.
+- **Corrections.** A collector that gets late samples of a window it
+  already emitted sends, while the window is within the view's retention,
+  a correction: a state built from the late samples alone, on the same
+  view metric, series and window (the wire format is unchanged). Its bytes
+  differ from the states already seen, so it is not a duplicate: it merges
+  into the window through the later-states path below, and the window
+  ends as if every sample had come on time.
 - **Later states of a committed window.** States that arrive in a later
   request for a committed window (another series, another collector, or a
   second partial of a series) take the late merge path of raw samples
