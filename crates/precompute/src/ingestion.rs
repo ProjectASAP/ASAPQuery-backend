@@ -268,6 +268,7 @@ impl Ingestion {
             )));
         }
         let index = DagIndex::new(dag);
+        let groups = split_order_sensitive_views(dag, views, groups)?;
         let group_of: HashMap<PhysicalASAPNodeId, usize> = groups
             .iter()
             .enumerate()
@@ -1744,6 +1745,81 @@ fn with_retention_margin(
     let mut value = serde_json::to_value(view).map_err(error)?;
     value["retention_ms"] = (view.retention_ms().saturating_add(margin_ms)).into();
     serde_json::from_value(value).map_err(error)
+}
+
+/// `groups` with each group that mixes order-sensitive views
+/// ([`order_sensitive`]) with others run as two groups of the same window:
+/// the order-sensitive views, whose windows are computed again from raw
+/// samples kept for them, and the others, which can then be built by push
+/// and keep no raw samples. The group read by the other comes first; a
+/// group whose two parts read each other stays whole.
+fn split_order_sensitive_views(
+    dag: &PhysicalASAPDAG,
+    views: &[MaterializedView],
+    groups: Vec<IngestionRefreshGroup>,
+) -> Result<Vec<IngestionRefreshGroup>, IngestionError> {
+    let mut split = Vec::with_capacity(groups.len());
+    for group in groups {
+        if group.views.len() < 2 {
+            split.push(group);
+            continue;
+        }
+        let ids: Vec<PhysicalASAPNodeId> = group.views.iter().map(|v| v.node_id).collect();
+        let in_group: HashSet<PhysicalASAPNodeId> = ids.iter().copied().collect();
+        let read: HashSet<PhysicalASAPNodeId> = group
+            .views
+            .iter()
+            .flat_map(|v| v.inputs.materialized_views.iter().copied())
+            .filter(|id| !in_group.contains(id))
+            .collect();
+        let read_views: Vec<MaterializedView> = views
+            .iter()
+            .filter(|v| read.contains(&v.node_id))
+            .cloned()
+            .collect();
+        let roots: Vec<u64> = ids.iter().map(|&id| id as u64).collect();
+        let compiled =
+            compile(dag, &read_views, &roots).map_err(|error| IngestionError::Compile {
+                views: ids.clone(),
+                error,
+            })?;
+        let (sensitive, others): (Vec<MaterializedView>, Vec<MaterializedView>) =
+            group.views.into_iter().partition(|view| {
+                compiled
+                    .output_schema(view.node_id as u64)
+                    .is_ok_and(|schema| order_sensitive(&schema))
+            });
+        let reads_from = |readers: &[MaterializedView], read: &[MaterializedView]| {
+            readers.iter().any(|reader| {
+                reader
+                    .inputs
+                    .materialized_views
+                    .iter()
+                    .any(|id| read.iter().any(|view| view.node_id == *id))
+            })
+        };
+        let part = |views: Vec<MaterializedView>| IngestionRefreshGroup {
+            refresh_window: group.refresh_window,
+            views,
+        };
+        let sensitive_reads_others = reads_from(&sensitive, &others);
+        let others_read_sensitive = reads_from(&others, &sensitive);
+        if sensitive.is_empty() || others.is_empty() {
+            split.push(part(sensitive.into_iter().chain(others).collect()));
+        } else if sensitive_reads_others && others_read_sensitive {
+            // Each part reads the other: kept whole, in the plan's order.
+            let mut views: Vec<MaterializedView> = sensitive.into_iter().chain(others).collect();
+            views.sort_by_key(|view| ids.iter().position(|id| *id == view.node_id));
+            split.push(part(views));
+        } else if others_read_sensitive {
+            split.push(part(sensitive));
+            split.push(part(others));
+        } else {
+            split.push(part(others));
+            split.push(part(sensitive));
+        }
+    }
+    Ok(split)
 }
 
 fn gcd(a: i64, b: i64) -> i64 {
