@@ -1371,7 +1371,7 @@ mod tests {
     }
 
     /// A collector-views file's declared close delay, plus the skew
-    /// allowance, is the idle close; the delay alone is the reorder wait.
+    /// allowance, is the idle close and the reorder wait.
     #[test]
     fn the_idle_close_is_the_files_close_delay_plus_skew() {
         let plan = one_query_plan("sum_over_time(data[1m])", false);
@@ -1386,12 +1386,12 @@ mod tests {
         let options = CollectorViewOptions::from(&file);
         assert_eq!(
             (options.idle_close_ms, options.reorder_wait_ms),
-            (5_000, 3_000)
+            (5_000, 5_000)
         );
         let default = CollectorViewOptions::default();
         assert_eq!(
             (default.idle_close_ms, default.reorder_wait_ms),
-            (8_000, 6_000)
+            (8_000, 8_000)
         );
     }
 }

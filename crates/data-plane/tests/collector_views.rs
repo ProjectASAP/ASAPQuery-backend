@@ -151,8 +151,8 @@ fn collector_data_plane_on(
     data_plane(plan, options)
 }
 
-/// The default collector's close delay: how long a record waits for its
-/// base before its window is incomplete.
+/// The default collector's close delay plus the skew allowance (8 s): how
+/// long a record waits for its base before its window is incomplete.
 fn reorder_wait_ms() -> i64 {
     CollectorViewOptions::default().reorder_wait_ms as i64
 }
@@ -1071,6 +1071,10 @@ async fn a_gap_leaves_the_window_unanswered() {
         0
     );
     assert_eq!(metric(&state, &outcome_line(node, "held")), 1.0);
+    common::barrier(&app, 0).await;
+    assert_eq!(metric(&state, &outcome_line(node, "incomplete")), 0.0);
+    // The declared close delay alone (6 s) is within the skew allowance.
+    clock.set(time_ms + 1_000 + 6_000);
     common::barrier(&app, 0).await;
     assert_eq!(metric(&state, &outcome_line(node, "incomplete")), 0.0);
     clock.set(time_ms + 1_000 + reorder_wait_ms());
