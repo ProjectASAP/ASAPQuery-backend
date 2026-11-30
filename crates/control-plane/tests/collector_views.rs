@@ -363,7 +363,7 @@ fn an_order_sensitive_view_stays_in_the_backend() {
     assert!(!counters.is_empty(), "the plan keeps a counter view");
     let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities())).unwrap();
     assert!(file.outputs.is_empty(), "{:?}", file.outputs);
-    assert_eq!(file.backend_reads_raw["data_total"], true);
+    assert!(file.backend_reads_raw["data_total"]);
     for counter in counters {
         let reason = reasons
             .iter()
