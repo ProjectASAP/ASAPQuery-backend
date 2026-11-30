@@ -236,23 +236,37 @@ impl Chunk {
 /// The samples of one pane `(end - width, end]` of a metric, as chunks.
 type Pane = Vec<Arc<Chunk>>;
 
-/// A closed pane's samples kept only for windows computed again from raw
-/// samples (late samples of an order-sensitive view): one XOR chunk per
-/// series ([`crate::xor_chunk`]), decoded when read.
+/// How many samples of each series a compressed block takes at least: its
+/// panes are consecutive closed panes, enough of them for this many samples
+/// per series (an XOR chunk of a few samples costs its header and slack per
+/// sample).
+pub const COMPRESSED_SAMPLES_PER_SERIES: usize = 120;
+
+/// Consecutive closed panes' samples kept only for windows computed again
+/// from raw samples (late samples of an order-sensitive view): one XOR chunk
+/// per series over all its panes ([`crate::xor_chunk`]), decoded when read.
+/// No columnar pane ends within its span (its first to its last pane end).
 #[derive(Debug)]
-struct CompressedPane {
+struct CompressedBlock {
+    /// Its panes' ends, oldest first.
+    pane_ends: Vec<i64>,
     series: Vec<(&'static Series, Vec<u8>)>,
     samples: usize,
     bytes: usize,
 }
 
-impl CompressedPane {
-    /// `pane`'s rows, per series in time order.
-    fn new(pane: &Pane) -> Self {
+impl CompressedBlock {
+    /// The rows of `panes` (consecutive, oldest first), per series in time
+    /// order.
+    fn new(panes: &[(i64, Pane)]) -> Self {
         type SeriesSamples = (&'static Series, Vec<(i64, f64)>);
-        let mut by_series: BTreeMap<u32, SeriesSamples> = BTreeMap::new();
+        let mut by_series: ahash::HashMap<u32, SeriesSamples> = ahash::HashMap::default();
         let mut samples = 0;
-        for (series, time, value) in pane.iter().flat_map(|chunk| chunk.rows()) {
+        for (series, time, value) in panes
+            .iter()
+            .flat_map(|(_, pane)| pane)
+            .flat_map(|chunk| chunk.rows())
+        {
             by_series
                 .entry(series.id)
                 .or_insert_with(|| (series, Vec::new()))
@@ -260,26 +274,35 @@ impl CompressedPane {
                 .push((time, value));
             samples += 1;
         }
+        let mut by_series: Vec<SeriesSamples> = by_series.into_values().collect();
+        by_series.sort_unstable_by_key(|(series, _)| series.id);
         let series: Vec<(&'static Series, Vec<u8>)> = by_series
-            .into_values()
+            .into_iter()
             .map(|(series, mut rows)| {
                 rows.sort_by_key(|row| row.0);
                 (series, crate::xor_chunk::encode(&rows))
             })
             .collect();
+        let pane_ends: Vec<i64> = panes.iter().map(|(end, _)| *end).collect();
         let bytes = series
             .iter()
             .map(|(_, chunk)| chunk.capacity() + std::mem::size_of::<(&Series, Vec<u8>)>())
-            .sum();
+            .sum::<usize>()
+            + pane_ends.capacity() * std::mem::size_of::<i64>();
         Self {
+            pane_ends,
             series,
             samples,
             bytes,
         }
     }
 
-    /// Its rows as one chunk in time order (equal times by series).
-    fn chunk(&self) -> Option<Arc<Chunk>> {
+    fn first_end(&self) -> i64 {
+        self.pane_ends[0]
+    }
+
+    /// Its rows in time order (equal times by series).
+    fn rows(&self) -> Vec<(&'static Series, i64, f64)> {
         let mut rows: Vec<(&'static Series, i64, f64)> = self
             .series
             .iter()
@@ -291,8 +314,59 @@ impl CompressedPane {
             })
             .collect();
         rows.sort_by_key(|row| row.1);
-        Chunk::new(rows.into_iter()).map(Arc::new)
+        rows
     }
+
+    /// Its rows as one chunk in time order.
+    fn chunk(&self) -> Option<Arc<Chunk>> {
+        Chunk::new(self.rows().into_iter()).map(Arc::new)
+    }
+
+    /// Its panes, columnar again: one chunk each, in time order.
+    fn panes(&self, pane_width_ms: i64) -> Vec<(i64, Pane)> {
+        let mut by_pane: BTreeMap<i64, Vec<(&'static Series, i64, f64)>> = BTreeMap::new();
+        for row in self.rows() {
+            by_pane
+                .entry(window_end(row.1, pane_width_ms))
+                .or_default()
+                .push(row);
+        }
+        by_pane
+            .into_iter()
+            .filter_map(|(end, rows)| Some((end, vec![Arc::new(Chunk::new(rows.into_iter())?)])))
+            .collect()
+    }
+}
+
+/// A metric's closed panes to compress off the ingest thread
+/// ([`RawData::panes_to_compress`]): [`Self::encode`] them anywhere, then
+/// [`RawData::install_compressed`] the result into the raw data they came
+/// from.
+#[derive(Debug)]
+pub struct PanesToCompress {
+    metric: String,
+    /// Each block's panes, as they were taken.
+    blocks: Vec<Vec<(i64, Pane)>>,
+}
+
+impl PanesToCompress {
+    pub fn encode(self) -> CompressedPanes {
+        CompressedPanes {
+            metric: self.metric,
+            blocks: self
+                .blocks
+                .into_iter()
+                .map(|panes| (CompressedBlock::new(&panes), panes))
+                .collect(),
+        }
+    }
+}
+
+/// Encoded [`PanesToCompress`], each block with the panes it was made from.
+#[derive(Debug)]
+pub struct CompressedPanes {
+    metric: String,
+    blocks: Vec<(CompressedBlock, Vec<(i64, Pane)>)>,
 }
 
 /// One metric's samples.
@@ -300,9 +374,15 @@ impl CompressedPane {
 struct MetricPanes {
     /// Panes by end.
     panes: BTreeMap<i64, Pane>,
-    /// Closed panes kept compressed ([`RawData::compress_through`]), by end;
-    /// never also in `panes`.
-    compressed: BTreeMap<i64, Arc<CompressedPane>>,
+    /// Closed panes kept compressed ([`RawData::compress_through`]), as
+    /// blocks by their last pane end; no columnar pane ends within a
+    /// block's span.
+    compressed: BTreeMap<i64, Arc<CompressedBlock>>,
+    /// Panes in `compressed`.
+    compressed_panes: usize,
+    /// Some of its panes are being compressed ([`PanesToCompress`]): no
+    /// more are taken until they are installed.
+    compressing: bool,
     /// Samples at or before this are evicted: a read never returns them,
     /// though the oldest pane kept may still hold some.
     evicted_through_ms: Option<i64>,
@@ -405,13 +485,24 @@ impl RawData {
             let Some(metric) = self.by_metric.get_mut(metric) else {
                 continue;
             };
-            // A late sample of a compressed pane: the pane is columnar again.
-            if let Some(compressed) = metric.compressed.remove(&pane_end) {
-                let pane: Pane = compressed.chunk().into_iter().collect();
-                let (samples, bytes) = pane_totals(&pane);
-                self.samples = self.samples - compressed.samples + samples;
-                self.bytes = self.bytes - compressed.bytes + bytes;
-                metric.panes.insert(pane_end, pane);
+            // A late sample within a compressed block: its panes are
+            // columnar again.
+            let block = metric
+                .compressed
+                .range(pane_end..)
+                .next()
+                .filter(|(_, block)| block.first_end() <= pane_end)
+                .map(|(&last, _)| last);
+            if let Some(block) = block.and_then(|last| metric.compressed.remove(&last)) {
+                self.samples -= block.samples;
+                self.bytes -= block.bytes;
+                metric.compressed_panes -= block.pane_ends.len();
+                for (end, pane) in block.panes(self.pane_width_ms) {
+                    let (samples, bytes) = pane_totals(&pane);
+                    self.samples += samples;
+                    self.bytes += bytes;
+                    metric.panes.insert(end, pane);
+                }
             }
             let pane = metric.panes.entry(pane_end).or_default();
             let in_order = rows
@@ -496,42 +587,110 @@ impl RawData {
             let kept = metric
                 .compressed
                 .split_off(&oldest_kept_ms.saturating_add(1));
-            for pane in std::mem::replace(&mut metric.compressed, kept).values() {
-                self.samples -= pane.samples;
-                self.bytes -= pane.bytes;
+            for block in std::mem::replace(&mut metric.compressed, kept).values() {
+                self.samples -= block.samples;
+                self.bytes -= block.bytes;
+                metric.compressed_panes -= block.pane_ends.len();
             }
             metric.unsealed = metric.unsealed.split_off(&oldest_kept_ms.saturating_add(1));
             metric.evicted_through_ms = metric.evicted_through_ms.max(Some(oldest_kept_ms));
         }
     }
 
-    /// Compresses `metric`'s panes ending at or before `through_ms`
-    /// ([`CompressedPane`]): only windows computed again from raw samples
-    /// read them, and reads decode them. A compressed pane leaves the
-    /// columnar ones, so only the panes not compressed yet (newly closed,
-    /// or made columnar again by a late sample) are visited.
+    /// Compresses `metric`'s panes ending at or before `through_ms`, here
+    /// and now: [`Self::panes_to_compress`], encoded and installed.
     pub fn compress_through(&mut self, metric: &str, through_ms: i64) {
-        let Some(metric) = self.by_metric.get_mut(metric) else {
+        if let Some(panes) = self.panes_to_compress(metric, through_ms) {
+            self.install_compressed(panes.encode());
+        }
+    }
+
+    /// `metric`'s columnar panes ending at or before `through_ms`, in
+    /// blocks of consecutive panes of [`COMPRESSED_SAMPLES_PER_SERIES`]
+    /// samples per series at least ([`CompressedBlock`]): only windows
+    /// computed again from raw samples read them, and reads decode them.
+    /// The newest panes that do not fill a block yet stay columnar.
+    /// `None` when there is no block, or while the last ones taken are not
+    /// installed. Compressed panes leave the columnar ones, so only panes
+    /// not compressed yet (newly closed, or made columnar again by a late
+    /// sample) are visited.
+    pub fn panes_to_compress(&mut self, metric: &str, through_ms: i64) -> Option<PanesToCompress> {
+        self.panes_to_compress_in_blocks_of(metric, through_ms, COMPRESSED_SAMPLES_PER_SERIES)
+    }
+
+    fn panes_to_compress_in_blocks_of(
+        &mut self,
+        metric: &str,
+        through_ms: i64,
+        samples_per_series: usize,
+    ) -> Option<PanesToCompress> {
+        let name = metric;
+        let metric = self.by_metric.get_mut(metric)?;
+        if metric.compressing
+            || metric
+                .panes
+                .first_key_value()
+                .is_none_or(|(&end, _)| end > through_ms)
+        {
+            return None;
+        }
+        let mut blocks = Vec::new();
+        let mut block: Vec<(i64, Pane)> = Vec::new();
+        let (mut samples, mut needed) = (0, 0);
+        for (&end, pane) in metric.panes.range(..=through_ms) {
+            if block.is_empty() {
+                let series = pane.iter().map(|chunk| chunk.series.len()).max();
+                needed = samples_per_series * series.unwrap_or(1);
+            }
+            samples += pane_totals(pane).0;
+            block.push((end, pane.clone()));
+            if samples >= needed {
+                blocks.push(std::mem::take(&mut block));
+                samples = 0;
+            }
+        }
+        if blocks.is_empty() {
+            return None;
+        }
+        metric.compressing = true;
+        Some(PanesToCompress {
+            metric: name.to_string(),
+            blocks,
+        })
+    }
+
+    /// Installs compressed panes ([`Self::panes_to_compress`]): each block
+    /// whose panes are still as they were taken, with no other columnar
+    /// pane within its span, replaces them; a block whose panes a late
+    /// sample or an eviction changed since is dropped, and its panes are
+    /// taken again later.
+    pub fn install_compressed(&mut self, compressed: CompressedPanes) {
+        let Some(metric) = self.by_metric.get_mut(&compressed.metric) else {
             return;
         };
-        if metric
-            .panes
-            .first_key_value()
-            .is_none_or(|(&end, _)| end > through_ms)
-        {
-            return;
-        }
-        let newer = metric.panes.split_off(&through_ms.saturating_add(1));
-        for (end, pane) in std::mem::replace(&mut metric.panes, newer) {
-            let (samples, bytes) = pane_totals(&pane);
-            self.samples -= samples;
-            self.bytes -= bytes;
-            if !pane.is_empty() {
-                let compressed = CompressedPane::new(&pane);
-                self.samples += compressed.samples;
-                self.bytes += compressed.bytes;
-                metric.compressed.insert(end, Arc::new(compressed));
+        metric.compressing = false;
+        for (block, sources) in compressed.blocks {
+            let span = block.first_end()..=*block.pane_ends.last().expect("a block has panes");
+            let unchanged = metric.panes.range(span.clone()).count() == sources.len()
+                && sources.iter().all(|(end, taken)| {
+                    metric.panes.get(end).is_some_and(|pane| {
+                        pane.len() == taken.len()
+                            && pane.iter().zip(taken).all(|(a, b)| Arc::ptr_eq(a, b))
+                    })
+                });
+            if !unchanged {
+                continue;
             }
+            for (end, _) in &sources {
+                let pane = metric.panes.remove(end).expect("checked above");
+                let (samples, bytes) = pane_totals(&pane);
+                self.samples -= samples;
+                self.bytes -= bytes;
+            }
+            self.samples += block.samples;
+            self.bytes += block.bytes;
+            metric.compressed_panes += block.pane_ends.len();
+            metric.compressed.insert(*span.end(), Arc::new(block));
         }
     }
 
@@ -547,7 +706,7 @@ impl RawData {
     pub fn panes(&self) -> usize {
         self.by_metric
             .values()
-            .map(|m| m.panes.len() + m.compressed.len())
+            .map(|m| m.panes.len() + m.compressed_panes)
             .sum()
     }
 
@@ -599,11 +758,14 @@ impl RawData {
             Bound::Excluded(start),
             Bound::Excluded(end.saturating_add(self.pane_width_ms)),
         );
-        // Compressed panes are decoded for this read only.
+        // Compressed blocks overlapping the range are decoded for this read
+        // only: those whose last pane is after `start` and whose first is
+        // before `end + w`.
         let decoded: Vec<Arc<Chunk>> = metric_data
             .compressed
-            .range(range)
-            .filter_map(|(_, pane)| pane.chunk())
+            .range((Bound::Excluded(start), Bound::Unbounded))
+            .take_while(|(_, block)| block.first_end() < end.saturating_add(self.pane_width_ms))
+            .filter_map(|(_, block)| block.chunk())
             .collect();
         let mut batches = Vec::new();
         let stored_chunks = metric_data.panes.range(range).flat_map(|(_, pane)| pane);
@@ -2239,7 +2401,8 @@ mod tests {
             columnar.append(&request);
         }
         let mut compressed = columnar.clone();
-        compressed.compress_through("m_store_test", 20_000);
+        // A block per pane.
+        compress_in_blocks_of(&mut compressed, 20_000, 1);
         let read = |raw: &RawData| sorted(read_rows(raw, &schema, Some((0, 30_000)), None));
         assert_eq!(read(&compressed), read(&columnar));
         assert!(compressed.bytes() < columnar.bytes());
@@ -2252,6 +2415,155 @@ mod tests {
         columnar.append(std::slice::from_ref(&late));
         compressed.append(std::slice::from_ref(&late));
         assert_eq!(read(&compressed), read(&columnar));
+    }
+
+    /// Compresses the test metric's panes through `through_ms`, here and
+    /// now, in blocks of `samples_per_series`.
+    fn compress_in_blocks_of(raw: &mut RawData, through_ms: i64, samples_per_series: usize) {
+        if let Some(panes) =
+            raw.panes_to_compress_in_blocks_of("m_store_test", through_ms, samples_per_series)
+        {
+            raw.install_compressed(panes.encode());
+        }
+    }
+
+    /// The samples and panes held, by walking every pane.
+    fn walked_panes(raw: &RawData) -> usize {
+        raw.by_metric
+            .values()
+            .map(|metric| {
+                metric.panes.len()
+                    + metric
+                        .compressed
+                        .values()
+                        .map(|block| block.pane_ends.len())
+                        .sum::<usize>()
+            })
+            .sum()
+    }
+
+    /// Panes compressed several to a block read back as the columnar ones,
+    /// row for row, over ranges inside, across and outside blocks: after
+    /// compressing, after late samples in a block's first, middle and last
+    /// pane, after compressing
+    /// again, and after evicting part of a block. A block taken off the
+    /// thread is installed only if a late sample changed none of its panes.
+    #[test]
+    fn multi_pane_blocks_read_as_the_columnar_ones() {
+        let schema = schema();
+        let mut columnar = RawData::for_metrics(&["m_store_test".to_string()], 5_000);
+        for request in samples() {
+            columnar.append(&request);
+        }
+        columnar.seal_through(30_000);
+        let mut compressed = columnar.clone();
+        let ranges = [
+            None,
+            Some((0, 30_000)),
+            Some((4_000, 12_000)),
+            Some((9_999, 10_001)),
+            Some((10_000, 20_000)),
+            Some((14_500, 26_000)),
+        ];
+        let same = |columnar: &RawData, compressed: &RawData, step: &str| {
+            for range in ranges {
+                let read = |raw: &RawData| sorted(read_rows(raw, &schema, range, None));
+                assert_eq!(read(compressed), read(columnar), "{step}, range {range:?}");
+            }
+            assert_eq!(
+                (compressed.len(), compressed.bytes(), compressed.panes()),
+                {
+                    let (samples, bytes) = walked_totals(compressed);
+                    (samples, bytes, walked_panes(compressed))
+                },
+                "{step}"
+            );
+            assert_eq!(compressed.len(), columnar.len(), "{step}");
+            assert_eq!(compressed.panes(), columnar.panes(), "{step}");
+        };
+        // About 7 samples per series per pane: two panes to a block.
+        compress_in_blocks_of(&mut compressed, 25_000, 14);
+        let blocks = &compressed.by_metric["m_store_test"].compressed;
+        assert!(blocks.len() >= 2);
+        assert!(blocks.values().all(|block| block.pane_ends.len() == 2));
+        assert!(compressed.bytes() < columnar.bytes());
+        same(&columnar, &compressed, "compressed");
+        let late = |timestamp_ms: i64, value: f64| RawSample {
+            timestamp_ms,
+            value,
+            ..samples()[1][2].clone()
+        };
+        let firsts: Vec<i64> = blocks.values().map(|block| block.first_end()).collect();
+        let lasts: Vec<i64> = blocks.keys().copied().collect();
+        for (step, sample) in [
+            (
+                "a late sample in a block's first pane",
+                late(firsts[0] - 1, 1.5),
+            ),
+            (
+                "a late sample in a block's last pane",
+                late(lasts[1] - 4_000, 2.5),
+            ),
+            ("a late sample at a block's boundary", late(lasts[0], 3.5)),
+            (
+                "another late sample in a block",
+                late(firsts[1] - 2_500, 4.5),
+            ),
+        ] {
+            for raw in [&mut columnar, &mut compressed] {
+                raw.append(std::slice::from_ref(&sample));
+                raw.seal_through(30_000);
+            }
+            same(&columnar, &compressed, step);
+            compress_in_blocks_of(&mut compressed, 25_000, 14);
+            same(&columnar, &compressed, &format!("{step}, compressed again"));
+        }
+        // Taken off the thread, then a late sample: that block stays
+        // columnar; the next take compresses it.
+        let job = compressed
+            .panes_to_compress_in_blocks_of("m_store_test", 30_000, 7)
+            .expect("panes to compress");
+        assert!(compressed
+            .panes_to_compress_in_blocks_of("m_store_test", 30_000, 7)
+            .is_none());
+        let sample = late(26_000, 5.5);
+        for raw in [&mut columnar, &mut compressed] {
+            raw.append(std::slice::from_ref(&sample));
+        }
+        compressed.install_compressed(job.encode());
+        same(
+            &columnar,
+            &compressed,
+            "a block changed while it was encoded",
+        );
+        assert!(compressed.by_metric["m_store_test"]
+            .panes
+            .contains_key(&30_000));
+        compressed.seal_through(30_000);
+        columnar.seal_through(30_000);
+        compress_in_blocks_of(&mut compressed, 30_000, 7);
+        assert!(!compressed.by_metric["m_store_test"]
+            .panes
+            .contains_key(&30_000));
+        same(&columnar, &compressed, "compressed after the change");
+        // Evicting through the middle of a block keeps the block; reads
+        // return no evicted sample.
+        let cut = firsts[1];
+        for raw in [&mut columnar, &mut compressed] {
+            raw.evict_through("m_store_test", cut);
+        }
+        for range in [None, Some((cut, 30_000))] {
+            let read = |raw: &RawData| sorted(read_rows(raw, &schema, range, None));
+            assert_eq!(
+                read(&compressed),
+                read(&columnar),
+                "evicted, range {range:?}"
+            );
+        }
+        assert_eq!(
+            walked_totals(&compressed),
+            (compressed.len(), compressed.bytes())
+        );
     }
 
     /// The samples and bytes held, by walking every pane.
@@ -2303,11 +2615,11 @@ mod tests {
         let panes = &raw.by_metric["m_store_test"].panes;
         assert!(panes.range(..=20_000).all(|(_, pane)| pane.len() == 1));
         assert!(panes[&25_000].len() > 1);
-        raw.compress_through("m_store_test", 15_000);
+        compress_in_blocks_of(&mut raw, 15_000, 14);
         check(&raw, "compressing");
         raw.append(&[late(7_350)]);
         check(&raw, "a late sample of a compressed pane");
-        raw.compress_through("m_store_test", 20_000);
+        compress_in_blocks_of(&mut raw, 20_000, 14);
         check(&raw, "compressing again");
         raw.evict_through("m_store_test", 9_000);
         check(&raw, "evicting compressed panes");
