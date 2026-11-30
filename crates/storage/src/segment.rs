@@ -57,6 +57,9 @@ use crate::state_codec::{
 /// set aside on open, never read.
 pub(crate) const FORMAT_VERSION: u32 = 5;
 
+/// Not implemented yet: only this version is read.
+pub(crate) const OLDEST_READ_VERSION: u32 = FORMAT_VERSION;
+
 /// Frame kinds.
 const HEADER_FRAME: u32 = 0;
 const RECORD_FRAME: u32 = 1;
