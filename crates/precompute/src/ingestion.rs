@@ -393,7 +393,7 @@ impl Ingestion {
                 };
             }
         }
-        let ingestion = Self {
+        let mut ingestion = Self {
             groups: clocks,
             scanned_metrics: Arc::new(storage::store::scanned_metrics(&dag.nodes)),
             pane_width_ms,
@@ -420,6 +420,37 @@ impl Ingestion {
                 .iter()
                 .map(|view| readers.get(&view.node_id).cloned().unwrap_or_default())
                 .collect();
+        }
+        // A window computed again from late samples, and every window read
+        // from it, is computed again from the windows it reads: a group
+        // such a reader reads keeps its windows as long as that reader's
+        // windows (its retention plus its width), so a late sample within
+        // the widest level's retention can always be taken.
+        let mut computed_again = vec![false; runs.len()];
+        for group in 0..runs.len() {
+            computed_again[group] = runs[group].recomputes
+                || tasks.reads[group].iter().any(|&read| computed_again[read]);
+        }
+        let mut needed: Vec<i64> = ingestion.groups.iter().map(|g| g.retention_ms).collect();
+        for reader in (0..runs.len()).rev().filter(|&g| computed_again[g]) {
+            for &read in &tasks.reads[reader] {
+                needed[read] =
+                    needed[read].max(needed[reader].saturating_add(runs[reader].width_ms));
+            }
+        }
+        for (group, run) in runs.iter_mut().enumerate() {
+            if needed[group] <= ingestion.groups[group].retention_ms {
+                continue;
+            }
+            run.views = run
+                .views
+                .iter()
+                .map(|view| {
+                    let extra = needed[group].saturating_sub(millis(view.retention_ms()));
+                    with_retention_margin(view, extra.max(0) as u64)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            ingestion.groups[group].retention_ms = needed[group];
         }
         Ok((
             ingestion,
@@ -597,13 +628,29 @@ impl Ingestion {
     /// to be closed read it), unless a push group scans it: push shards
     /// drop the samples of sealed windows themselves.
     pub fn routing(&self) -> Routing {
+        let kept_after_ms = self.kept_after_ms();
         let cutoffs: HashMap<String, Option<i64>> = self
             .scanned_metrics
             .iter()
-            .map(|metric| (metric.clone(), self.oldest_kept_ms(metric)))
+            .map(|metric| {
+                (
+                    metric.clone(),
+                    self.oldest_kept_ms(metric, &kept_after_ms, true),
+                )
+            })
+            .collect();
+        // Behind this, a metric's samples are only for windows computed
+        // again: they are kept compressed.
+        let compress_through: HashMap<String, i64> = self
+            .scanned_metrics
+            .iter()
+            .filter_map(|metric| {
+                let through = self.oldest_kept_ms(metric, &kept_after_ms, false)?;
+                (cutoffs[metric].is_none_or(|cutoff| cutoff < through))
+                    .then(|| (metric.clone(), through))
+            })
             .collect();
         let watermark_ms = self.watermark_ms();
-        let kept_after_ms = self.kept_after_ms();
         let late_through = cutoffs
             .iter()
             .map(|(metric, &cutoff)| {
@@ -628,6 +675,7 @@ impl Ingestion {
             scanned_metrics: self.scanned_metrics.clone(),
             max_future_ms: millis(self.options.max_future_ms),
             cutoffs,
+            compress_through,
             late_through,
             groups_waiting: self.groups.iter().any(|g| g.refreshed_through.is_none()),
             committed: self
@@ -668,13 +716,9 @@ impl Ingestion {
             .iter()
             .map(|g| Some(g.refreshed_through?.saturating_sub(g.retention_ms)))
             .collect();
-        // Readers come after the groups they read. A group whose windows are
-        // computed again needs its own window kept.
+        // Readers come after the groups they read.
         for reader in (0..self.groups.len()).rev() {
             for &read in &self.groups[reader].reads {
-                if self.groups[read].recomputes {
-                    continue;
-                }
                 if let (Some(own), Some(theirs)) = (kept[read], kept[reader]) {
                     kept[read] = Some(own.min(theirs));
                 }
@@ -759,7 +803,16 @@ impl Ingestion {
     /// every window still to be refreshed and than what a query-time `Scan`
     /// reads back from the watermark (less the allowed lateness, for
     /// evaluations up to the newest sample). `None` while all are kept.
-    fn oldest_kept_ms(&self, metric: &str) -> Option<i64> {
+    /// With `for_recompute`, a group whose windows are computed again from
+    /// late samples needs those of every window it, or a group reading it,
+    /// keeps (`kept_after_ms`, [`Self::kept_after_ms`]); without, only
+    /// those of its windows still to close, as any group.
+    fn oldest_kept_ms(
+        &self,
+        metric: &str,
+        kept_after_ms: &[Option<i64>],
+        for_recompute: bool,
+    ) -> Option<i64> {
         let mut cutoff: Option<i64> = None;
         let mut lower = |bound: Option<i64>| {
             cutoff = Some(match (cutoff, bound) {
@@ -769,24 +822,21 @@ impl Ingestion {
             });
             true
         };
-        for (_, group) in self
+        for (index, group) in self
             .groups
             .iter()
             .enumerate()
             .filter(|(index, g)| !self.is_push(*index) && g.metrics.contains(metric))
         {
-            // A group not started yet needs every sample; one whose windows
-            // are computed again from late samples, those of every window
-            // its views keep.
-            let needed_after = group.refreshed_through.map(|through| {
-                if group.recomputes {
-                    through
-                        .saturating_sub(group.retention_ms)
-                        .saturating_sub(group.width_ms)
-                } else {
-                    through
-                }
-            });
+            // A group not started yet needs every sample.
+            let needed_after = if group.recomputes && for_recompute {
+                group
+                    .refreshed_through
+                    .and(kept_after_ms[index])
+                    .map(|kept_after| kept_after.saturating_sub(group.width_ms))
+            } else {
+                group.refreshed_through
+            };
             if !lower(needed_after) {
                 return None;
             }
@@ -880,6 +930,9 @@ pub(crate) struct Routing {
     max_future_ms: i64,
     /// Each scanned metric's eviction cutoff (`None`: all are kept).
     cutoffs: HashMap<String, Option<i64>>,
+    /// Each metric whose samples behind its newest closed windows are kept
+    /// only for windows computed again: compressed at or before this.
+    compress_through: HashMap<String, i64>,
     /// Each scanned metric's samples at or before this are late (`None`:
     /// none are).
     late_through: HashMap<String, Option<i64>>,
@@ -1042,6 +1095,9 @@ impl Routing {
     pub(crate) fn maintain(&self, raw_data: &mut RawData, watermark_ms: Option<i64>) {
         if let Some(watermark_ms) = watermark_ms {
             raw_data.seal_through(watermark_ms);
+        }
+        for (metric, through) in &self.compress_through {
+            raw_data.compress_through(metric, *through);
         }
         for (metric, cutoff) in &self.cutoffs {
             if let Some(cutoff) = cutoff {
@@ -1478,16 +1534,7 @@ impl Precompute {
             }
             let recompute = run.recomputes || reads.iter().any(|c| c.recomputed);
             let late: Vec<(PhysicalASAPNodeId, Vec<Batch>)> = if recompute {
-                // A reader whose run fails (a window it reads is gone) keeps
-                // its rows; the change already made stays.
-                let outputs = match self.run(group, end, raw_data.clone(), views.clone(), None) {
-                    Ok(outputs) => outputs,
-                    Err(error) if !source => {
-                        tracing::warn!(group, end, %error, "a window read from a late-changed window was not computed again");
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
+                let outputs = self.run(group, end, raw_data.clone(), views.clone(), None)?;
                 let Computed::Ran(rows) =
                     self.computed(group, (0..run.views.len()).collect(), outputs)
                 else {
