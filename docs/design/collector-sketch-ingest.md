@@ -615,8 +615,10 @@ no commit grace (states arrive within a second of the window's end).
   of the groups reading the view, and cached query results that read it
   become stale (`late_merged`). The window so converges to the state one
   request with every state would give.
-- **No states.** A window with no state is not stored; a query that reads
-  it gets `NotReady` and is forwarded to the fallback (decision 20).
+- **No states.** A window that closes with no state (a feed gap) is stored
+  empty, as ASAPQuery-backend stores an idle window it builds itself, so a
+  query over the gap answers from the samples there were; states or
+  corrections coming later merge into it (decision 20).
 - **Order.** A window that gets its first states after a later window of
   its view was committed (a collector lagging more than a window behind
   another) is stored behind the newest, within the view's retention, and
@@ -1201,9 +1203,11 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     node that builds every view in the file, keyed by (view, series); the
     pipeline YAML never changes with the plan.
 20. **A window with no state at commit time.** It may mean the collector was
-    down, or that no series had samples. Do not store it; queries over it
-    are `NotReady` and forwarded to the fallback, which is correct in both
-    cases. Revisit if idle views forward often.
+    down, or that no series had samples. Store it empty, as a window built
+    from no samples is, so queries over it answer as the backend-only path
+    does; if the collector was down and later sends the window's states,
+    they merge in as late states. (Not storing it made every range over a
+    feed gap unanswerable.)
 21. **Commit on arrival.** A window commits when the request carrying its
     first states ends, not after a grace (6 s close delay plus 2 s skew
     allowance cost every window about 6 s of freshness, while states
