@@ -350,9 +350,26 @@ pub struct PanesToCompress {
 }
 
 impl PanesToCompress {
+    /// Samples taken, over every block.
+    pub fn samples(&self) -> usize {
+        self.blocks
+            .iter()
+            .flatten()
+            .map(|(_, pane)| pane_totals(pane).0)
+            .sum()
+    }
+
     pub fn encode(self) -> CompressedPanes {
+        let through_ms = self
+            .blocks
+            .iter()
+            .flatten()
+            .map(|(end, _)| *end)
+            .max()
+            .expect("panes to compress");
         CompressedPanes {
             metric: self.metric,
+            through_ms,
             blocks: self
                 .blocks
                 .into_iter()
@@ -366,6 +383,8 @@ impl PanesToCompress {
 #[derive(Debug)]
 pub struct CompressedPanes {
     metric: String,
+    /// The newest pane end taken.
+    through_ms: i64,
     blocks: Vec<(CompressedBlock, Vec<(i64, Pane)>)>,
 }
 
@@ -380,9 +399,10 @@ struct MetricPanes {
     compressed: BTreeMap<i64, Arc<CompressedBlock>>,
     /// Panes in `compressed`.
     compressed_panes: usize,
-    /// Some of its panes are being compressed ([`PanesToCompress`]): no
-    /// more are taken until they are installed.
-    compressing: bool,
+    /// The newest pane end of each batch of its panes being compressed
+    /// ([`PanesToCompress`]): only panes newer than every batch in flight
+    /// are taken.
+    compressing_through_ms: BTreeSet<i64>,
     /// Samples at or before this are evicted: a read never returns them,
     /// though the oldest pane kept may still hold some.
     evicted_through_ms: Option<i64>,
@@ -638,8 +658,8 @@ impl RawData {
     /// samples per series at least ([`CompressedBlock`]): only windows
     /// computed again from raw samples read them, and reads decode them.
     /// The newest panes that do not fill a block yet stay columnar.
-    /// `None` when there is no block, or while the last ones taken are not
-    /// installed. Compressed panes leave the columnar ones, so only panes
+    /// `None` when there is no block. Panes taken and not yet installed
+    /// are not taken again, so several batches can be in flight. Compressed panes leave the columnar ones, so only panes
     /// not compressed yet (newly closed, or made columnar again by a late
     /// sample) are visited.
     pub fn panes_to_compress(&mut self, metric: &str, through_ms: i64) -> Option<PanesToCompress> {
@@ -654,18 +674,22 @@ impl RawData {
     ) -> Option<PanesToCompress> {
         let name = metric;
         let metric = self.by_metric.get_mut(metric)?;
-        if metric.compressing
-            || metric
-                .panes
-                .first_key_value()
-                .is_none_or(|(&end, _)| end > through_ms)
+        let after = metric
+            .compressing_through_ms
+            .last()
+            .map_or(Bound::Unbounded, |&end| Bound::Excluded(end));
+        if metric
+            .panes
+            .range((after, Bound::Unbounded))
+            .next()
+            .is_none_or(|(&end, _)| end > through_ms)
         {
             return None;
         }
         let mut blocks = Vec::new();
         let mut block: Vec<(i64, Pane)> = Vec::new();
         let (mut samples, mut needed) = (0, 0);
-        for (&end, pane) in metric.panes.range(..=through_ms) {
+        for (&end, pane) in metric.panes.range((after, Bound::Included(through_ms))) {
             // Not sealed in time order yet: compressed once it is.
             if metric.unsorted.contains_key(&end) {
                 break;
@@ -681,10 +705,8 @@ impl RawData {
                 samples = 0;
             }
         }
-        if blocks.is_empty() {
-            return None;
-        }
-        metric.compressing = true;
+        let last = blocks.last()?.last()?.0;
+        metric.compressing_through_ms.insert(last);
         Some(PanesToCompress {
             metric: name.to_string(),
             blocks,
@@ -700,7 +722,7 @@ impl RawData {
         let Some(metric) = self.by_metric.get_mut(&compressed.metric) else {
             return;
         };
-        metric.compressing = false;
+        metric.compressing_through_ms.remove(&compressed.through_ms);
         for (block, sources) in compressed.blocks {
             let span = block.first_end()..=*block.pane_ends.last().expect("a block has panes");
             let unchanged = metric.panes.range(span.clone()).count() == sources.len()
@@ -2560,6 +2582,50 @@ mod tests {
         {
             raw.install_compressed(panes.encode());
         }
+    }
+
+    /// Several batches of one metric can be in flight: a second take gets
+    /// only panes newer than the first; installed in either order, reads
+    /// equal the columnar ones, and a block a late sample changed while in
+    /// flight is taken again once the newest batch is installed.
+    #[test]
+    fn batches_in_flight_install_in_any_order() {
+        let schema = schema();
+        let mut columnar = RawData::for_metrics(&["m_store_test".to_string()], 5_000);
+        for request in samples() {
+            columnar.append(&request);
+        }
+        columnar.seal_through(30_000);
+        let mut raw = columnar.clone();
+        let first = raw
+            .panes_to_compress_in_blocks_of("m_store_test", 15_000, 7)
+            .expect("panes through 15 s");
+        assert!(raw
+            .panes_to_compress_in_blocks_of("m_store_test", 15_000, 7)
+            .is_none());
+        let second = raw
+            .panes_to_compress_in_blocks_of("m_store_test", 25_000, 7)
+            .expect("panes after 15 s");
+        assert!(second.samples() > 0 && first.samples() > 0);
+        // A late sample changes a pane of the first batch while in flight.
+        let late = RawSample {
+            timestamp_ms: 7_400,
+            value: 5.0,
+            ..samples()[0][0].clone()
+        };
+        for raw in [&mut raw, &mut columnar] {
+            raw.append(std::slice::from_ref(&late));
+            raw.seal_through(30_000);
+        }
+        raw.install_compressed(second.encode());
+        raw.install_compressed(first.encode());
+        let read = |raw: &RawData| sorted(read_rows(raw, &schema, Some((0, 30_000)), None));
+        assert_eq!(read(&raw), read(&columnar));
+        assert_eq!(walked_totals(&raw), (raw.len(), raw.bytes()));
+        assert!(raw.by_metric["m_store_test"].panes.contains_key(&10_000));
+        compress_in_blocks_of(&mut raw, 25_000, 7);
+        assert!(!raw.by_metric["m_store_test"].panes.contains_key(&10_000));
+        assert_eq!(read(&raw), read(&columnar));
     }
 
     /// The samples and panes held, by walking every pane.

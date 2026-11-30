@@ -24,7 +24,7 @@
 //! [`Metrics`], exported on `/metrics`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Instant;
@@ -124,6 +124,10 @@ struct ShardReport {
     late: Vec<(ClosedWindow, RawSample)>,
 }
 
+/// Most raw samples queued for the `raw-compress` thread at once
+/// ([`Shared::raw_compress_queued`]): about 64 MiB of columnar panes.
+const RAW_COMPRESS_QUEUE_SAMPLES: usize = 4_000_000;
+
 /// What an ingest shard does next.
 enum ShardMessage {
     Samples(Vec<RawSample>),
@@ -214,6 +218,11 @@ struct Shared {
     clock: WallClock,
     /// For tests ([`PrecomputeOptions::routing_delay_after_flush_ms`]).
     routing_delay_after_flush: std::time::Duration,
+    /// Raw samples sent to the `raw-compress` thread and not yet encoded:
+    /// past [`RAW_COMPRESS_QUEUE_SAMPLES`], shards encode their panes
+    /// themselves, so a thread that falls behind bounds the panes waiting
+    /// columnar instead of letting them grow.
+    raw_compress_queued: AtomicUsize,
 }
 
 /// Marks the engine stopped when its thread exits, panics included.
@@ -477,6 +486,7 @@ impl InstalledPrecompute {
             precompute_gate: Mutex::new(()),
             metrics,
             clock: options.clock.clone(),
+            raw_compress_queued: AtomicUsize::new(0),
             routing_delay_after_flush: std::time::Duration::from_millis(
                 options.routing_delay_after_flush_ms,
             ),
@@ -538,12 +548,17 @@ impl InstalledPrecompute {
         }
         drop(to_compress);
         // Ends when every shard has.
+        let compress_shared = shared.clone();
         std::thread::Builder::new()
             .name("raw-compress".into())
             .spawn(move || {
                 for (shard, panes) in compress_inbox {
                     for panes in panes {
+                        let samples = panes.samples();
                         let _ = compressed_outboxes[shard].send(panes.encode());
+                        compress_shared
+                            .raw_compress_queued
+                            .fetch_sub(samples, Ordering::Relaxed);
                     }
                 }
             })?;
@@ -859,9 +874,25 @@ fn serve_shard(
                 for panes in compressed.try_iter() {
                     raw.install_compressed(panes);
                 }
-                let panes = routing.maintain(raw, watermark_ms);
-                if !panes.is_empty() {
-                    let _ = to_compress.send((index, panes));
+                // Sent to the `raw-compress` thread while its queue has
+                // room; past it, encoded here (backpressure).
+                let mut queued = Vec::new();
+                for panes in routing.maintain(raw, watermark_ms) {
+                    let samples = panes.samples();
+                    let before = shared
+                        .raw_compress_queued
+                        .fetch_add(samples, Ordering::Relaxed);
+                    if before + samples <= RAW_COMPRESS_QUEUE_SAMPLES {
+                        queued.push(panes);
+                    } else {
+                        shared
+                            .raw_compress_queued
+                            .fetch_sub(samples, Ordering::Relaxed);
+                        raw.install_compressed(panes.encode());
+                    }
+                }
+                if !queued.is_empty() {
+                    let _ = to_compress.send((index, queued));
                 }
                 awaiting_routing = false;
                 if held.is_empty() {
