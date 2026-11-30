@@ -306,6 +306,13 @@ struct MetricPanes {
     /// Samples at or before this are evicted: a read never returns them,
     /// though the oldest pane kept may still hold some.
     evicted_through_ms: Option<i64>,
+    /// Every pane ending at or before this is compacted
+    /// ([`RawData::seal_through`]), but those in `unsealed`: a seal starts
+    /// after it.
+    sealed_through_ms: Option<i64>,
+    /// Panes ending at or before `sealed_through_ms` that a late sample
+    /// gave another chunk: the next seal compacts them.
+    unsealed: BTreeSet<i64>,
 }
 
 /// The raw samples of each metric the plan scans, columnar, by pane: the
@@ -320,6 +327,14 @@ pub struct RawData {
     samples: usize,
     /// Bytes of the samples held, kept the same way.
     bytes: usize,
+}
+
+/// Compacts `pane` into one chunk; returns its bytes before and after.
+fn compact(pane: &mut Pane) -> (usize, usize) {
+    let (_, bytes) = pane_totals(pane);
+    let compacted = Chunk::new(pane.iter().flat_map(|chunk| chunk.rows()));
+    *pane = compacted.map(Arc::new).into_iter().collect();
+    (bytes, pane_totals(pane).1)
 }
 
 /// Samples and bytes of `pane`'s chunks.
@@ -399,6 +414,9 @@ impl RawData {
                     self.bytes += chunk.bytes();
                     pane.push(Arc::new(chunk));
                 }
+                if pane.len() > 1 && metric.sealed_through_ms.is_some_and(|s| pane_end <= s) {
+                    metric.unsealed.insert(pane_end);
+                }
                 continue;
             }
             let mut all: Vec<(&'static Series, i64, f64)> = pane
@@ -420,17 +438,35 @@ impl RawData {
 
     /// Compacts each pane ending at or before `watermark_ms` into one chunk:
     /// no more samples are expected for it (a late one adds a chunk, which
-    /// the next call compacts).
+    /// the next call compacts). Only the panes after the last call's
+    /// watermark, and those late samples changed since, are visited.
     pub fn seal_through(&mut self, watermark_ms: i64) {
         for metric in self.by_metric.values_mut() {
-            for (_, pane) in metric.panes.range_mut(..=watermark_ms) {
+            let newer = metric.unsealed.split_off(&watermark_ms.saturating_add(1));
+            let late = std::mem::replace(&mut metric.unsealed, newer);
+            let mut changed = |pane: &mut Pane| {
                 if pane.len() > 1 {
-                    let (_, bytes) = pane_totals(pane);
-                    let compacted = Chunk::new(pane.iter().flat_map(|chunk| chunk.rows()));
-                    *pane = compacted.map(Arc::new).into_iter().collect();
-                    self.bytes = self.bytes - bytes + pane_totals(pane).1;
+                    let (before, after) = compact(pane);
+                    self.bytes = self.bytes - before + after;
+                }
+            };
+            for end in late {
+                if let Some(pane) = metric.panes.get_mut(&end) {
+                    changed(pane);
                 }
             }
+            let start = match metric.sealed_through_ms {
+                Some(sealed) if sealed >= watermark_ms => continue,
+                Some(sealed) => Bound::Excluded(sealed),
+                None => Bound::Unbounded,
+            };
+            for (_, pane) in metric
+                .panes
+                .range_mut((start, Bound::Included(watermark_ms)))
+            {
+                changed(pane);
+            }
+            metric.sealed_through_ms = Some(watermark_ms);
         }
     }
 
@@ -451,17 +487,27 @@ impl RawData {
                 self.samples -= pane.samples;
                 self.bytes -= pane.bytes;
             }
+            metric.unsealed = metric.unsealed.split_off(&oldest_kept_ms.saturating_add(1));
             metric.evicted_through_ms = metric.evicted_through_ms.max(Some(oldest_kept_ms));
         }
     }
 
     /// Compresses `metric`'s panes ending at or before `through_ms`
     /// ([`CompressedPane`]): only windows computed again from raw samples
-    /// read them, and reads decode them.
+    /// read them, and reads decode them. A compressed pane leaves the
+    /// columnar ones, so only the panes not compressed yet (newly closed,
+    /// or made columnar again by a late sample) are visited.
     pub fn compress_through(&mut self, metric: &str, through_ms: i64) {
         let Some(metric) = self.by_metric.get_mut(metric) else {
             return;
         };
+        if metric
+            .panes
+            .first_key_value()
+            .is_none_or(|(&end, _)| end > through_ms)
+        {
+            return;
+        }
         let newer = metric.panes.split_off(&through_ms.saturating_add(1));
         for (end, pane) in std::mem::replace(&mut metric.panes, newer) {
             let (samples, bytes) = pane_totals(&pane);
@@ -2234,8 +2280,16 @@ mod tests {
         // Older than its sealed pane's newest: the pane is sorted again.
         raw.append(&[late(11_000)]);
         check(&raw, "a late sample within a sealed pane");
+        raw.append(&[late(9_999)]);
+        check(&raw, "a late sample after another sealed pane's newest");
+        assert_eq!(raw.by_metric["m_store_test"].panes[&10_000].len(), 2);
         raw.seal_through(20_000);
         check(&raw, "sealing again");
+        // Sealing visits only the panes after its last watermark and the
+        // sealed ones late samples changed: every pane sealed is one chunk.
+        let panes = &raw.by_metric["m_store_test"].panes;
+        assert!(panes.range(..=20_000).all(|(_, pane)| pane.len() == 1));
+        assert!(panes[&25_000].len() > 1);
         raw.compress_through("m_store_test", 15_000);
         check(&raw, "compressing");
         raw.append(&[late(7_350)]);
