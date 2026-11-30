@@ -62,6 +62,7 @@ impl Default for CollectorViewOptions {
     /// end, and 2 s are allowed for clock skew.
     fn default() -> Self {
         Self {
+            plan_id: None,
             views: BTreeSet::new(),
             idle_close_ms: 8_000,
         }
@@ -70,10 +71,13 @@ impl Default for CollectorViewOptions {
 
 impl From<&common::CollectorViewsFile> for CollectorViewOptions {
     /// The collector views a collector-views file lists, of its plan.
+    /// The file does not carry the collector's close delay: windows close
+    /// on the clock after the default allowance.
     fn from(file: &common::CollectorViewsFile) -> Self {
         Self {
             plan_id: Some(file.plan_id.clone()),
             views: file.outputs.iter().copied().collect(),
+            ..Self::default()
         }
     }
 }
