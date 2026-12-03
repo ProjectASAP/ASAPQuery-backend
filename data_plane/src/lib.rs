@@ -16,9 +16,11 @@
 
 pub mod engine;
 pub mod ingestion;
+pub mod intent;
 pub mod memory_budget;
 pub mod metrics;
 pub mod persist;
+pub mod placeholders;
 pub mod prometheus;
 pub mod push;
 pub mod query;

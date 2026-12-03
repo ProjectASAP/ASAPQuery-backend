@@ -21,6 +21,7 @@ static malloc_conf: &[u8] =
     b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:8\0";
 use data_plane::engine::{EngineOptions, PrecomputeMode};
 use data_plane::ingestion::IngestionOptions;
+use data_plane::intent::{BindMode, IntentLoop, IntentPlan, IntentSchedule};
 use data_plane::persist::ViewRead;
 use data_plane::{router, DataPlane, DEFAULT_FORWARD_TIMEOUT};
 
@@ -170,6 +171,38 @@ struct Args {
     /// `pread`.
     #[arg(long, value_enum, default_value_t = ViewRead::Mmap)]
     view_read: ViewRead,
+    /// The planner's intent output (`IntentPlan` JSON): its intent
+    /// `--intent-name` is run round by round against the installed plan,
+    /// beside serving as usual. `--plan` must install its `plan`.
+    #[arg(long, requires_all = ["intent_first_evaluation_ms", "intent_name"])]
+    intent: Option<PathBuf>,
+    /// Which of the output's intents to run.
+    #[arg(long)]
+    intent_name: Option<String>,
+    /// Where each intent round is written, one JSON line per round: per
+    /// query its status, latency, bindings and answer; per latency group
+    /// its span.
+    #[arg(long, default_value = "intent_rounds.jsonl")]
+    intent_out: PathBuf,
+    /// The first round's evaluation time (ms since the epoch); round r
+    /// evaluates at this + r x the round interval.
+    #[arg(long)]
+    intent_first_evaluation_ms: Option<i64>,
+    /// How many rounds to run.
+    #[arg(long, default_value_t = 10)]
+    intent_rounds: u64,
+    /// How long after its evaluation time (wall clock) a round starts, so
+    /// its windows are closed by then (the harness' query delay).
+    #[arg(long, default_value_t = 6000)]
+    intent_delay_ms: u64,
+    /// The longest one intent query may run before it fails as timed out.
+    #[arg(long, default_value_t = 30_000)]
+    intent_query_timeout_ms: u64,
+    /// How bound values reach a downstream query: `parameter-slot` (the
+    /// planner's placeholders replaced in the plan) or the fallback
+    /// `filter-grouped-result` (a grouped answer filtered by the values).
+    #[arg(long, value_enum, default_value_t = BindMode::ParameterSlot)]
+    intent_bind_mode: BindMode,
 }
 
 #[tokio::main]
@@ -235,6 +268,43 @@ async fn main() -> anyhow::Result<()> {
         None => state,
     };
     tracing::info!(queries = state.queries.len(), "installed plan");
+    if let Some(path) = &args.intent {
+        let intent_plan: IntentPlan = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+        let name = args
+            .intent_name
+            .as_deref()
+            .expect("clap requires it with --intent");
+        let schedule = IntentSchedule::from_intent_plan(&intent_plan, name)?;
+        let intent = IntentLoop::new(
+            schedule,
+            args.intent_bind_mode,
+            Duration::from_millis(args.intent_query_timeout_ms),
+        )?;
+        let first_evaluation_ms = args
+            .intent_first_evaluation_ms
+            .expect("clap requires it with --intent");
+        // Round 0 starts `intent_delay_ms` after its evaluation time.
+        let wait_ms = first_evaluation_ms + args.intent_delay_ms as i64
+            - data_plane::ingestion::wall_clock_ms();
+        let start = tokio::time::Instant::now() + Duration::from_millis(wait_ms.max(0) as u64);
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&args.intent_out)?);
+        let (state, rounds) = (state.clone(), args.intent_rounds);
+        tokio::spawn(async move {
+            intent
+                .run_rounds(&state.engine, first_evaluation_ms, rounds, start, |round| {
+                    use std::io::Write;
+                    let written = serde_json::to_writer(&mut out, &round)
+                        .map_err(std::io::Error::from)
+                        .and_then(|()| writeln!(out))
+                        .and_then(|()| out.flush());
+                    if let Err(error) = written {
+                        tracing::error!(%error, "writing an intent round");
+                    }
+                })
+                .await;
+            tracing::info!(rounds, "intent rounds done");
+        });
+    }
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(address = %listener.local_addr()?, "listening");
     axum::serve(listener, router(state)).await?;

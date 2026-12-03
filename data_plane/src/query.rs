@@ -69,9 +69,30 @@ struct Run {
     compiled: CompiledPhysicalDAG,
     /// The shared nodes it binds as view slots.
     reads: Vec<PhysicalASAPNodeId>,
+    /// The view slots it was compiled with: materialized views and the
+    /// shared nodes it reads (an intent's bound run is compiled with them
+    /// again).
+    slots: Vec<MaterializedView>,
+}
+
+/// A copy of the plan with an intent query's holes bound
+/// ([`crate::placeholders::bind`]) and what it changes.
+struct Bound {
+    dag: PhysicalASAPDAG,
+    /// The nodes holding a bound value and every node above them: their
+    /// outputs depend on the binding.
+    depends: BTreeSet<PhysicalASAPNodeId>,
+    /// The binding's key for shared query-time results (never
+    /// [`crate::store::UNBOUND`]).
+    key: u64,
 }
 
 pub struct QueryEngine {
+    /// The installed plan's DAG, serialized (the DAG itself is not `Send`),
+    /// which an intent's bound run copies.
+    dag_json: serde_json::Value,
+    /// The DAG's edges, producer to consumer.
+    edges: Vec<(PhysicalASAPNodeId, PhysicalASAPNodeId)>,
     /// Each query and its root, or why it cannot run.
     roots: Vec<(String, Result<PhysicalASAPNodeId, String>)>,
     /// The run of each query root and shared node.
@@ -116,8 +137,11 @@ impl QueryEngine {
             BTreeSet::new()
         };
         let mut slots: Vec<MaterializedView> = views.to_vec();
-        for &node in &shared {
-            slots.push(query_time_slot(node)?);
+        if !shared.is_empty() {
+            let plan_id = dag.plan_id();
+            for &node in &shared {
+                slots.push(query_time_slot(&plan_id, node)?);
+            }
         }
         let mut compiled: BTreeMap<PhysicalASAPNodeId, Result<Run, String>> = BTreeMap::new();
         for &node in shared.iter().chain(&dag.roots) {
@@ -137,7 +161,11 @@ impl QueryEngine {
                 .filter(|id| shared.contains(id))
                 .collect();
             let run = compile(dag, &read, &[node as u64])
-                .map(|compiled| Run { compiled, reads })
+                .map(|compiled| Run {
+                    compiled,
+                    reads,
+                    slots: read.clone(),
+                })
                 .map_err(|e| e.to_string());
             compiled.insert(node, run);
         }
@@ -155,6 +183,8 @@ impl QueryEngine {
             .filter_map(|(node, run)| Some((node, run.ok()?)))
             .collect();
         Ok(Self {
+            dag_json: serde_json::to_value(dag)?,
+            edges: dag.edges.iter().map(|e| (e.producer, e.consumer)).collect(),
             roots,
             runs,
             shared,
@@ -255,6 +285,107 @@ impl QueryEngine {
         Ok(answer)
     }
 
+    /// Answers `query` at `time_ms` with an intent's holes bound: each
+    /// slot's placeholders replaced by its values in a copy of the plan,
+    /// and the runs of the nodes that depend on them compiled over that
+    /// copy. Nodes that do not depend on the binding are read as for
+    /// [`Self::evaluate`] (shared query-time results included); a shared
+    /// node that does is kept under the binding's key. The result cache is
+    /// neither read nor written.
+    pub fn evaluate_bound(
+        &self,
+        query: &str,
+        time_ms: i64,
+        snapshot: &Snapshot,
+        slots: &[crate::placeholders::SlotBinding],
+    ) -> Result<Answer, Unanswered> {
+        let root = self.root(query)?;
+        let (dag, changed) =
+            crate::placeholders::bind(&self.dag_json, slots).map_err(Unanswered::Execution)?;
+        // The changed nodes and every node above them.
+        let mut depends = changed.clone();
+        let mut pending: Vec<PhysicalASAPNodeId> = changed.into_iter().collect();
+        while let Some(id) = pending.pop() {
+            for &(_, consumer) in self.edges.iter().filter(|(producer, _)| *producer == id) {
+                if depends.insert(consumer) {
+                    pending.push(consumer);
+                }
+            }
+        }
+        if !depends.contains(&root) {
+            return Err(Unanswered::Execution(format!(
+                "the plan of {query:?} holds none of the bound placeholders"
+            )));
+        }
+        let bound = Bound {
+            dag,
+            depends,
+            key: binding_key(slots),
+        };
+        let batches = self.output_bound(root, time_ms, snapshot, &bound)?;
+        let schema = self.runs[&root]
+            .compiled
+            .output_schema(root as u64)
+            .map_err(|e| Unanswered::Execution(e.to_string()))?;
+        Ok(Arc::new(result_samples(&schema, &batches)?))
+    }
+
+    /// [`Self::output`] under `bound`: a node that does not depend on the
+    /// binding as usual; one that does from its run over the bound plan,
+    /// kept under the binding's key when it is shared.
+    fn output_bound(
+        &self,
+        node: PhysicalASAPNodeId,
+        time_ms: i64,
+        snapshot: &Snapshot,
+        bound: &Bound,
+    ) -> Result<Arc<Vec<Batch>>, Unanswered> {
+        if !bound.depends.contains(&node) {
+            return self.output(node, time_ms, snapshot);
+        }
+        if self.shared.contains(&node) {
+            self.results.get_or_compute_bound(
+                node,
+                time_ms,
+                bound.key,
+                snapshot.watermark_ms,
+                || self.run_bound(node, time_ms, snapshot, bound),
+            )
+        } else {
+            self.run_bound(node, time_ms, snapshot, bound).map(Arc::new)
+        }
+    }
+
+    /// [`Self::run`] of `node` compiled over the bound plan, with the same
+    /// view slots.
+    fn run_bound(
+        &self,
+        node: PhysicalASAPNodeId,
+        time_ms: i64,
+        snapshot: &Snapshot,
+        bound: &Bound,
+    ) -> Result<Vec<Batch>, Unanswered> {
+        let run = &self.runs[&node];
+        let compiled = compile(&bound.dag, &run.slots, &[node as u64])
+            .map_err(|e| Unanswered::Execution(format!("compiling the bound plan: {e}")))?;
+        let mut shared = HashMap::new();
+        for &read in &run.reads {
+            shared.insert(read, self.output_bound(read, time_ms, snapshot, bound)?);
+        }
+        let run_store = Arc::new(RunStore::with_query_time_results(
+            snapshot.raw_data.clone(),
+            snapshot.views.clone(),
+            Some(snapshot.raw_reads.clone()),
+            shared,
+        ));
+        run_compiled(&compiled, run_store.clone(), time_ms, &self.limits).map_err(|error| {
+            match run_store.missing_rows() {
+                Some(missing) => Unanswered::MissingRows(missing),
+                None => Unanswered::Execution(error.to_string()),
+            }
+        })
+    }
+
     /// `node`'s output at `time_ms`: from the query-time partition when it
     /// is shared (computed there by the first run that needs it), else
     /// from its own run.
@@ -318,6 +449,18 @@ impl Snapshot {
     pub fn view_rows(&self) -> crate::store::ViewRowsByView {
         self.views.rows()
     }
+}
+
+/// The key of `slots`' binding for shared query-time results: a hash of
+/// each slot's placeholders and values, never [`crate::store::UNBOUND`].
+fn binding_key(slots: &[crate::placeholders::SlotBinding]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for slot in slots {
+        format!("{:?}", slot.placeholders).hash(&mut hasher);
+        slot.values.hash(&mut hasher);
+    }
+    hasher.finish().max(1)
 }
 
 /// Whether `node`'s run, and every shared node's run it reads, compiled.
@@ -429,11 +572,16 @@ fn scans_below(
 }
 
 /// The view slot a shared node is bound as: its whole output at the run's
-/// evaluation time, refreshed on first read and kept for that evaluation.
-fn query_time_slot(node: PhysicalASAPNodeId) -> anyhow::Result<MaterializedView> {
+/// evaluation time, refreshed on first read and kept for that evaluation;
+/// a view of plan `plan_id` (`PhysicalASAPDAG::plan_id`) whose state key
+/// names only that node.
+fn query_time_slot(plan_id: &str, node: PhysicalASAPNodeId) -> anyhow::Result<MaterializedView> {
     Ok(serde_json::from_value(serde_json::json!({
         "node_id": node,
         "refresh": "on_first_read",
+        "plan_id": plan_id,
+        "view_state_key": {"definition_id": format!("query-time-result-{node}"), "window": null,
+            "logical_properties": {"parameters": null}},
         "coverage": {"definition_id": format!("query-time-result-{node}"), "selection": []},
         "inputs": {"materialized_views": []},
         "retention_ms": 0,
@@ -503,7 +651,7 @@ fn slots_read(
 /// The column holding a result row's value: the one `Float64` column, or,
 /// with none, the one `Int64` column (a `count` answers in integers, e.g.
 /// `count by (region) (... > 1000)`).
-fn value_column(schema: &Schema) -> Result<usize, Unanswered> {
+pub(crate) fn value_column(schema: &Schema) -> Result<usize, Unanswered> {
     use asap_executor::planner::ir::schema::{DataType, FieldDataType};
     let columns = |dtype: DataType| -> Vec<usize> {
         schema

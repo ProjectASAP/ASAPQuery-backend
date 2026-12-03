@@ -509,6 +509,17 @@ impl RawReads {
     }
 }
 
+/// The metric whose series hold a scan's rows: a time series' metric, or
+/// a SQL table's name. A table's rows are the samples of the series named
+/// after it (`__name__`), its text columns their labels, its time column
+/// their time and its `value` column their value.
+pub(crate) fn stored_series(source: &Source) -> &str {
+    match source {
+        Source::TimeSeries { metric } => metric,
+        Source::Table { table_ref } => table_ref,
+    }
+}
+
 /// What one column of a time series table holds.
 #[derive(Debug, Clone, PartialEq)]
 enum ColumnKind {
@@ -627,11 +638,7 @@ impl DataStore for RunStore {
         request: &RawDataRequest,
         context: RunContext,
     ) -> Result<OutputStream<'_, Batch>, Error> {
-        let Source::TimeSeries { metric } = source else {
-            return Err(Error::Invalid(format!(
-                "the data plane stores time series only, not {source:?}"
-            )));
-        };
+        let metric = stored_series(source);
         let mut batches = Vec::new();
         for shard in self.raw_data.iter() {
             let read = shard.read(
@@ -1434,8 +1441,13 @@ type QueryTimeEntry<E> = Arc<(Mutex<ResultState<E>>, Condvar)>;
 /// one at a later time is computed by each run that needs it. A result is
 /// kept while `T` is within `retention_ms` of the watermark, and the
 /// oldest are dropped while more than `max_bytes` are held.
+/// The binding key of a query-time result computed with no intent binding.
+pub const UNBOUND: u64 = 0;
+
 pub struct QueryTimeResults<E = crate::query::Unanswered> {
-    entries: Mutex<BTreeMap<(i64, PhysicalASAPNodeId), QueryTimeEntry<E>>>,
+    /// By evaluation time, node and binding key ([`UNBOUND`]: no intent
+    /// binding).
+    entries: Mutex<BTreeMap<(i64, PhysicalASAPNodeId, u64), QueryTimeEntry<E>>>,
     retention_ms: i64,
     max_bytes: usize,
     bytes: AtomicU64,
@@ -1455,6 +1467,22 @@ impl<E: Clone> QueryTimeResults<E> {
         }
     }
 
+    /// [`Self::get_or_compute`] for `node` computed under one binding of an
+    /// intent's holes (`binding`, a hash of the bound values; never 0, the
+    /// unbound result's key): kept apart from its result under any other
+    /// binding at the same time.
+    pub fn get_or_compute_bound(
+        &self,
+        node: PhysicalASAPNodeId,
+        time_ms: i64,
+        binding: u64,
+        watermark_ms: Option<i64>,
+        compute: impl FnOnce() -> Result<Vec<Batch>, E>,
+    ) -> Result<Arc<Vec<Batch>>, E> {
+        debug_assert_ne!(binding, UNBOUND, "0 keys the unbound result");
+        self.get_or_compute_keyed(node, time_ms, binding, watermark_ms, compute)
+    }
+
     /// `node`'s output at `time_ms`: stored, or computed now by `compute`
     /// (once, however many runs ask at once, when `time_ms` is at or
     /// before `watermark_ms`; by each run otherwise).
@@ -1465,18 +1493,30 @@ impl<E: Clone> QueryTimeResults<E> {
         watermark_ms: Option<i64>,
         compute: impl FnOnce() -> Result<Vec<Batch>, E>,
     ) -> Result<Arc<Vec<Batch>>, E> {
+        self.get_or_compute_keyed(node, time_ms, UNBOUND, watermark_ms, compute)
+    }
+
+    /// [`Self::get_or_compute`] under the binding key `binding`.
+    fn get_or_compute_keyed(
+        &self,
+        node: PhysicalASAPNodeId,
+        time_ms: i64,
+        binding: u64,
+        watermark_ms: Option<i64>,
+        compute: impl FnOnce() -> Result<Vec<Batch>, E>,
+    ) -> Result<Arc<Vec<Batch>>, E> {
         if watermark_ms.is_none_or(|watermark| time_ms > watermark) {
             self.computes.fetch_add(1, Ordering::Relaxed);
             return compute().map(Arc::new);
         }
         let (entry, computer) = {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            match entries.get(&(time_ms, node)) {
+            match entries.get(&(time_ms, node, binding)) {
                 Some(entry) => (entry.clone(), false),
                 None => {
                     let entry: QueryTimeEntry<E> =
                         Arc::new((Mutex::new(ResultState::Computing), Condvar::new()));
-                    entries.insert((time_ms, node), entry.clone());
+                    entries.insert((time_ms, node, binding), entry.clone());
                     (entry, true)
                 }
             }
@@ -1498,7 +1538,7 @@ impl<E: Clone> QueryTimeResults<E> {
         let result = compute().map(Arc::new);
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let held = entries
-            .get(&(time_ms, node))
+            .get(&(time_ms, node, binding))
             .is_some_and(|held| Arc::ptr_eq(held, &entry));
         {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1515,7 +1555,7 @@ impl<E: Clone> QueryTimeResults<E> {
             done.notify_all();
         }
         if result.is_err() && held {
-            entries.remove(&(time_ms, node));
+            entries.remove(&(time_ms, node, binding));
         }
         if let Some(watermark_ms) = watermark_ms {
             self.drop_old(&mut entries, watermark_ms);
@@ -1528,11 +1568,11 @@ impl<E: Clone> QueryTimeResults<E> {
     /// being computed (its computer finds it gone and does not count it).
     fn drop_old(
         &self,
-        entries: &mut BTreeMap<(i64, PhysicalASAPNodeId), QueryTimeEntry<E>>,
+        entries: &mut BTreeMap<(i64, PhysicalASAPNodeId, u64), QueryTimeEntry<E>>,
         watermark_ms: i64,
     ) {
         let oldest_kept_ms = watermark_ms.saturating_sub(self.retention_ms);
-        let keys: Vec<(i64, PhysicalASAPNodeId)> = entries.keys().copied().collect();
+        let keys: Vec<(i64, PhysicalASAPNodeId, u64)> = entries.keys().copied().collect();
         for key in keys {
             let expired = key.0 < oldest_kept_ms;
             let over = self.bytes.load(Ordering::Relaxed) as usize > self.max_bytes;
@@ -1590,10 +1630,9 @@ pub fn scanned_metrics<'a>(
     nodes
         .into_iter()
         .filter_map(|node| match &node.payload {
-            Operator::NonASAP(NonASAPOp::Scan {
-                source: Source::TimeSeries { metric },
-                ..
-            }) => Some(metric.clone()),
+            Operator::NonASAP(NonASAPOp::Scan { source, .. }) => {
+                Some(stored_series(source).to_string())
+            }
             _ => None,
         })
         .collect()
@@ -1808,6 +1847,9 @@ mod tests {
         let view: MaterializedView = serde_json::from_value(serde_json::json!({
             "node_id": 1,
             "refresh": "on_first_read",
+            "plan_id": "test-plan",
+            "view_state_key": {"definition_id": "test-view", "window": null,
+                "logical_properties": {"parameters": null}},
             "coverage": {"definition_id": "test-view", "selection": []},
             "inputs": {"materialized_views": []},
             "retention_ms": 1_000_000,
@@ -1874,6 +1916,9 @@ mod tests {
         let view: MaterializedView = serde_json::from_value(serde_json::json!({
             "node_id": 1,
             "refresh": "on_first_read",
+            "plan_id": "test-plan",
+            "view_state_key": {"definition_id": "test-view", "window": null,
+                "logical_properties": {"parameters": null}},
             "coverage": {"definition_id": "test-view", "selection": []},
             "inputs": {"materialized_views": []},
             "retention_ms": 1_000_000,
@@ -1964,6 +2009,9 @@ mod tests {
         let view: MaterializedView = serde_json::from_value(serde_json::json!({
             "node_id": 1,
             "refresh": "on_first_read",
+            "plan_id": "test-plan",
+            "view_state_key": {"definition_id": "test-view", "window": null,
+                "logical_properties": {"parameters": null}},
             "coverage": {"definition_id": "test-view", "selection": []},
             "inputs": {"materialized_views": []},
             "retention_ms": 1_000_000,
@@ -2040,6 +2088,53 @@ mod tests {
         results.get_or_compute(7, 11_001, Some(11_001), ok).unwrap();
         assert_eq!(results.len(), 2);
         assert_eq!(results.bytes(), 0);
+    }
+
+    /// A node's result under one binding of an intent's holes is kept
+    /// apart from its result under another binding and from its unbound
+    /// result at the same time: each is computed once, and a run reads
+    /// only its own binding's.
+    #[test]
+    fn bound_results_are_keyed_by_their_binding() {
+        let results = QueryTimeResults::<()>::new(10_000, usize::MAX);
+        let watermark = Some(1_000);
+        let rows = |n: usize| {
+            move || {
+                let schema = Arc::new(Schema::new(vec![Field::plain(
+                    "value",
+                    asap_executor::planner::ir::schema::DataType::Float64,
+                    false,
+                )]));
+                let values = vec![vec![Value::Float64(1.0)]; n];
+                Ok::<_, ()>(vec![Batch::try_new(schema, values).unwrap()])
+            }
+        };
+        let unbound = results
+            .get_or_compute(7, 1_000, watermark, rows(1))
+            .unwrap();
+        let a = results
+            .get_or_compute_bound(7, 1_000, 11, watermark, rows(2))
+            .unwrap();
+        let b = results
+            .get_or_compute_bound(7, 1_000, 22, watermark, rows(3))
+            .unwrap();
+        let a_again = results
+            .get_or_compute_bound(7, 1_000, 11, watermark, || panic!("recomputed"))
+            .unwrap();
+        let rows_of = |r: &Arc<Vec<Batch>>| r[0].num_rows();
+        assert_eq!(
+            (
+                rows_of(&unbound),
+                rows_of(&a),
+                rows_of(&b),
+                rows_of(&a_again)
+            ),
+            (1, 2, 3, 2)
+        );
+        assert_eq!(
+            (results.computes(), results.hits(), results.len()),
+            (3, 1, 3)
+        );
     }
 
     /// Runs waiting for a result being computed get its value, or its
