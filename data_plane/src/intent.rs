@@ -2,16 +2,21 @@
 //!
 //! An intent is a set of planned queries with dependencies: a downstream
 //! query reads a variable (`$Y`) bound to the values of one output column of
-//! an upstream query's answer. At each round's evaluation time `T` the loop
-//! runs the queries in topological order, binds each upstream answer's
-//! column values into the downstream queries that read them, skips a query
-//! whose binding is empty, and records each query's latency, each latency
-//! group's latency, the bindings issued and the answers.
+//! an upstream query's answer. Its queries run on one or more clocks: a
+//! query reading no variable on its own interval, a downstream query on its
+//! upstream's. One round loop runs per clock ([`run_clocks`]): at each
+//! round's evaluation time `T` it runs the clock's queries in topological
+//! order, binds each upstream answer's column values into the downstream
+//! queries that read them, does not trigger a query whose binding is empty
+//! (the upstream's result is the trigger), and records each query's
+//! latency, each latency group's latency, the bindings issued and the
+//! answers.
 //!
 //! The planner's intent output ([`IntentPlan`], the SIL contract's final
-//! schema v1) is read into the loop's [`IntentSchedule`]
-//! ([`IntentSchedule::from_intent_plan`]). No planning happens here: each
-//! query is answered by the installed plan, as an HTTP query is.
+//! schema) is read into one [`IntentSchedule`] per clock
+//! ([`IntentSchedule::per_clock_from_intent_plan`]). No planning happens
+//! here, and the planner's trigger rates are not read: each query is
+//! answered by the installed plan, as an HTTP query is.
 //!
 //! How a bound value reaches the plan is the binding step
 //! ([`BindMode`]): today the downstream query's answer, grouped by the
@@ -62,17 +67,10 @@ pub struct IntentQuery {
     /// Where each variable it reads is applied.
     #[serde(default)]
     pub bind_slots: Vec<BindSlot>,
-    /// Fraction of rounds it runs in; only 1 (every round) is supported.
-    #[serde(default = "every_round")]
-    pub rate: f64,
     /// Skip the query in a round where one of its bindings is empty
     /// (default true, as the contract requires).
     #[serde(default = "skip_if_empty")]
     pub skip_if_empty: bool,
-}
-
-fn every_round() -> f64 {
-    1.0
 }
 
 fn skip_if_empty() -> bool {
@@ -174,12 +172,13 @@ pub struct IntentLoop {
 #[serde(rename_all = "snake_case")]
 pub enum QueryStatus {
     Answered,
-    /// A binding it reads was empty: not run.
-    SkippedEmptyBinding,
-    /// An upstream query failed or was skipped: not run.
+    /// An upstream query failed or was skipped for a failure: not run.
     SkippedUpstream,
     /// Its run failed or timed out (`error` says which).
     Failed,
+    /// A binding it reads is empty, or an upstream was not triggered: the
+    /// upstream's result did not trigger it this round.
+    NotTriggered,
 }
 
 /// One answer row.
@@ -211,7 +210,7 @@ pub struct GroupRecord {
     /// From the round's start to the last member that ran ending; `None`
     /// when none ran.
     pub latency_ms: Option<f64>,
-    /// Whether every member ran.
+    /// Whether every member ran or was not triggered.
     pub complete: bool,
     /// Every member ran and `latency_ms <= max_latency_ms`.
     pub met: bool,
@@ -229,6 +228,9 @@ pub enum RoundStatus {
 /// One round: its queries and groups.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoundRecord {
+    /// The interval of the clock this round belongs to (an intent's queries
+    /// may run on several clocks; `(round_interval_ms, round)` names a round).
+    pub round_interval_ms: u64,
     pub round: u64,
     pub evaluation_ms: i64,
     pub status: RoundStatus,
@@ -278,7 +280,6 @@ pub struct PlannedIntentQuery {
     /// for [`BindMode::ParameterSlot`].
     #[serde(default)]
     pub bind_slots: Vec<PlannedBindSlot>,
-    pub rate: f64,
     pub skip_if_empty: bool,
 }
 
@@ -300,17 +301,15 @@ pub struct PlannedBindSlot {
 }
 
 impl IntentSchedule {
-    /// The rounds of the intent `intent_name` of `intent_plan`: each query's
-    /// text from the plan, and each `output_position` resolved to the
-    /// column of the upstream root's output schema (its value column:
-    /// [`VALUE_COLUMN`]). [`BindMode::FilterGroupedResult`] filters on the
-    /// bound upstream column's name.
-    pub fn from_intent_plan(intent_plan: &IntentPlan, intent_name: &str) -> anyhow::Result<Self> {
-        let intent = intent_plan
-            .intent_rounds
-            .iter()
-            .find(|intent| intent.intent_name == intent_name)
-            .ok_or_else(|| anyhow::anyhow!("the plan has no intent {intent_name:?}"))?;
+    /// The schedule of one clock (`intent_rounds` entry) of `intent_plan`:
+    /// each query's text from the plan, and each `output_position` resolved
+    /// to the column of the upstream root's output schema (its value
+    /// column: [`VALUE_COLUMN`]). [`BindMode::FilterGroupedResult`] filters
+    /// on the bound upstream column's name.
+    fn from_planned_clock(
+        intent_plan: &IntentPlan,
+        intent: &PlannedIntent,
+    ) -> anyhow::Result<Self> {
         let plan = &intent_plan.plan;
         let query_text = |index: usize| {
             plan.query_texts
@@ -386,7 +385,6 @@ impl IntentSchedule {
                     query: query_text(query.query_index)?,
                     depends_on,
                     bind_slots,
-                    rate: query.rate,
                     skip_if_empty: query.skip_if_empty,
                 })
             })
@@ -399,11 +397,68 @@ impl IntentSchedule {
     }
 }
 
+impl IntentSchedule {
+    /// One schedule per clock of the intent `intent_name`: each of its
+    /// `intent_rounds` entries, in order. Error when it has none.
+    pub fn per_clock_from_intent_plan(
+        intent_plan: &IntentPlan,
+        intent_name: &str,
+    ) -> anyhow::Result<Vec<Self>> {
+        let schedules = intent_plan
+            .intent_rounds
+            .iter()
+            .filter(|clock| clock.intent_name == intent_name)
+            .map(|clock| Self::from_planned_clock(intent_plan, clock))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if schedules.is_empty() {
+            anyhow::bail!("the plan has no intent {intent_name:?}");
+        }
+        Ok(schedules)
+    }
+}
+
+/// The rounds each clock runs so that every clock covers the span of
+/// `rounds` rounds of the fastest one: `ceil(rounds × min / interval)`.
+pub fn rounds_per_clock(intervals_ms: &[u64], rounds: u64) -> Vec<u64> {
+    let fastest = intervals_ms.iter().copied().min().unwrap_or(1);
+    intervals_ms
+        .iter()
+        .map(|&interval| (rounds * fastest).div_ceil(interval.max(1)))
+        .collect()
+}
+
+/// Runs every clock's rounds concurrently from `first_evaluation_ms` and
+/// `start` ([`IntentLoop::run_rounds`]), each clock as many rounds as
+/// [`rounds_per_clock`] gives for `rounds`; `emit` gets every round of
+/// every clock as it ends.
+pub async fn run_clocks<R: QueryRunner>(
+    loops: &[IntentLoop],
+    runner: &R,
+    first_evaluation_ms: i64,
+    rounds: u64,
+    start: Instant,
+    emit: impl FnMut(RoundRecord) + Send,
+) {
+    let intervals: Vec<u64> = loops
+        .iter()
+        .map(|intent| intent.schedule.round_interval_ms)
+        .collect();
+    let emit = std::sync::Mutex::new(emit);
+    let emit = &emit;
+    futures::future::join_all(loops.iter().zip(rounds_per_clock(&intervals, rounds)).map(
+        |(intent, rounds)| {
+            intent.run_rounds(runner, first_evaluation_ms, rounds, start, move |round| {
+                (emit.lock().expect("an emit did not panic"))(round)
+            })
+        },
+    ))
+    .await;
+}
+
 impl IntentLoop {
     /// Checks `schedule` and orders its queries. Refused (bad input): an
     /// unknown upstream or group member, a variable bound by more than one
-    /// dependency or read without one, a dependency cycle, or a rate other
-    /// than 1.
+    /// dependency or read without one, or a dependency cycle.
     pub fn new(
         schedule: IntentSchedule,
         mode: BindMode,
@@ -414,13 +469,6 @@ impl IntentLoop {
         // Each variable's one binding: (upstream, output column).
         let mut bound_by: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
         for query in queries {
-            if query.rate != 1.0 {
-                anyhow::bail!(
-                    "query {}: rate {} is not supported (only 1: every round)",
-                    query.query_id,
-                    query.rate
-                );
-            }
             for dependency in &query.depends_on {
                 if index_of(&dependency.upstream_query_id).is_none() {
                     anyhow::bail!(
@@ -533,6 +581,7 @@ impl IntentLoop {
                 error: None,
             };
             let mut upstream_missing = false;
+            let mut upstream_not_triggered = false;
             for dependency in &query.depends_on {
                 let upstream = queries
                     .iter()
@@ -545,13 +594,21 @@ impl IntentLoop {
                             binding_values(answer, &dependency.output_column),
                         );
                     }
+                    None if records[upstream]
+                        .as_ref()
+                        .is_some_and(|r| r.status == QueryStatus::NotTriggered) =>
+                    {
+                        upstream_not_triggered = true
+                    }
                     None => upstream_missing = true,
                 }
             }
             if upstream_missing {
                 record.status = QueryStatus::SkippedUpstream;
-            } else if query.skip_if_empty && record.bindings.values().any(BTreeSet::is_empty) {
-                record.status = QueryStatus::SkippedEmptyBinding;
+            } else if upstream_not_triggered
+                || (query.skip_if_empty && record.bindings.values().any(BTreeSet::is_empty))
+            {
+                record.status = QueryStatus::NotTriggered;
             } else {
                 let started = Instant::now();
                 let result = tokio::time::timeout(
@@ -592,28 +649,40 @@ impl IntentLoop {
             .schedule
             .group_latency_ms
             .iter()
-            .map(|group| {
-                let members: Vec<Option<Instant>> = group
+            .filter_map(|group| {
+                let members: Vec<usize> = group
                     .query_ids
                     .iter()
                     .map(|id| {
                         let i = queries.iter().position(|q| &q.query_id == id);
-                        ends[i.expect("checked in new")]
+                        i.expect("checked in new")
                     })
                     .collect();
-                let ran: Vec<Instant> = members.iter().flatten().copied().collect();
+                let not_triggered = |&i: &usize| {
+                    records[i]
+                        .as_ref()
+                        .is_some_and(|r| r.status == QueryStatus::NotTriggered)
+                };
+                // No member triggered: no latency sample this round.
+                if members.iter().all(not_triggered) {
+                    return None;
+                }
+                let ran: Vec<Instant> = members.iter().filter_map(|&i| ends[i]).collect();
                 let latency_ms = ran.iter().max().map(|&last| millis(last - round_start));
-                let complete = ran.len() == members.len();
-                GroupRecord {
+                let complete = members
+                    .iter()
+                    .all(|i| ends[*i].is_some() || not_triggered(i));
+                Some(GroupRecord {
                     query_ids: group.query_ids.clone(),
                     max_latency_ms: group.max_latency_ms,
                     latency_ms,
                     complete,
                     met: complete && latency_ms.is_some_and(|l| l <= group.max_latency_ms),
-                }
+                })
             })
             .collect();
         RoundRecord {
+            round_interval_ms: self.schedule.round_interval_ms,
             round,
             evaluation_ms: time_ms,
             status: RoundStatus::Ran,
@@ -653,6 +722,7 @@ impl IntentLoop {
             let mut next = round + 1;
             while next < rounds && scheduled(next) < ended {
                 emit(RoundRecord {
+                    round_interval_ms: interval_ms,
                     round: next,
                     evaluation_ms: first_evaluation_ms + (next * interval_ms) as i64,
                     status: RoundStatus::Missed,
@@ -917,7 +987,6 @@ mod tests {
                     placeholder_values: vec![placeholder(variable)],
                 })
                 .collect(),
-            rate: 1.0,
             skip_if_empty: true,
         }
     }
@@ -968,19 +1037,21 @@ mod tests {
         ]
     }
 
-    /// A downstream query whose binding is empty is skipped, not run, and
-    /// the empty binding is recorded.
+    /// B2: a downstream query whose binding is empty is not triggered: not
+    /// run, the empty binding recorded, `not_triggered` in the JSON.
     #[tokio::test]
-    async fn empty_binding_skips_the_downstream_query() {
+    async fn empty_binding_is_not_triggered() {
         let runner = FakeRunner::default()
             .with("q1", &[])
             .with("q2", &[(&[("host", "a")], 1.0)]);
         let round = intent(host_pair()).run_round(&runner, 0, 1_000).await;
         let q2 = record(&round, "q2");
-        assert_eq!(q2.status, QueryStatus::SkippedEmptyBinding);
+        assert_eq!(q2.status, QueryStatus::NotTriggered);
         assert_eq!(q2.latency_ms, None);
         assert_eq!(q2.bindings["Y"], values(&[]));
         assert_eq!(runner.calls(), vec!["q1"]);
+        let json = serde_json::to_value(q2).unwrap();
+        assert_eq!(json["status"], "not_triggered");
     }
 
     /// q1 -> q2 -> q3: each runs after its upstream, filtered by the values
@@ -1286,9 +1357,6 @@ mod tests {
             vec![query("q1", &[], &[]), query("q2", &[], &[("Y", "host")])],
             "no dependency binds",
         );
-        let mut sampled = host_pair();
-        sampled[1].rate = 0.5;
-        refused(sampled, "rate");
     }
 
     /// Parameter-slot binding hands the runner each slot's placeholders
@@ -1343,5 +1411,176 @@ mod tests {
             "{q2:?}"
         );
         assert_eq!(runner.calls(), vec!["q1"]);
+    }
+
+    // ---- Triggering by the upstream's result; clocks ----
+
+    /// B1: the trigger rate is a planning input the loop never reads: a
+    /// schedule giving q2 rate 0.1 loads, and q2 runs in every round where
+    /// q1 binds a value.
+    #[tokio::test]
+    async fn rate_is_not_read() {
+        let schedule: IntentSchedule = serde_json::from_value(serde_json::json!({
+            "round_interval_ms": 1_000,
+            "queries": [
+                {"query_id": "q1", "query": "q1"},
+                {"query_id": "q2", "query": "q2", "rate": 0.1,
+                 "depends_on": [{"variable": "Y", "upstream_query_id": "q1", "output_column": "host"}],
+                 "bind_slots": [{"variable": "Y", "column": "host"}]}
+            ]
+        }))
+        .unwrap();
+        let intent = IntentLoop::new(
+            schedule,
+            BindMode::FilterGroupedResult,
+            Duration::from_secs(1),
+        )
+        .expect("a rate does not refuse the schedule");
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 1.0)])
+            .with("q2", &[(&[("host", "a")], 2.0)]);
+        for round in 0..3 {
+            let record = intent.run_round(&runner, round, 1_000).await;
+            assert_eq!(record.queries[1].status, QueryStatus::Answered);
+        }
+        assert_eq!(runner.calls().iter().filter(|c| *c == "q2").count(), 3);
+    }
+
+    /// B3: a query below a not-triggered query is not triggered either
+    /// (nothing upstream failed).
+    #[tokio::test]
+    async fn not_triggered_upstream_does_not_trigger_its_dependents() {
+        let runner = FakeRunner::default().with("q1", &[]);
+        let queries = vec![
+            query("q1", &[], &[]),
+            query("q2", &[("Y", "q1", "host")], &[("Y", "host")]),
+            query("q3", &[("Z", "q2", "user")], &[("Z", "user")]),
+        ];
+        let round = intent(queries).run_round(&runner, 0, 1_000).await;
+        assert_eq!(record(&round, "q2").status, QueryStatus::NotTriggered);
+        assert_eq!(record(&round, "q3").status, QueryStatus::NotTriggered);
+        assert_eq!(runner.calls(), vec!["q1"]);
+    }
+
+    /// B4: a member the upstream's result did not trigger leaves its group
+    /// complete; the latency covers the members that ran.
+    #[tokio::test(start_paused = true)]
+    async fn not_triggered_member_keeps_the_group_complete() {
+        let runner = FakeRunner::default().with("q1", &[]).delay("q1", 300);
+        let mut schedule = schedule(host_pair());
+        schedule.group_latency_ms = vec![GroupLatency {
+            query_ids: vec!["q1".into(), "q2".into()],
+            max_latency_ms: 400.0,
+        }];
+        let intent = IntentLoop::new(
+            schedule,
+            BindMode::FilterGroupedResult,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let round = intent.run_round(&runner, 0, 1_000).await;
+        let group = &round.groups[0];
+        assert_eq!(
+            (group.latency_ms, group.complete, group.met),
+            (Some(300.0), true, true)
+        );
+    }
+
+    /// B5: an intent whose queries run on two clocks gives two schedules,
+    /// one per `intent_rounds` entry; another intent's entry is left out.
+    #[test]
+    fn per_clock_from_intent_plan_gives_one_schedule_per_clock() {
+        let query = |id: &str, index: usize| {
+            serde_json::json!({"query_id": id, "query_index": index, "plan_root": null,
+                "output_variables": [], "depends_on": [], "bind_slots": [],
+                "rate": 1.0, "skip_if_empty": false, "accuracy": null, "max_latency_ms": null})
+        };
+        let clock = |name: &str, interval: u64, queries: Vec<serde_json::Value>| {
+            serde_json::json!({"intent_name": name, "round_interval_ms": interval,
+                "round_phase_ms": 0, "queries": queries, "group_latency_ms": []})
+        };
+        let intent_plan: IntentPlan = serde_json::from_value(serde_json::json!({
+            "planning_mode": "intent_full",
+            "plan": {"wire_version": 1, "dag": {"nodes": [], "edges": [], "roots": [], "scalar_roots": []},
+                     "query_texts": ["SELECT 1", "SELECT 2", "SELECT 3", "SELECT 4"]},
+            "lightcone_query_indices": [],
+            "intent_rounds": [
+                clock("triage", 10_000, vec![query("q1", 0), query("q2", 1)]),
+                clock("triage", 60_000, vec![query("q3", 2)]),
+                clock("other", 10_000, vec![query("q4", 3)]),
+            ]
+        }))
+        .unwrap();
+        let schedules = IntentSchedule::per_clock_from_intent_plan(&intent_plan, "triage").unwrap();
+        let clocks: Vec<(u64, Vec<&str>)> = schedules
+            .iter()
+            .map(|s| {
+                (
+                    s.round_interval_ms,
+                    s.queries.iter().map(|q| q.query_id.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            clocks,
+            vec![(10_000, vec!["q1", "q2"]), (60_000, vec!["q3"])]
+        );
+        assert!(IntentSchedule::per_clock_from_intent_plan(&intent_plan, "none").is_err());
+    }
+
+    /// B6: a round's record names its clock.
+    #[tokio::test]
+    async fn round_records_name_their_clock() {
+        let runner = FakeRunner::default();
+        let round = intent(vec![query("q1", &[], &[])])
+            .run_round(&runner, 0, 1_000)
+            .await;
+        assert_eq!(round.round_interval_ms, 1_000);
+    }
+
+    /// B7: every clock covers the span of the fastest clock's rounds.
+    #[test]
+    fn rounds_per_clock_cover_the_same_span() {
+        assert_eq!(rounds_per_clock(&[10_000, 60_000], 12), vec![12, 2]);
+        assert_eq!(rounds_per_clock(&[10_000, 25_000], 5), vec![5, 2]);
+        assert_eq!(rounds_per_clock(&[60_000, 10_000], 2), vec![1, 2]);
+    }
+
+    /// B8: two clocks run concurrently, each round at its own evaluation
+    /// time: q1 every 1 s for 6 rounds, q3 every 3 s for 2 rounds.
+    #[tokio::test(start_paused = true)]
+    async fn clocks_run_concurrently_each_on_its_own_rounds() {
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 1.0)])
+            .with("q3", &[(&[("host", "a")], 1.0)]);
+        let fast = intent(vec![query("q1", &[], &[])]);
+        let mut slow = schedule(vec![query("q3", &[], &[])]);
+        slow.round_interval_ms = 3_000;
+        let slow =
+            IntentLoop::new(slow, BindMode::FilterGroupedResult, Duration::from_secs(1)).unwrap();
+        let mut rounds = Vec::new();
+        run_clocks(&[fast, slow], &runner, 10_000, 6, Instant::now(), |r| {
+            rounds.push(r)
+        })
+        .await;
+        let mut seen: Vec<(u64, u64, i64, String)> = rounds
+            .iter()
+            .map(|r| {
+                (
+                    r.round_interval_ms,
+                    r.round,
+                    r.evaluation_ms,
+                    r.queries[0].query_id.clone(),
+                )
+            })
+            .collect();
+        seen.sort();
+        let mut expected: Vec<(u64, u64, i64, String)> = (0..6)
+            .map(|r| (1_000, r, 10_000 + 1_000 * r as i64, "q1".to_string()))
+            .collect();
+        expected.push((3_000, 0, 10_000, "q3".into()));
+        expected.push((3_000, 1, 13_000, "q3".into()));
+        expected.sort();
+        assert_eq!(seen, expected);
     }
 }

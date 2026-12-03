@@ -152,7 +152,7 @@ async fn round_over_installed_plan_filters_by_upstream_answer() {
                 {"query_id": "q1", "query_index": index(UPSTREAM),
                  "plan_root": plan.dag.roots[index(UPSTREAM)],
                  "output_variables": [null, "R"], "depends_on": [], "bind_slots": [],
-                 "rate": 1.0, "planned_rate": 1.0, "when_condition": null,
+
                  "skip_if_empty": false, "accuracy": null, "max_latency_ms": null},
                 {"query_id": "q2", "query_index": index(DOWNSTREAM),
                  "plan_root": plan.dag.roots[index(DOWNSTREAM)],
@@ -160,23 +160,25 @@ async fn round_over_installed_plan_filters_by_upstream_answer() {
                  "depends_on": [{"variable": "R", "upstream_query_id": "q1", "output_position": 1}],
                  "bind_slots": [{"variable": "R", "position": "in_list", "planned_value_count": 1,
                                  "placeholder_values": [{"Utf8": "__sil_R_0"}], "plan_node_ids": []}],
-                 "rate": 1.0, "planned_rate": 1.0, "when_condition": null,
+
                  "skip_if_empty": true, "accuracy": null, "max_latency_ms": null}
             ],
             "group_latency_ms": [{"query_ids": ["q1", "q2"], "max_latency_ms": 60_000.0}]
         }]
     }))
     .unwrap();
-    let schedule = IntentSchedule::from_intent_plan(&intent_plan, "triage").unwrap();
+    let schedule = IntentSchedule::per_clock_from_intent_plan(&intent_plan, "triage")
+        .unwrap()
+        .remove(0);
     assert_eq!(schedule.queries[0].query, UPSTREAM);
     assert_eq!(schedule.queries[1].depends_on[0].output_column, "region");
     assert_eq!(schedule.queries[1].bind_slots[0].column, "region");
-    assert!(IntentSchedule::from_intent_plan(&intent_plan, "other").is_err());
+    assert!(IntentSchedule::per_clock_from_intent_plan(&intent_plan, "other").is_err());
     // A lightcone query of the planner's is never issued: a round that
     // lists one is refused.
     let mut with_lightcone = intent_plan.clone();
     with_lightcone.lightcone_query_indices = vec![index(UPSTREAM)];
-    let error = IntentSchedule::from_intent_plan(&with_lightcone, "triage").unwrap_err();
+    let error = IntentSchedule::per_clock_from_intent_plan(&with_lightcone, "triage").unwrap_err();
     assert!(error.to_string().contains("lightcone"), "{error}");
     let intent = IntentLoop::new(
         schedule,
@@ -219,7 +221,9 @@ async fn round_over_installed_plan_filters_by_upstream_answer() {
     // Position 0 of `topk`'s output is its value column.
     let mut by_value = intent_plan.clone();
     by_value.intent_rounds[0].queries[1].depends_on[0].output_position = 0;
-    let schedule = IntentSchedule::from_intent_plan(&by_value, "triage").unwrap();
+    let schedule = IntentSchedule::per_clock_from_intent_plan(&by_value, "triage")
+        .unwrap()
+        .remove(0);
     assert_eq!(
         schedule.queries[1].depends_on[0].output_column,
         VALUE_COLUMN

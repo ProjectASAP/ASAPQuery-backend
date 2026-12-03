@@ -21,7 +21,7 @@ static malloc_conf: &[u8] =
     b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:8\0";
 use data_plane::engine::{EngineOptions, PrecomputeMode};
 use data_plane::ingestion::IngestionOptions;
-use data_plane::intent::{BindMode, IntentLoop, IntentPlan, IntentSchedule};
+use data_plane::intent::{run_clocks, BindMode, IntentLoop, IntentPlan, IntentSchedule};
 use data_plane::persist::ViewRead;
 use data_plane::{router, DataPlane, DEFAULT_FORWARD_TIMEOUT};
 
@@ -173,22 +173,25 @@ struct Args {
     view_read: ViewRead,
     /// The planner's intent output (`IntentPlan` JSON): its intent
     /// `--intent-name` is run round by round against the installed plan,
-    /// beside serving as usual. `--plan` must install its `plan`.
+    /// one round loop per clock (interval) of the intent, beside serving as
+    /// usual. `--plan` must install its `plan`.
     #[arg(long, requires_all = ["intent_first_evaluation_ms", "intent_name"])]
     intent: Option<PathBuf>,
     /// Which of the output's intents to run.
     #[arg(long)]
     intent_name: Option<String>,
-    /// Where each intent round is written, one JSON line per round: per
+    /// Where each intent round is written, one JSON line per round of each
+    /// clock (`round_interval_ms` names it): per
     /// query its status, latency, bindings and answer; per latency group
     /// its span.
     #[arg(long, default_value = "intent_rounds.jsonl")]
     intent_out: PathBuf,
-    /// The first round's evaluation time (ms since the epoch); round r
-    /// evaluates at this + r x the round interval.
+    /// The first round's evaluation time of every clock (ms since the
+    /// epoch); round r evaluates at this + r x the clock's interval.
     #[arg(long)]
     intent_first_evaluation_ms: Option<i64>,
-    /// How many rounds to run.
+    /// How many rounds the fastest clock runs; every clock covers the
+    /// same span.
     #[arg(long, default_value_t = 10)]
     intent_rounds: u64,
     /// How long after its evaluation time (wall clock) a round starts, so
@@ -274,12 +277,17 @@ async fn main() -> anyhow::Result<()> {
             .intent_name
             .as_deref()
             .expect("clap requires it with --intent");
-        let schedule = IntentSchedule::from_intent_plan(&intent_plan, name)?;
-        let intent = IntentLoop::new(
-            schedule,
-            args.intent_bind_mode,
-            Duration::from_millis(args.intent_query_timeout_ms),
-        )?;
+        // One round loop per clock of the intent.
+        let clocks = IntentSchedule::per_clock_from_intent_plan(&intent_plan, name)?
+            .into_iter()
+            .map(|schedule| {
+                IntentLoop::new(
+                    schedule,
+                    args.intent_bind_mode,
+                    Duration::from_millis(args.intent_query_timeout_ms),
+                )
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let first_evaluation_ms = args
             .intent_first_evaluation_ms
             .expect("clap requires it with --intent");
@@ -290,8 +298,13 @@ async fn main() -> anyhow::Result<()> {
         let mut out = std::io::BufWriter::new(std::fs::File::create(&args.intent_out)?);
         let (state, rounds) = (state.clone(), args.intent_rounds);
         tokio::spawn(async move {
-            intent
-                .run_rounds(&state.engine, first_evaluation_ms, rounds, start, |round| {
+            run_clocks(
+                &clocks,
+                &state.engine,
+                first_evaluation_ms,
+                rounds,
+                start,
+                |round| {
                     use std::io::Write;
                     let written = serde_json::to_writer(&mut out, &round)
                         .map_err(std::io::Error::from)
@@ -300,8 +313,9 @@ async fn main() -> anyhow::Result<()> {
                     if let Err(error) = written {
                         tracing::error!(%error, "writing an intent round");
                     }
-                })
-                .await;
+                },
+            )
+            .await;
             tracing::info!(rounds, "intent rounds done");
         });
     }

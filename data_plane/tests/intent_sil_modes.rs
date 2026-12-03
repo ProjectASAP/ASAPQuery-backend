@@ -161,6 +161,11 @@ fn rows_of(round: &RoundRecord, id: &str) -> Vec<(BTreeMap<String, String>, f64)
 
 /// The planner's plan of [`INTENT`] in `mode`, as the data plane reads it.
 async fn planned(mode: IntentPlanningMode) -> IntentPlan {
+    planned_text(INTENT, mode).await
+}
+
+/// The planner's plan of the SIL program `text` in `mode`.
+async fn planned_text(text: &str, mode: IntentPlanningMode) -> IntentPlan {
     let catalog = SqlCatalog::new().with_table("flows", table_schema());
     // Declared at production scale, so that keeping state pays off.
     let data = serde_json::from_value(serde_json::json!({
@@ -174,7 +179,7 @@ async fn planned(mode: IntentPlanningMode) -> IntentPlan {
     let models = PlanningModels::builtin()
         .with_deployment_capabilities(&inputs.deployment_capabilities)
         .with_cost_inputs(&inputs.cost_inputs);
-    let intents = asap_frontend_sil::parse_intents(INTENT).unwrap();
+    let intents = asap_frontend_sil::parse_intents(text).unwrap();
     let options = IntentPlanningOptions {
         mode,
         ..IntentPlanningOptions::default()
@@ -250,7 +255,9 @@ async fn every_planning_mode_answers_exactly_round_by_round() {
         IntentPlanningMode::IntentFull,
     ] {
         let plan = planned(mode).await;
-        let schedule = IntentSchedule::from_intent_plan(&plan, "triage").unwrap();
+        let schedule = IntentSchedule::per_clock_from_intent_plan(&plan, "triage")
+            .unwrap()
+            .remove(0);
         let issued: Vec<&str> = schedule.queries.iter().map(|q| q.query.as_str()).collect();
         for &index in &plan.lightcone_query_indices {
             let lightcone = plan.plan.query_texts[index].trim();
@@ -322,4 +329,56 @@ async fn every_planning_mode_answers_exactly_round_by_round() {
         }
         state.engine.stop();
     }
+}
+
+/// The intent on two clocks: q1 (every 10 s) binds the top hosts, q2
+/// counts them per user, triggered whenever q1 binds a host (its planned
+/// rate 0.2 is not read here); q3 (every 20 s, reading no variable) takes
+/// the largest value per user over every host.
+const TWO_CLOCKS: &str = "INTENT triage;
+q1 EVERY 10s: ($Y, _) := SELECT host, sum(value) AS s FROM flows
+    WHERE ts > $now - INTERVAL '100 seconds' GROUP BY host ORDER BY s DESC LIMIT 2
+    REQUIRE EXACT;
+q2: WITH RATE 0.2 SELECT user, sum(value) AS s FROM flows
+    WHERE host IN $Y AND ts > $now - INTERVAL '100 seconds' GROUP BY user
+    REQUIRE EXACT;
+q3 EVERY 20s: SELECT user, max(value) AS m FROM flows
+    WHERE ts > $now - INTERVAL '100 seconds' GROUP BY user
+    REQUIRE EXACT;";
+
+/// Planned jointly, the intent's two clocks become two round loops over
+/// one installed plan, each answering exactly at its own evaluation time.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_clock_runs_its_queries_exactly() {
+    let tables = tables();
+    let plan = planned_text(TWO_CLOCKS, IntentPlanningMode::IntentFull).await;
+    let schedules = IntentSchedule::per_clock_from_intent_plan(&plan, "triage").unwrap();
+    let clocks: Vec<(u64, Vec<&str>)> = schedules
+        .iter()
+        .map(|s| {
+            (
+                s.round_interval_ms,
+                s.queries.iter().map(|q| q.query_id.as_str()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(clocks, [(10_000, vec!["q1", "q2"]), (20_000, vec!["q3"])]);
+    let state = install(&plan, &tables).await;
+    let loops: Vec<IntentLoop> = schedules
+        .into_iter()
+        .map(|s| IntentLoop::new(s, BindMode::ParameterSlot, Duration::from_secs(30)).unwrap())
+        .collect();
+    let fast = loops[0].run_round(&state.engine, 0, EVALUATION_MS).await;
+    assert_eq!(fast.round_interval_ms, 10_000);
+    let top = exact_q1(&tables, EVALUATION_MS);
+    assert_answers("q1", &rows_of(&fast, "q1"), "host", &top);
+    let bound: BTreeSet<String> = top.keys().cloned().collect();
+    let exact = exact_per_user(&tables, EVALUATION_MS, &bound, false);
+    assert_answers("q2", &rows_of(&fast, "q2"), "user", &exact);
+    let slow = loops[1].run_round(&state.engine, 0, EVALUATION_MS).await;
+    assert_eq!(slow.round_interval_ms, 20_000);
+    let every_host: BTreeSet<String> = tables["flows"].iter().map(|r| r.host.clone()).collect();
+    let exact = exact_per_user(&tables, EVALUATION_MS, &every_host, true);
+    assert_answers("q3", &rows_of(&slow, "q3"), "user", &exact);
+    state.engine.stop();
 }
