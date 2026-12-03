@@ -85,8 +85,8 @@ fn tables() -> BTreeMap<&'static str, Vec<Row>> {
     BTreeMap::from([("flows", rows)])
 }
 
-/// The rows of `table` in the window ending at `time_ms`.
-fn window<'a>(rows: &'a [Row], time_ms: i64) -> impl Iterator<Item = &'a Row> {
+/// The rows of `rows` in the window ending at `time_ms`.
+fn window(rows: &[Row], time_ms: i64) -> impl Iterator<Item = &Row> {
     rows.iter()
         .filter(move |r| r.ts > time_ms - WINDOW_MS && r.ts <= time_ms)
 }
