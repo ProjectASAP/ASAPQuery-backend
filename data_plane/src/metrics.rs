@@ -576,6 +576,29 @@ pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
         "Raw-data panes held, over every metric.",
         load(&metrics.raw_data_panes),
     );
+    for (name, help, value) in [
+        (
+            "asap_query_raw_reads_total",
+            "Raw reads of the query runs.",
+            &metrics.query_raw_reads.reads,
+        ),
+        (
+            "asap_query_raw_read_rows_in_time_range_total",
+            "Rows of the series read in the query runs' raw reads' time ranges, before label predicate pushdown.",
+            &metrics.query_raw_reads.rows_in_time_range,
+        ),
+        (
+            "asap_query_raw_read_rows_returned_total",
+            "Rows the query runs' raw reads returned, after label predicate pushdown.",
+            &metrics.query_raw_reads.rows_returned,
+        ),
+    ] {
+        let _ = writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}",
+            load(value)
+        );
+    }
     gauge(
         &mut out,
         "asap_view_bytes",

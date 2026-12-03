@@ -22,8 +22,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use asap_executor::planner::ir::scalar::expr_ir::{CompareOpKind, ScalarValue};
 use asap_executor::planner::ir::scalar::ScalarExpr;
-use asap_executor::planner::ir::schema::Schema;
+use asap_executor::planner::ir::schema::{DataType, FieldDataType, Schema, PROMQL_SERIES_IDENTITY};
 
 use crate::series_ids::Series;
 
@@ -35,34 +36,124 @@ pub struct LabelSelection {
 }
 
 impl LabelSelection {
-    pub fn new(values_by_label: BTreeMap<String, BTreeSet<String>>) -> Self {
-        Self { values_by_label }
-    }
-
     /// The selection `predicates` (over `schema`) imply; `None` when no
     /// conjunct is recognized (every series is read).
-    pub fn from_predicates(_schema: &Schema, _predicates: &[ScalarExpr<()>]) -> Option<Self> {
-        // Stub until the implementation: nothing recognized.
-        None
-    }
-
-    pub fn values_by_label(&self) -> &BTreeMap<String, BTreeSet<String>> {
-        &self.values_by_label
+    pub fn from_predicates(schema: &Schema, predicates: &[ScalarExpr<()>]) -> Option<Self> {
+        let mut values_by_label: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut conjuncts: Vec<&ScalarExpr<()>> = predicates.iter().collect();
+        while let Some(conjunct) = conjuncts.pop() {
+            if let ScalarExpr::BoolAnd(nested) = conjunct {
+                conjuncts.extend(nested);
+                continue;
+            }
+            let Some((label, values)) = label_values(schema, conjunct) else {
+                continue;
+            };
+            match values_by_label.get_mut(label) {
+                Some(kept) => kept.retain(|value| values.contains(value)),
+                None => {
+                    values_by_label.insert(label.to_string(), values);
+                }
+            }
+        }
+        (!values_by_label.is_empty()).then_some(Self { values_by_label })
     }
 
     /// Whether `series` holds one of the values of every restricted label.
-    pub fn holds(&self, _series: &Series) -> bool {
-        // Stub until the implementation: every series.
-        true
+    pub fn holds(&self, series: &Series) -> bool {
+        self.values_by_label.iter().all(|(label, values)| {
+            series
+                .get(label)
+                .is_some_and(|value| values.contains(value))
+        })
+    }
+}
+
+/// The label `conjunct` restricts and the values it allows, when it is
+/// one of the recognized forms and allows no empty value.
+fn label_values<'a>(
+    schema: &'a Schema,
+    conjunct: &ScalarExpr<()>,
+) -> Option<(&'a str, BTreeSet<String>)> {
+    let (label, values) = match conjunct {
+        ScalarExpr::BoolOr(disjuncts) => {
+            let mut label = None;
+            let mut values = BTreeSet::new();
+            for disjunct in disjuncts {
+                let (one_label, one_values) = equality_or_in(schema, disjunct)?;
+                if label.is_some_and(|label| label != one_label) {
+                    return None;
+                }
+                label = Some(one_label);
+                values.extend(one_values);
+            }
+            (label?, values)
+        }
+        other => equality_or_in(schema, other)?,
+    };
+    (!values.contains("")).then_some((label, values))
+}
+
+/// `label = 'v'` (either side) or `label IN ('v1', ..)`.
+fn equality_or_in<'a>(
+    schema: &'a Schema,
+    expr: &ScalarExpr<()>,
+) -> Option<(&'a str, BTreeSet<String>)> {
+    match expr {
+        ScalarExpr::Compare {
+            left,
+            op: CompareOpKind::Eq,
+            right,
+            ..
+        } => {
+            let (column, literal) = match (&**left, &**right) {
+                (ScalarExpr::Column(column), literal) | (literal, ScalarExpr::Column(column)) => {
+                    (*column, literal)
+                }
+                _ => return None,
+            };
+            Some((
+                label_column(schema, column)?,
+                BTreeSet::from([text(literal)?]),
+            ))
+        }
+        ScalarExpr::InList {
+            expr,
+            list,
+            negated: false,
+        } => {
+            let ScalarExpr::Column(column) = &**expr else {
+                return None;
+            };
+            let values = list.iter().map(text).collect::<Option<BTreeSet<_>>>()?;
+            Some((label_column(schema, *column)?, values))
+        }
+        _ => None,
+    }
+}
+
+/// The name of `schema`'s column `index` when it holds a label: text,
+/// neither the time column nor the series identity.
+fn label_column(schema: &Schema, index: usize) -> Option<&str> {
+    let field = schema.fields.get(index)?;
+    (Some(index) != schema.time_index
+        && field.name != PROMQL_SERIES_IDENTITY
+        && field.dtype == FieldDataType::Plain(DataType::Utf8))
+    .then_some(field.name.as_str())
+}
+
+fn text(literal: &ScalarExpr<()>) -> Option<String> {
+    match literal {
+        ScalarExpr::Literal(ScalarValue::Utf8(value)) => Some(value.clone()),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use asap_executor::planner::ir::scalar::expr_ir::{CompareOpKind, ScalarValue};
     use asap_executor::planner::ir::scalar::ExprSemantics;
-    use asap_executor::planner::ir::schema::{DataType, Field, PROMQL_SERIES_IDENTITY};
+    use asap_executor::planner::ir::schema::Field;
 
     use crate::series_ids::intern_pairs;
 
@@ -123,8 +214,8 @@ mod tests {
     }
 
     fn selection(pairs: &[(&str, &[&str])]) -> LabelSelection {
-        LabelSelection::new(
-            pairs
+        LabelSelection {
+            values_by_label: pairs
                 .iter()
                 .map(|(label, values)| {
                     (
@@ -133,7 +224,7 @@ mod tests {
                     )
                 })
                 .collect(),
-        )
+        }
     }
 
     fn select(predicates: &[Expr]) -> Option<LabelSelection> {
@@ -261,7 +352,11 @@ mod tests {
             in_list(HOST, &["a", ""], false),
         ];
         for predicate in ignored {
-            assert_eq!(select(&[predicate.clone()]), None, "{predicate:?}");
+            assert_eq!(
+                select(std::slice::from_ref(&predicate)),
+                None,
+                "{predicate:?}"
+            );
         }
         assert_eq!(select(&[]), None);
     }

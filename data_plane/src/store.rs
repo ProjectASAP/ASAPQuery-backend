@@ -50,6 +50,7 @@ use asap_executor::Error;
 use futures::{stream, StreamExt};
 
 use crate::ingestion::window_end;
+use crate::label_selection::LabelSelection;
 use crate::metrics::{PhaseStats, Timer};
 use crate::persist::{ViewRead, WindowLocation};
 use crate::series_ids::Series;
@@ -155,14 +156,22 @@ impl Chunk {
     }
 
     /// The rows of the series in `partition`, in order: the chunk itself
-    /// when every series is, `None` when none is. One pass over the rows,
-    /// with no lookup per row: each series' new code is found once.
+    /// when every series is, `None` when none is.
     fn in_partition(self: &Arc<Self>, partition: SeriesPartition) -> Option<Arc<Self>> {
+        self.select(|series| partition.holds(series.id))
+    }
+
+    /// The rows of the series `keep` holds, in order: the chunk itself
+    /// when it holds every series, `None` (no row touched) when it holds
+    /// none. `keep` is asked once per series of the chunk, and the rows
+    /// are copied in one pass with no lookup per row: each series' new
+    /// code is found once.
+    fn select(self: &Arc<Self>, mut keep: impl FnMut(&Series) -> bool) -> Option<Arc<Self>> {
         const DROPPED: u32 = u32::MAX;
         let mut new_code = vec![DROPPED; self.series.len()];
         let mut series = Vec::new();
         for (code, one) in self.series.iter().enumerate() {
-            if partition.holds(one.id) {
+            if keep(one) {
                 new_code[code] = series.len() as u32;
                 series.push(*one);
             }
@@ -385,6 +394,25 @@ impl RawData {
             Bound::Excluded(start),
             Bound::Excluded(end.saturating_add(self.pane_width_ms)),
         ));
+        // The series the `Scan`'s label predicates select, each judged once
+        // per read; `None`: every series.
+        let selection = LabelSelection::from_predicates(request.schema, request.predicates)
+            .map(|selection| SeriesVerdicts::new(Arc::new(selection)));
+        let convert = |chunk: &Chunk| -> Result<Batch, Error> {
+            if let Some(reads) = reads {
+                reads.conversions.fetch_add(1, Ordering::Relaxed);
+            }
+            let columns = columns
+                .iter()
+                .map(|kind| chunk.column(kind).map(BatchColumn::Plain))
+                .collect::<Result<Vec<_>, Error>>()?;
+            Batch::try_from_columns(request.schema.clone(), columns)
+        };
+        // The stored chunk read whole, converted once per `reads`.
+        let whole = |stored: &Arc<Chunk>| match reads {
+            Some(reads) => reads.get_or_convert(stored, request.schema, || convert(stored)),
+            None => convert(stored),
+        };
         let mut batches = Vec::new();
         let mut rows_in_time_range = 0;
         for stored in panes.flat_map(|(_, pane)| pane) {
@@ -399,25 +427,62 @@ impl RawData {
                 continue;
             };
             rows_in_time_range += chunk.len() as u64;
-            let convert = || -> Result<Batch, Error> {
-                let columns = columns
-                    .iter()
-                    .map(|kind| chunk.column(kind).map(BatchColumn::Plain))
-                    .collect::<Result<Vec<_>, Error>>()?;
-                Batch::try_from_columns(request.schema.clone(), columns)
-            };
-            let batch = match reads {
-                Some(reads) if Arc::ptr_eq(stored, &chunk) => {
-                    reads.get_or_convert(stored, request.schema, convert)?
+            let is_whole = Arc::ptr_eq(stored, &chunk);
+            let batch = match (&selection, reads) {
+                (None, _) if is_whole => Some(whole(stored)?),
+                (None, _) => Some(convert(&chunk)?),
+                // A stored chunk's selected rows, cut and converted once per
+                // `reads` and selection.
+                (Some(verdicts), Some(reads)) if is_whole => {
+                    reads.get_or_select(stored, request.schema, &verdicts.selection, || {
+                        match stored.select(|series| verdicts.keeps(series)) {
+                            None => Ok(None),
+                            Some(cut) if Arc::ptr_eq(&cut, stored) => whole(stored).map(Some),
+                            Some(cut) => convert(&cut).map(Some),
+                        }
+                    })?
                 }
-                _ => convert()?,
+                (Some(verdicts), _) => match chunk.select(|series| verdicts.keeps(series)) {
+                    None => None,
+                    Some(cut) if Arc::ptr_eq(&cut, stored) => Some(whole(stored)?),
+                    Some(cut) => Some(convert(&cut)?),
+                },
             };
-            batches.push(batch);
+            batches.extend(batch);
         }
         Ok(RawRead {
             batches,
             rows_in_time_range,
         })
+    }
+}
+
+/// Each series' verdict under one label selection, by series id (dense):
+/// a series is judged once per read, however many chunks hold it.
+struct SeriesVerdicts {
+    selection: Arc<LabelSelection>,
+    /// By series id: 0 not judged yet, 1 selected, 2 not.
+    by_id: std::cell::RefCell<Vec<u8>>,
+}
+
+impl SeriesVerdicts {
+    fn new(selection: Arc<LabelSelection>) -> Self {
+        Self {
+            selection,
+            by_id: Default::default(),
+        }
+    }
+
+    fn keeps(&self, series: &Series) -> bool {
+        let mut by_id = self.by_id.borrow_mut();
+        let id = series.id as usize;
+        if by_id.len() <= id {
+            by_id.resize(id + 1, 0);
+        }
+        if by_id[id] == 0 {
+            by_id[id] = if self.selection.holds(series) { 1 } else { 2 };
+        }
+        by_id[id] == 1
     }
 }
 
@@ -428,7 +493,6 @@ impl RawData {
 #[derive(Debug, Default)]
 pub(crate) struct RawRead {
     pub batches: Vec<Batch>,
-    #[allow(dead_code)] // Read by RunStore after the implementation.
     pub rows_in_time_range: u64,
 }
 
@@ -497,19 +561,58 @@ pub struct RawReads {
     /// workers rarely wait for each other; each entry holds the chunk and
     /// the schema, so their addresses are not reused while it is kept.
     shards: Vec<Mutex<ConvertedChunks>>,
+    /// A stored chunk's rows of the series a label selection selects, by
+    /// chunk, request schema and selection, sharded as `shards`: `None`
+    /// when it holds none of them. Never mixed with whole conversions.
+    selected: Vec<Mutex<SelectedChunks>>,
+    /// Chunks (whole or cut) converted to batches.
+    conversions: AtomicU64,
 }
 
 type ConvertedChunks = HashMap<(usize, usize), (Arc<Chunk>, SchemaRef, Batch)>;
+
+type SelectedChunks =
+    HashMap<(usize, usize, Arc<LabelSelection>), (Arc<Chunk>, SchemaRef, Option<Batch>)>;
 
 impl Default for RawReads {
     fn default() -> Self {
         Self {
             shards: (0..64).map(|_| Mutex::default()).collect(),
+            selected: (0..64).map(|_| Mutex::default()).collect(),
+            conversions: AtomicU64::new(0),
         }
     }
 }
 
 impl RawReads {
+    /// `chunk`'s rows of the series `selection` selects, converted by
+    /// `cut` on the first read.
+    fn get_or_select(
+        &self,
+        chunk: &Arc<Chunk>,
+        schema: &SchemaRef,
+        selection: &Arc<LabelSelection>,
+        cut: impl FnOnce() -> Result<Option<Batch>, Error>,
+    ) -> Result<Option<Batch>, Error> {
+        let key = (
+            Arc::as_ptr(chunk) as usize,
+            Arc::as_ptr(schema) as usize,
+            selection.clone(),
+        );
+        let shard = &self.selected[(key.0 >> 4) % self.selected.len()];
+        if let Some((_, _, batch)) = shard.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Ok(batch.clone());
+        }
+        let batch = cut()?;
+        Ok(shard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_insert_with(|| (chunk.clone(), schema.clone(), batch))
+            .2
+            .clone())
+    }
+
     fn get_or_convert(
         &self,
         chunk: &Arc<Chunk>,
@@ -606,10 +709,8 @@ pub struct RunStore {
     missing_rows: Mutex<Option<String>>,
     /// Whether raw reads select series by the `Scan`'s label predicates
     /// ([`crate::label_selection`]); `false` reads every series.
-    #[allow(dead_code)] // Stub until the implementation.
     label_pushdown: bool,
     /// Where the run counts its raw reads' rows.
-    #[allow(dead_code)] // Stub until the implementation.
     raw_read_counts: Option<Arc<RawReadCounts>>,
 }
 
@@ -687,18 +788,40 @@ impl DataStore for RunStore {
         context: RunContext,
     ) -> Result<OutputStream<'_, Batch>, Error> {
         let metric = stored_series(source);
+        // Without pushdown the store reads by the time range only; the
+        // executor applies every predicate either way.
+        let unselected = RawDataRequest {
+            predicates: &[],
+            ..*request
+        };
+        let request = if self.label_pushdown {
+            request
+        } else {
+            &unselected
+        };
         let mut batches = Vec::new();
+        let mut rows_in_time_range = 0;
         for shard in self.raw_data.iter() {
-            let read = shard.read(
-                metric,
-                request,
-                self.raw_reads.as_deref(),
-                self.partition.as_ref(),
-            );
-            batches.extend(
-                read.inspect_err(|error| self.record_missing(error))?
-                    .batches,
-            );
+            let read = shard
+                .read(
+                    metric,
+                    request,
+                    self.raw_reads.as_deref(),
+                    self.partition.as_ref(),
+                )
+                .inspect_err(|error| self.record_missing(error))?;
+            rows_in_time_range += read.rows_in_time_range;
+            batches.extend(read.batches);
+        }
+        if let Some(counts) = &self.raw_read_counts {
+            let returned: usize = batches.iter().map(Batch::num_rows).sum();
+            counts.reads.fetch_add(1, Ordering::Relaxed);
+            counts
+                .rows_in_time_range
+                .fetch_add(rows_in_time_range, Ordering::Relaxed);
+            counts
+                .rows_returned
+                .fetch_add(returned as u64, Ordering::Relaxed);
         }
         Ok(stream::iter(batches)
             .map(move |batch| {
@@ -2033,7 +2156,7 @@ mod tests {
                 })
                 .count()
         };
-        let converted: usize = shared.shards.iter().map(|s| s.lock().unwrap().len()).sum();
+        let converted = shared.conversions.load(Ordering::Relaxed) as usize;
         assert_eq!(converted, raw.chunks().count() + cut_by("a") + cut_by("b"));
     }
 

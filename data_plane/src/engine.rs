@@ -472,6 +472,7 @@ impl EngineHandle {
             .map(|(width_ms, views)| (width_ms, views.iter().map(ToString::to_string).collect()))
             .collect();
         let mut metrics = Metrics::new(&groups, &query_texts);
+        let query = query.with_raw_reads(options.label_pushdown, metrics.query_raw_reads.clone());
         if let Some(tier) = &tier {
             let _ = metrics.view_tier.set(tier.clone());
         }
