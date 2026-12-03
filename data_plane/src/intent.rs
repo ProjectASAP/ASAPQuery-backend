@@ -456,10 +456,37 @@ impl IntentLoop {
         first_evaluation_ms: i64,
         rounds: u64,
         start: Instant,
-        emit: impl FnMut(RoundRecord),
+        mut emit: impl FnMut(RoundRecord),
     ) {
-        let _ = (runner, first_evaluation_ms, rounds, start, emit);
-        todo!("intent round loop: rounds")
+        let interval_ms = self.schedule.round_interval_ms;
+        let scheduled = |round: u64| start + Duration::from_millis(interval_ms * round);
+        let mut round = 0;
+        while round < rounds {
+            tokio::time::sleep_until(scheduled(round)).await;
+            let start_lag_ms = millis(Instant::now() - scheduled(round));
+            let evaluation_ms = first_evaluation_ms + (round * interval_ms) as i64;
+            let mut record = self.run_round(runner, round, evaluation_ms).await;
+            record.start_lag_ms = start_lag_ms;
+            let ended = Instant::now();
+            record.overrun = ended > scheduled(round + 1);
+            emit(record);
+            // The next round whose start is still ahead (or now).
+            let mut next = round + 1;
+            while next < rounds && scheduled(next) < ended {
+                emit(RoundRecord {
+                    round: next,
+                    evaluation_ms: first_evaluation_ms + (next * interval_ms) as i64,
+                    status: RoundStatus::Missed,
+                    start_lag_ms: 0.0,
+                    duration_ms: 0.0,
+                    overrun: false,
+                    queries: vec![],
+                    groups: vec![],
+                });
+                next += 1;
+            }
+            round = next;
+        }
     }
 }
 
