@@ -361,10 +361,10 @@ impl RawData {
         request: &RawDataRequest,
         reads: Option<&RawReads>,
         partition: Option<&PartitionReads>,
-    ) -> Result<Vec<Batch>, Error> {
+    ) -> Result<RawRead, Error> {
         let columns = column_kinds(metric, request)?;
         let Some(metric_data) = self.by_metric.get(metric) else {
-            return Ok(Vec::new());
+            return Ok(RawRead::default());
         };
         // A range starting before the evicted samples cannot be read whole:
         // the read fails, as a missing view window does. A read of every
@@ -377,7 +377,7 @@ impl RawData {
             )));
         }
         if start >= end {
-            return Ok(Vec::new());
+            return Ok(RawRead::default());
         }
         // Pane `(e - w, e]` overlaps `(start, end]` when
         // `start < e < end + w`.
@@ -386,6 +386,7 @@ impl RawData {
             Bound::Excluded(end.saturating_add(self.pane_width_ms)),
         ));
         let mut batches = Vec::new();
+        let mut rows_in_time_range = 0;
         for stored in panes.flat_map(|(_, pane)| pane) {
             let Some(chunk) = stored.in_range((start, end)) else {
                 continue;
@@ -397,6 +398,7 @@ impl RawData {
             }) else {
                 continue;
             };
+            rows_in_time_range += chunk.len() as u64;
             let convert = || -> Result<Batch, Error> {
                 let columns = columns
                     .iter()
@@ -412,8 +414,32 @@ impl RawData {
             };
             batches.push(batch);
         }
-        Ok(batches)
+        Ok(RawRead {
+            batches,
+            rows_in_time_range,
+        })
     }
+}
+
+/// One raw read's batches, and the rows of the read's series in its time
+/// range before the `Scan`'s label predicates selected some
+/// ([`crate::label_selection`]): without a recognized predicate, the rows
+/// returned.
+#[derive(Debug, Default)]
+pub(crate) struct RawRead {
+    pub batches: Vec<Batch>,
+    #[allow(dead_code)] // Read by RunStore after the implementation.
+    pub rows_in_time_range: u64,
+}
+
+/// Rows of the raw reads of some runs (the query runs: `/metrics`):
+/// how many were in the reads' time ranges, and how many the reads
+/// returned after label predicate pushdown.
+#[derive(Debug, Default)]
+pub struct RawReadCounts {
+    pub reads: AtomicU64,
+    pub rows_in_time_range: AtomicU64,
+    pub rows_returned: AtomicU64,
 }
 
 /// One of `count` disjoint parts of the series, by series id: a window's
@@ -578,6 +604,13 @@ pub struct RunStore {
     /// the run's evaluation time before the run starts and held by the run.
     query_time_results: HashMap<PhysicalASAPNodeId, Arc<Vec<Batch>>>,
     missing_rows: Mutex<Option<String>>,
+    /// Whether raw reads select series by the `Scan`'s label predicates
+    /// ([`crate::label_selection`]); `false` reads every series.
+    #[allow(dead_code)] // Stub until the implementation.
+    label_pushdown: bool,
+    /// Where the run counts its raw reads' rows.
+    #[allow(dead_code)] // Stub until the implementation.
+    raw_read_counts: Option<Arc<RawReadCounts>>,
 }
 
 impl RunStore {
@@ -600,7 +633,22 @@ impl RunStore {
             partition: None,
             query_time_results,
             missing_rows: Mutex::new(None),
+            label_pushdown: true,
+            raw_read_counts: None,
         }
+    }
+
+    /// The run reads every series, whatever the `Scan`'s label predicates
+    /// (for comparison).
+    pub fn without_label_pushdown(mut self) -> Self {
+        self.label_pushdown = false;
+        self
+    }
+
+    /// The run counts its raw reads' rows in `counts`.
+    pub fn with_raw_read_counts(mut self, counts: Arc<RawReadCounts>) -> Self {
+        self.raw_read_counts = Some(counts);
+        self
     }
 
     /// A run reading the raw samples of `partition`'s series only.
@@ -647,7 +695,10 @@ impl DataStore for RunStore {
                 self.raw_reads.as_deref(),
                 self.partition.as_ref(),
             );
-            batches.extend(read.inspect_err(|error| self.record_missing(error))?);
+            batches.extend(
+                read.inspect_err(|error| self.record_missing(error))?
+                    .batches,
+            );
         }
         Ok(stream::iter(batches)
             .map(move |batch| {
@@ -1641,6 +1692,8 @@ pub fn scanned_metrics<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asap_executor::planner::ir::scalar::expr_ir::{CompareOpKind, ScalarValue};
+    use asap_executor::planner::ir::scalar::{ExprSemantics, ScalarExpr};
     use asap_executor::planner::ir::schema::{Field, Schema};
     use asap_executor::values::Value;
 
@@ -1751,6 +1804,7 @@ mod tests {
         };
         raw.read("m_store_test", &request, reads, None)
             .unwrap()
+            .batches
             .iter()
             .flat_map(Batch::to_rows)
             .collect()
@@ -1799,6 +1853,215 @@ mod tests {
         let panes = &raw.by_metric["m_store_test"].panes;
         assert_eq!(panes[&5_000].len(), 1);
         assert!(panes[&25_000].len() > 1);
+    }
+
+    /// `job = 'v'` on the test schema's `job` column.
+    fn job_is(value: &str) -> ScalarExpr<()> {
+        ScalarExpr::Compare {
+            left: Box::new(ScalarExpr::Column(3)),
+            op: CompareOpKind::Eq,
+            right: Box::new(ScalarExpr::Literal(ScalarValue::Utf8(value.into()))),
+            semantics: ExprSemantics::Sql,
+        }
+    }
+
+    /// A read of `m_store_test` with `predicates`: its rows, batches and
+    /// rows in the time range.
+    fn read_with(
+        raw: &RawData,
+        schema: &Arc<Schema>,
+        range: Option<(i64, i64)>,
+        predicates: &[ScalarExpr<()>],
+        reads: Option<&RawReads>,
+        partition: Option<&PartitionReads>,
+    ) -> (Vec<Vec<Value>>, usize, u64) {
+        let request = RawDataRequest {
+            time_range_ms: range,
+            schema,
+            predicates,
+        };
+        let read = raw
+            .read("m_store_test", &request, reads, partition)
+            .unwrap();
+        let rows = read.batches.iter().flat_map(Batch::to_rows).collect();
+        (rows, read.batches.len(), read.rows_in_time_range)
+    }
+
+    /// The samples of the series whose `job` is `job`.
+    fn of_job(samples: &[RawSample], job: &str) -> Vec<RawSample> {
+        samples
+            .iter()
+            .filter(|s| s.labels.get("job").map(String::as_str) == Some(job))
+            .cloned()
+            .collect()
+    }
+
+    /// A read whose predicates restrict `job` returns the rows of the
+    /// series holding it only, the rows the executor's filter would keep,
+    /// for ranges inside one pane, across panes and unbounded, before and
+    /// after compaction, with and without shared conversions; its rows in
+    /// the time range are the rows a read without predicates returns.
+    #[test]
+    fn label_selected_read_returns_the_selected_series_rows() {
+        let schema = schema();
+        let requests = samples();
+        let all: Vec<RawSample> = requests.iter().flatten().cloned().collect();
+        let job_a = of_job(&all, "a");
+        let mut raw = RawData::for_metrics(&["m_store_test".to_string()], 5_000);
+        for request in &requests {
+            raw.append(request);
+        }
+        let ranges = [
+            None,
+            Some((5_000, 10_000)),
+            Some((4_000, 4_242)),
+            Some((2_100, 27_001)),
+        ];
+        for sealed in [false, true] {
+            if sealed {
+                raw.seal_through(20_000);
+            }
+            let shared = RawReads::default();
+            for range in ranges {
+                for reads in [None, Some(&shared), Some(&shared)] {
+                    let what = format!(
+                        "range {range:?}, sealed {sealed}, shared {}",
+                        reads.is_some()
+                    );
+                    let (rows, _, in_range) =
+                        read_with(&raw, &schema, range, &[job_is("a")], reads, None);
+                    assert_eq!(
+                        sorted(rows),
+                        sorted(row_read(&job_a, &schema, range)),
+                        "{what}"
+                    );
+                    assert_eq!(
+                        in_range as usize,
+                        row_read(&all, &schema, range).len(),
+                        "{what}: rows in the time range"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A predicate the store does not recognize (`job != 'a'`) reads every
+    /// series, as before: the executor applies it. (Passes before the
+    /// implementation: a guard.)
+    #[test]
+    fn unrecognized_predicates_read_every_series() {
+        let schema = schema();
+        let requests = samples();
+        let all: Vec<RawSample> = requests.iter().flatten().cloned().collect();
+        let mut raw = RawData::for_metrics(&["m_store_test".to_string()], 5_000);
+        for request in &requests {
+            raw.append(request);
+        }
+        let not_a = ScalarExpr::Compare {
+            left: Box::new(ScalarExpr::Column(3)),
+            op: CompareOpKind::Ne,
+            right: Box::new(ScalarExpr::Literal(ScalarValue::Utf8("a".into()))),
+            semantics: ExprSemantics::Sql,
+        };
+        let (rows, _, _) = read_with(&raw, &schema, None, &[not_a], None, None);
+        assert_eq!(sorted(rows), sorted(row_read(&all, &schema, None)));
+    }
+
+    /// A chunk holding none of the selected series yields no batch.
+    #[test]
+    fn chunks_without_a_selected_series_are_skipped() {
+        let schema = schema();
+        let a = intern_pairs(&[("__name__", "m_store_test"), ("job", "a"), ("i", "1")]);
+        let b = intern_pairs(&[("__name__", "m_store_test"), ("job", "b"), ("i", "3")]);
+        let sample = |labels, timestamp_ms| RawSample {
+            labels,
+            timestamp_ms,
+            value: 1.0,
+        };
+        let mut raw = RawData::for_metrics(&["m_store_test".to_string()], 5_000);
+        // Pane 5 000: both series; pane 10 000: `b` only, in two chunks.
+        raw.append(&[sample(a, 1_000), sample(b, 1_000)]);
+        raw.append(&[sample(b, 6_000)]);
+        raw.append(&[sample(b, 7_000)]);
+        let range = Some((0, 10_000));
+        let (rows, batches, in_range) = read_with(&raw, &schema, range, &[job_is("a")], None, None);
+        assert_eq!((rows.len(), batches, in_range), (1, 1, 4));
+        let (rows, batches, in_range) =
+            read_with(&raw, &schema, range, &[job_is("none")], None, None);
+        assert_eq!((rows.len(), batches, in_range), (0, 0, 4));
+    }
+
+    /// Reads sharing converted chunks keep a selected conversion apart from
+    /// the whole one and from another selection's, in either order; reads
+    /// of one selection convert each chunk once.
+    #[test]
+    fn shared_conversions_keep_selections_apart() {
+        let schema = schema();
+        let requests = samples();
+        let all: Vec<RawSample> = requests.iter().flatten().cloned().collect();
+        let mut raw = RawData::for_metrics(&["m_store_test".to_string()], 5_000);
+        for request in &requests {
+            raw.append(request);
+        }
+        let shared = RawReads::default();
+        let whole = sorted(row_read(&all, &schema, None));
+        let job_a = sorted(row_read(&of_job(&all, "a"), &schema, None));
+        let job_b = sorted(row_read(&of_job(&all, "b"), &schema, None));
+        for _ in 0..2 {
+            for (predicates, expected) in [
+                (vec![], &whole),
+                (vec![job_is("a")], &job_a),
+                (vec![job_is("b")], &job_b),
+                (vec![], &whole),
+            ] {
+                let (rows, _, _) = read_with(&raw, &schema, None, &predicates, Some(&shared), None);
+                assert_eq!(&sorted(rows), expected, "{predicates:?}");
+            }
+        }
+        // Each chunk once whole, and once per selection keeping some but
+        // not all of its series (one keeping all reads the whole
+        // conversion; one keeping none converts nothing).
+        let cut_by = |job: &str| {
+            raw.chunks()
+                .filter(|c| {
+                    let kept = c
+                        .series
+                        .iter()
+                        .filter(|s| s.get("job").map(String::as_str) == Some(job))
+                        .count();
+                    0 < kept && kept < c.series.len()
+                })
+                .count()
+        };
+        let converted: usize = shared.shards.iter().map(|s| s.lock().unwrap().len()).sum();
+        assert_eq!(converted, raw.chunks().count() + cut_by("a") + cut_by("b"));
+    }
+
+    /// An ingestion run's part of the series and the label selection
+    /// compose: the rows of the part's series that the predicates select.
+    #[test]
+    fn series_partition_and_label_selection_compose() {
+        let schema = schema();
+        let requests = samples();
+        let all: Vec<RawSample> = requests.iter().flatten().cloned().collect();
+        let mut raw = RawData::for_metrics(&["m_store_test".to_string()], 5_000);
+        for request in &requests {
+            raw.append(request);
+        }
+        for index in 0..2 {
+            let partition = SeriesPartition { index, count: 2 };
+            let reads = PartitionReads::new(partition);
+            let expected: Vec<RawSample> = of_job(&all, "a")
+                .into_iter()
+                .filter(|s| partition.holds(s.labels.id))
+                .collect();
+            let (rows, _, _) = read_with(&raw, &schema, None, &[job_is("a")], None, Some(&reads));
+            assert_eq!(
+                sorted(rows),
+                sorted(row_read(&expected, &schema, None)),
+                "partition {index}"
+            );
+        }
     }
 
     /// Eviction drops the panes ending at or before the cutoff, keeps the

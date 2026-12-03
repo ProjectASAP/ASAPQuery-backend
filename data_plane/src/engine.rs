@@ -132,6 +132,10 @@ pub struct EngineOptions {
     /// once per evaluation time, as the plan says; `false` computes it in
     /// every query's run (for comparison).
     pub share_one_evaluation_results: bool,
+    /// Raw reads return only the series a `Scan`'s label predicates
+    /// select ([`crate::label_selection`]); `false` reads every series in
+    /// the time range (for comparison). The answers are the same.
+    pub label_pushdown: bool,
     /// How long a query-time result is kept after its evaluation time,
     /// counted back from the newest evaluation time computed.
     pub query_time_results_retention_ms: u64,
@@ -215,6 +219,7 @@ impl Default for EngineOptions {
             run_memory_limit_bytes: 4 << 30,
             query_threads: std::thread::available_parallelism().map_or(1, usize::from),
             share_one_evaluation_results: true,
+            label_pushdown: true,
             query_time_results_retention_ms: 60_000,
             query_time_results_max_bytes: 1 << 30,
             result_cache: true,
