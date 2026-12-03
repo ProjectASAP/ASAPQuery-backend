@@ -509,6 +509,17 @@ impl RawReads {
     }
 }
 
+/// The metric whose series hold a scan's rows: a time series' metric, or
+/// a SQL table's name. A table's rows are the samples of the series named
+/// after it (`__name__`), its text columns their labels, its time column
+/// their time and its `value` column their value.
+pub(crate) fn stored_series(source: &Source) -> &str {
+    match source {
+        Source::TimeSeries { metric } => metric,
+        Source::Table { table_ref } => table_ref,
+    }
+}
+
 /// What one column of a time series table holds.
 #[derive(Debug, Clone, PartialEq)]
 enum ColumnKind {
@@ -627,11 +638,7 @@ impl DataStore for RunStore {
         request: &RawDataRequest,
         context: RunContext,
     ) -> Result<OutputStream<'_, Batch>, Error> {
-        let Source::TimeSeries { metric } = source else {
-            return Err(Error::Invalid(format!(
-                "the data plane stores time series only, not {source:?}"
-            )));
-        };
+        let metric = stored_series(source);
         let mut batches = Vec::new();
         for shard in self.raw_data.iter() {
             let read = shard.read(
@@ -1623,10 +1630,9 @@ pub fn scanned_metrics<'a>(
     nodes
         .into_iter()
         .filter_map(|node| match &node.payload {
-            Operator::NonASAP(NonASAPOp::Scan {
-                source: Source::TimeSeries { metric },
-                ..
-            }) => Some(metric.clone()),
+            Operator::NonASAP(NonASAPOp::Scan { source, .. }) => {
+                Some(stored_series(source).to_string())
+            }
             _ => None,
         })
         .collect()
