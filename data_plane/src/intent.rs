@@ -65,12 +65,6 @@ pub struct IntentQuery {
     /// Fraction of rounds it runs in; only 1 (every round) is supported.
     #[serde(default = "every_round")]
     pub rate: f64,
-    /// `1/k`: the planner costed it as running every k-th round.
-    #[serde(default = "every_round")]
-    pub planned_rate: f64,
-    /// The opaque text of its `WHEN cond`: recorded, never evaluated.
-    #[serde(default)]
-    pub when_condition: Option<String>,
     /// Skip the query in a round where one of its bindings is empty
     /// (default true, as the contract requires).
     #[serde(default = "skip_if_empty")]
@@ -186,8 +180,6 @@ pub enum QueryStatus {
     SkippedUpstream,
     /// Its run failed or timed out (`error` says which).
     Failed,
-    /// Not its round: it runs every k-th round (`planned_rate = 1/k`).
-    NotTriggered,
 }
 
 /// One answer row.
@@ -209,8 +201,6 @@ pub struct QueryRecord {
     pub bindings: Bindings,
     pub answer: Vec<AnswerRow>,
     pub error: Option<String>,
-    /// The query's `WHEN cond`, as written (never evaluated).
-    pub when_condition: Option<String>,
 }
 
 /// One latency group in one round.
@@ -221,8 +211,6 @@ pub struct GroupRecord {
     /// From the round's start to the last member that ran ending; `None`
     /// when none ran.
     pub latency_ms: Option<f64>,
-    /// The members that ran this round.
-    pub ran_query_ids: Vec<String>,
     /// Whether every member ran.
     pub complete: bool,
     /// Every member ran and `latency_ms <= max_latency_ms`.
@@ -291,9 +279,6 @@ pub struct PlannedIntentQuery {
     #[serde(default)]
     pub bind_slots: Vec<PlannedBindSlot>,
     pub rate: f64,
-    pub planned_rate: f64,
-    #[serde(default)]
-    pub when_condition: Option<String>,
     pub skip_if_empty: bool,
 }
 
@@ -402,8 +387,6 @@ impl IntentSchedule {
                     depends_on,
                     bind_slots,
                     rate: query.rate,
-                    planned_rate: 1.0,
-                    when_condition: None,
                     skip_if_empty: query.skip_if_empty,
                 })
             })
@@ -548,7 +531,6 @@ impl IntentLoop {
                 bindings: Bindings::new(),
                 answer: vec![],
                 error: None,
-                when_condition: None,
             };
             let mut upstream_missing = false;
             for dependency in &query.depends_on {
@@ -626,7 +608,6 @@ impl IntentLoop {
                     query_ids: group.query_ids.clone(),
                     max_latency_ms: group.max_latency_ms,
                     latency_ms,
-                    ran_query_ids: vec![],
                     complete,
                     met: complete && latency_ms.is_some_and(|l| l <= group.max_latency_ms),
                 }
@@ -937,8 +918,6 @@ mod tests {
                 })
                 .collect(),
             rate: 1.0,
-            planned_rate: 1.0,
-            when_condition: None,
             skip_if_empty: true,
         }
     }
@@ -1364,349 +1343,5 @@ mod tests {
             "{q2:?}"
         );
         assert_eq!(runner.calls(), vec!["q1"]);
-    }
-
-    // ---- Trigger rate != 1 (planned_rate = 1/k: every k-th round) ----
-
-    /// `query` set to run every `k`-th round (rate = planned_rate = 1/k).
-    fn every(mut query: IntentQuery, k: u32) -> IntentQuery {
-        query.rate = 1.0 / f64::from(k);
-        query.planned_rate = 1.0 / f64::from(k);
-        query
-    }
-
-    fn intent_with(queries: Vec<IntentQuery>, groups: Vec<GroupLatency>) -> IntentLoop {
-        let mut schedule = schedule(queries);
-        schedule.group_latency_ms = groups;
-        IntentLoop::new(
-            schedule,
-            BindMode::FilterGroupedResult,
-            Duration::from_secs(10),
-        )
-        .unwrap()
-    }
-
-    /// Each round's status of query `id`, in round order (missed rounds
-    /// have no query records and are left out).
-    fn statuses(rounds: &[RoundRecord], id: &str) -> Vec<(u64, QueryStatus)> {
-        rounds
-            .iter()
-            .filter(|r| r.status == RoundStatus::Ran)
-            .map(|r| (r.round, record(r, id).status))
-            .collect()
-    }
-
-    /// drill_cnt with q2 at rate 0.1 (k = 10): q2 runs in rounds 0, 10, 20
-    /// (round index from the first evaluation, phase 0) and is recorded as
-    /// not triggered, with no latency, binding or answer, in the others; q1
-    /// runs every round.
-    #[tokio::test(start_paused = true)]
-    async fn sampled_query_runs_every_kth_round() {
-        let runner = FakeRunner::default()
-            .with("q1", &[(&[("host", "a")], 9.0)])
-            .with("q2", &[(&[("host", "a"), ("user", "u1")], 1.0)]);
-        let intent = intent_with(
-            vec![host_pair()[0].clone(), every(host_pair()[1].clone(), 10)],
-            vec![],
-        );
-        let mut rounds = Vec::new();
-        intent
-            .run_rounds(&runner, 10_000, 21, Instant::now(), |r| rounds.push(r))
-            .await;
-        assert_eq!(rounds.len(), 21);
-        let ran: Vec<u64> = statuses(&rounds, "q2")
-            .into_iter()
-            .filter(|(_, s)| *s == QueryStatus::Answered)
-            .map(|(r, _)| r)
-            .collect();
-        assert_eq!(ran, vec![0, 10, 20]);
-        for (round, status) in statuses(&rounds, "q2") {
-            if round % 10 != 0 {
-                assert_eq!(status, QueryStatus::NotTriggered, "round {round}");
-            }
-        }
-        let q2 = record(&rounds[3], "q2");
-        assert_eq!(q2.latency_ms, None);
-        assert!(q2.bindings.is_empty(), "{q2:?}");
-        assert!(q2.answer.is_empty());
-        let calls = runner.calls();
-        assert_eq!(calls.iter().filter(|c| *c == "q1").count(), 21);
-        assert_eq!(calls.iter().filter(|c| *c == "q2").count(), 3);
-    }
-
-    /// Chain q1 (k = 2) -> q2 (k = 4) and an independent q3 (k = 1): q2
-    /// runs only in rounds where q1 ran (0, 4), q1 in 0, 2, 4, 6, q3 every
-    /// round. Not triggered is not "skipped upstream".
-    #[tokio::test]
-    async fn downstream_runs_only_in_rounds_its_upstream_ran() {
-        let runner = FakeRunner::default()
-            .with("q1", &[(&[("host", "a")], 9.0)])
-            .with("q2", &[(&[("host", "a")], 1.0)])
-            .with("q3", &[(&[("x", "1")], 1.0)]);
-        let queries = vec![
-            every(query("q1", &[], &[]), 2),
-            every(query("q2", &[("Y", "q1", "host")], &[("Y", "host")]), 4),
-            query("q3", &[], &[]),
-        ];
-        let intent = intent_with(queries, vec![]);
-        let mut rounds = Vec::new();
-        for round in 0..8 {
-            rounds.push(intent.run_round(&runner, round, 1_000 * round as i64).await);
-        }
-        let ran = |id: &str| -> Vec<u64> {
-            statuses(&rounds, id)
-                .into_iter()
-                .filter(|(_, s)| *s == QueryStatus::Answered)
-                .map(|(r, _)| r)
-                .collect()
-        };
-        assert_eq!(ran("q1"), vec![0, 2, 4, 6]);
-        assert_eq!(ran("q2"), vec![0, 4]);
-        assert_eq!(ran("q3"), (0..8).collect::<Vec<_>>());
-        assert_eq!(record(&rounds[2], "q2").status, QueryStatus::NotTriggered);
-        assert_eq!(record(&rounds[1], "q2").status, QueryStatus::NotTriggered);
-    }
-
-    /// "Not triggered" (not its round) is a status of its own, distinct
-    /// from "skipped: empty binding" (its round, but nothing to bind), and
-    /// serializes as `not_triggered`.
-    #[tokio::test]
-    async fn not_triggered_is_distinct_from_empty_binding() {
-        let runner = FakeRunner::default().with("q1", &[]);
-        let intent = intent_with(
-            vec![host_pair()[0].clone(), every(host_pair()[1].clone(), 2)],
-            vec![],
-        );
-        let round0 = intent.run_round(&runner, 0, 1_000).await;
-        let round1 = intent.run_round(&runner, 1, 2_000).await;
-        assert_eq!(
-            record(&round0, "q2").status,
-            QueryStatus::SkippedEmptyBinding
-        );
-        assert_eq!(record(&round1, "q2").status, QueryStatus::NotTriggered);
-        let json = serde_json::to_value(record(&round1, "q2")).unwrap();
-        assert_eq!(json["status"], "not_triggered");
-    }
-
-    /// A missed round is not caught up: with q1 overrunning (rounds 0, 3,
-    /// 6, 9 run), q2 (k = 2) runs in 0 and 6 only; 3 and 9 are not its
-    /// rounds, and its rounds 2, 4, 8 were missed.
-    #[tokio::test(start_paused = true)]
-    async fn missed_rounds_are_not_caught_up() {
-        let runner = FakeRunner::default()
-            .with("q1", &[(&[("host", "a")], 1.0)])
-            .delay("q1", 2_500)
-            .with("q2", &[(&[("host", "a")], 1.0)]);
-        let intent = intent_with(
-            vec![host_pair()[0].clone(), every(host_pair()[1].clone(), 2)],
-            vec![],
-        );
-        let mut rounds = Vec::new();
-        intent
-            .run_rounds(&runner, 10_000, 10, Instant::now(), |r| rounds.push(r))
-            .await;
-        assert_eq!(
-            statuses(&rounds, "q2"),
-            vec![
-                (0, QueryStatus::Answered),
-                (3, QueryStatus::NotTriggered),
-                (6, QueryStatus::Answered),
-                (9, QueryStatus::NotTriggered),
-            ]
-        );
-    }
-
-    /// Group latency over the members that ran: q1 (300 ms, every round),
-    /// q2 (200 ms, k = 2). Round 0: both ran, 500 ms > 400 -> not met.
-    /// Round 1: only q1 ran (q2 not triggered, which is not incomplete),
-    /// 300 ms -> met. A group none of whose members was triggered has no
-    /// record that round.
-    #[tokio::test(start_paused = true)]
-    async fn group_latency_counts_the_members_that_ran() {
-        let runner = FakeRunner::default()
-            .with("q1", &[(&[("host", "a")], 1.0)])
-            .delay("q1", 300)
-            .with("q2", &[(&[("host", "a")], 1.0)])
-            .delay("q2", 200);
-        let groups = vec![
-            GroupLatency {
-                query_ids: vec!["q1".into(), "q2".into()],
-                max_latency_ms: 400.0,
-            },
-            GroupLatency {
-                query_ids: vec!["q2".into()],
-                max_latency_ms: 600.0,
-            },
-        ];
-        let intent = intent_with(
-            vec![host_pair()[0].clone(), every(host_pair()[1].clone(), 2)],
-            groups,
-        );
-        let summary = |round: &RoundRecord| -> Vec<(Vec<String>, Option<f64>, bool, bool)> {
-            round
-                .groups
-                .iter()
-                .map(|g| (g.ran_query_ids.clone(), g.latency_ms, g.complete, g.met))
-                .collect()
-        };
-        let round0 = intent.run_round(&runner, 0, 1_000).await;
-        assert_eq!(
-            summary(&round0),
-            vec![
-                (vec!["q1".into(), "q2".into()], Some(500.0), true, false),
-                (vec!["q2".into()], Some(500.0), true, true),
-            ]
-        );
-        let round1 = intent.run_round(&runner, 1, 2_000).await;
-        assert_eq!(
-            summary(&round1),
-            vec![(vec!["q1".into()], Some(300.0), true, true)]
-        );
-    }
-
-    /// A failed member still makes its group incomplete, as before; only
-    /// "not triggered" members are left out of completeness.
-    #[tokio::test]
-    async fn failed_member_still_makes_the_group_incomplete() {
-        let runner = FakeRunner::default().error("q1", "pane missing");
-        let groups = vec![GroupLatency {
-            query_ids: vec!["q1".into(), "q2".into()],
-            max_latency_ms: 400.0,
-        }];
-        let intent = intent_with(
-            vec![host_pair()[0].clone(), every(host_pair()[1].clone(), 2)],
-            groups,
-        );
-        let round1 = intent.run_round(&runner, 1, 2_000).await;
-        let group = &round1.groups[0];
-        assert!(group.ran_query_ids.is_empty(), "{group:?}");
-        assert!(!group.complete);
-        assert!(!group.met);
-    }
-
-    /// `WHEN cond` is copied to every record of the query and never
-    /// evaluated: the query runs on its rate alone.
-    #[tokio::test]
-    async fn when_condition_is_recorded_not_evaluated() {
-        let runner = FakeRunner::default()
-            .with("q1", &[(&[("host", "a")], 1.0)])
-            .with("q2", &[(&[("host", "a")], 1.0)]);
-        let mut queries = host_pair();
-        queries[1].when_condition = Some("max(c) > 1000000".into());
-        let intent = intent_with(queries, vec![]);
-        let round = intent.run_round(&runner, 0, 1_000).await;
-        let q2 = record(&round, "q2");
-        assert_eq!(q2.status, QueryStatus::Answered);
-        assert_eq!(q2.when_condition.as_deref(), Some("max(c) > 1000000"));
-        assert_eq!(record(&round, "q1").when_condition, None);
-    }
-
-    /// Rates the loop can run deterministically are accepted: k = 10 alone,
-    /// and a chain whose downstream k (4) is a multiple of its upstream's (2).
-    #[test]
-    fn compatible_rates_are_accepted() {
-        let accepted = |queries: Vec<IntentQuery>| {
-            IntentLoop::new(
-                schedule(queries),
-                BindMode::FilterGroupedResult,
-                Duration::from_secs(1),
-            )
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-        };
-        assert_eq!(
-            accepted(vec![
-                host_pair()[0].clone(),
-                every(host_pair()[1].clone(), 10)
-            ]),
-            Ok(())
-        );
-        assert_eq!(
-            accepted(vec![
-                every(host_pair()[0].clone(), 2),
-                every(host_pair()[1].clone(), 4)
-            ]),
-            Ok(())
-        );
-        // rate 0.15 rounds to k = 7; planned_rate 1/7 is what the planner costed.
-        let mut q2 = host_pair()[1].clone();
-        q2.rate = 0.15;
-        q2.planned_rate = 1.0 / 7.0;
-        assert_eq!(accepted(vec![host_pair()[0].clone(), q2]), Ok(()));
-    }
-
-    /// Plans the loop cannot run as costed are refused at load with the
-    /// reason.
-    #[test]
-    fn incompatible_rates_are_refused() {
-        let refused = |queries: Vec<IntentQuery>, reason: &str| {
-            let error = IntentLoop::new(
-                schedule(queries),
-                BindMode::FilterGroupedResult,
-                Duration::from_secs(1),
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains(reason), "{error:?} lacks {reason:?}");
-        };
-        let with_rates = |rate: f64, planned_rate: f64| {
-            let mut q2 = host_pair()[1].clone();
-            q2.rate = rate;
-            q2.planned_rate = planned_rate;
-            vec![host_pair()[0].clone(), q2]
-        };
-        // planned_rate is not 1/k for an integer k.
-        refused(with_rates(0.3, 0.3), "planned_rate");
-        // planned_rate disagrees with rate (round(1/0.1) = 10, not 2).
-        refused(with_rates(0.1, 0.5), "planned_rate");
-        // rate outside (0, 1].
-        refused(with_rates(0.0, 1.0), "rate");
-        refused(with_rates(1.5, 1.0), "rate");
-        refused(with_rates(f64::NAN, 1.0), "rate");
-        // Downstream k (2) is not a multiple of its upstream's (3).
-        refused(
-            vec![
-                every(host_pair()[0].clone(), 3),
-                every(host_pair()[1].clone(), 2),
-            ],
-            "multiple",
-        );
-        // Downstream more often than its upstream (k 1 vs 10).
-        refused(
-            vec![every(host_pair()[0].clone(), 10), host_pair()[1].clone()],
-            "multiple",
-        );
-    }
-
-    /// The planner's `planned_rate` and `when_condition` reach the loop's
-    /// schedule.
-    #[test]
-    fn from_intent_plan_reads_rate_and_condition() {
-        let intent_plan: IntentPlan = serde_json::from_value(serde_json::json!({
-            "planning_mode": "intent_full",
-            "plan": {"wire_version": 1, "dag": {"nodes": [], "edges": [], "roots": [], "scalar_roots": []},
-                     "query_texts": ["SELECT 1"]},
-            "lightcone_query_indices": [],
-            "intent_rounds": [{
-                "intent_name": "drill_cnt",
-                "round_interval_ms": 10_000,
-                "round_phase_ms": 0,
-                "queries": [
-                    {"query_id": "q2", "query_index": 0, "plan_root": 0,
-                     "output_variables": [], "depends_on": [], "bind_slots": [],
-                     "rate": 0.1, "planned_rate": 0.1, "when_condition": "max(c) > 100",
-                     "skip_if_empty": false, "accuracy": null, "max_latency_ms": null}
-                ],
-                "group_latency_ms": []
-            }]
-        }))
-        .unwrap();
-        let schedule = IntentSchedule::from_intent_plan(&intent_plan, "drill_cnt").unwrap();
-        assert_eq!(schedule.queries[0].rate, 0.1);
-        assert_eq!(schedule.queries[0].planned_rate, 0.1);
-        assert_eq!(
-            schedule.queries[0].when_condition.as_deref(),
-            Some("max(c) > 100")
-        );
     }
 }
