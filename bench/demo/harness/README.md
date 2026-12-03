@@ -247,9 +247,14 @@ JSON line.
 
 Inputs: the planner's intent output (`intent_plan.json`, its `IntentPlan`:
 the `plan` to install and the `intent_rounds`), and the data feed by Remote
-Write as for any other arm (paced feeder, `stream_start_ms` S). Today's
-binding filters the downstream query's answer by the bound values, so the
-downstream query must be planned grouped by the label it is filtered on.
+Write as for any other arm (paced feeder, `stream_start_ms` S). A SQL
+table's rows are sent as the samples of the series named after the table
+(`__name__`), its text columns as labels and its `value` column as the
+value. Each round, a downstream query's placeholders are replaced by the
+values its upstream answered, in a copy of the plan (`--intent-bind-mode
+parameter-slot`, the default); `filter-grouped-result` instead filters a
+grouped answer by the values, for a downstream query planned grouped by the
+label it is filtered on.
 
 ```sh
 jq .plan intent_plan.json > plan.json
