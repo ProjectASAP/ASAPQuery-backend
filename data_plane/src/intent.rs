@@ -226,8 +226,95 @@ impl IntentLoop {
         mode: BindMode,
         query_timeout: Duration,
     ) -> anyhow::Result<Self> {
-        let _ = (schedule, mode, query_timeout);
-        todo!("intent round loop: validate and order")
+        let queries = &schedule.queries;
+        let index_of = |id: &str| queries.iter().position(|q| q.query_id == id);
+        // Each variable's one binding: (upstream, output column).
+        let mut bound_by: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+        for query in queries {
+            if query.rate != 1.0 {
+                anyhow::bail!(
+                    "query {}: rate {} is not supported (only 1: every round)",
+                    query.query_id,
+                    query.rate
+                );
+            }
+            for dependency in &query.depends_on {
+                if index_of(&dependency.upstream_query_id).is_none() {
+                    anyhow::bail!(
+                        "query {}: unknown upstream query {}",
+                        query.query_id,
+                        dependency.upstream_query_id
+                    );
+                }
+                let binding = (
+                    dependency.upstream_query_id.as_str(),
+                    dependency.output_column.as_str(),
+                );
+                if let Some(&other) = bound_by.get(dependency.variable.as_str()) {
+                    if other != binding {
+                        anyhow::bail!(
+                            "variable ${} is bound by more than one query output: {other:?} and {binding:?}",
+                            dependency.variable
+                        );
+                    }
+                }
+                bound_by.insert(&dependency.variable, binding);
+            }
+            for slot in &query.bind_slots {
+                if !query.depends_on.iter().any(|d| d.variable == slot.variable) {
+                    anyhow::bail!(
+                        "query {}: no dependency binds the variable ${} it reads",
+                        query.query_id,
+                        slot.variable
+                    );
+                }
+            }
+            for dependency in &query.depends_on {
+                if !query
+                    .bind_slots
+                    .iter()
+                    .any(|s| s.variable == dependency.variable)
+                {
+                    anyhow::bail!(
+                        "query {}: the variable ${} has no bind slot",
+                        query.query_id,
+                        dependency.variable
+                    );
+                }
+            }
+        }
+        for group in &schedule.group_latency_ms {
+            if let Some(id) = group.query_ids.iter().find(|id| index_of(id).is_none()) {
+                anyhow::bail!("latency group: unknown query {id}");
+            }
+        }
+        // Kahn's algorithm; among ready queries, the schedule's order.
+        let mut order = Vec::with_capacity(queries.len());
+        let mut placed = vec![false; queries.len()];
+        while order.len() < queries.len() {
+            let ready = (0..queries.len()).find(|&i| {
+                !placed[i]
+                    && queries[i]
+                        .depends_on
+                        .iter()
+                        .all(|d| placed[index_of(&d.upstream_query_id).expect("checked above")])
+            });
+            let Some(ready) = ready else {
+                let rest: Vec<&str> = (0..queries.len())
+                    .filter(|&i| !placed[i])
+                    .map(|i| queries[i].query_id.as_str())
+                    .collect();
+                anyhow::bail!("the dependencies of {rest:?} form a cycle");
+            };
+            placed[ready] = true;
+            order.push(ready);
+        }
+        Ok(Self {
+            schedule,
+            order,
+            mode,
+            query_timeout,
+        })
     }
 
     /// The query ids in the order a round runs them.
