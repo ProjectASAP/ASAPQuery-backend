@@ -35,7 +35,9 @@ use futures::executor::block_on;
 use futures::StreamExt;
 
 use crate::result_cache::{Answer, ResultCache};
-use crate::store::{PublishedStore, QueryTimeResults, RawReads, RawShards, RunStore, ViewStore};
+use crate::store::{
+    PublishedStore, QueryTimeResults, RawReadCounts, RawReads, RawShards, RunStore, ViewStore,
+};
 
 /// One series of an instant-query result.
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +108,10 @@ pub struct QueryEngine {
     reads_raw_data: BTreeSet<PhysicalASAPNodeId>,
     /// Final answers of the query roots by evaluation time; `None`: off.
     result_cache: Option<ResultCache>,
+    /// Whether raw reads select series by the `Scan`'s label predicates.
+    label_pushdown: bool,
+    /// Where the runs count their raw reads' rows.
+    raw_read_counts: Option<Arc<RawReadCounts>>,
 }
 
 impl QueryEngine {
@@ -192,6 +198,8 @@ impl QueryEngine {
             limits,
             reads_raw_data,
             result_cache,
+            label_pushdown: true,
+            raw_read_counts: None,
         })
     }
 
@@ -201,6 +209,35 @@ impl QueryEngine {
             .iter()
             .filter_map(|(query, root)| Some((query.clone(), root.as_ref().err()?.clone())))
             .collect()
+    }
+
+    /// Raw reads select series by the `Scan`'s label predicates when
+    /// `label_pushdown`, and count their rows in `counts`.
+    pub fn with_raw_reads(mut self, label_pushdown: bool, counts: Arc<RawReadCounts>) -> Self {
+        self.label_pushdown = label_pushdown;
+        self.raw_read_counts = Some(counts);
+        self
+    }
+
+    /// A run's store: `snapshot` and the shared results it reads.
+    fn run_store(
+        &self,
+        snapshot: &Snapshot,
+        shared: HashMap<PhysicalASAPNodeId, Arc<Vec<Batch>>>,
+    ) -> RunStore {
+        let mut store = RunStore::with_query_time_results(
+            snapshot.raw_data.clone(),
+            snapshot.views.clone(),
+            Some(snapshot.raw_reads.clone()),
+            shared,
+        );
+        if !self.label_pushdown {
+            store = store.without_label_pushdown();
+        }
+        match &self.raw_read_counts {
+            Some(counts) => store.with_raw_read_counts(counts.clone()),
+            None => store,
+        }
     }
 
     /// The query-time partition of the view store.
@@ -372,12 +409,7 @@ impl QueryEngine {
         for &read in &run.reads {
             shared.insert(read, self.output_bound(read, time_ms, snapshot, bound)?);
         }
-        let run_store = Arc::new(RunStore::with_query_time_results(
-            snapshot.raw_data.clone(),
-            snapshot.views.clone(),
-            Some(snapshot.raw_reads.clone()),
-            shared,
-        ));
+        let run_store = Arc::new(self.run_store(snapshot, shared));
         run_compiled(&compiled, run_store.clone(), time_ms, &self.limits).map_err(|error| {
             match run_store.missing_rows() {
                 Some(missing) => Unanswered::MissingRows(missing),
@@ -418,12 +450,7 @@ impl QueryEngine {
         for &read in &run.reads {
             shared.insert(read, self.output(read, time_ms, snapshot)?);
         }
-        let run_store = Arc::new(RunStore::with_query_time_results(
-            snapshot.raw_data.clone(),
-            snapshot.views.clone(),
-            Some(snapshot.raw_reads.clone()),
-            shared,
-        ));
+        let run_store = Arc::new(self.run_store(snapshot, shared));
         run_compiled(&run.compiled, run_store.clone(), time_ms, &self.limits).map_err(|error| {
             match run_store.missing_rows() {
                 Some(missing) => Unanswered::MissingRows(missing),
