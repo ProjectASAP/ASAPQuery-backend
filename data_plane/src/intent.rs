@@ -332,8 +332,118 @@ impl IntentLoop {
         round: u64,
         time_ms: i64,
     ) -> RoundRecord {
-        let _ = (runner, round, time_ms, self.mode, self.query_timeout);
-        todo!("intent round loop: one round")
+        let round_start = Instant::now();
+        let queries = &self.schedule.queries;
+        // Per query: its answer when it was answered, and when it ran.
+        let mut answers: Vec<Option<Vec<ResultSample>>> = vec![None; queries.len()];
+        let mut spans: Vec<Option<(Instant, Instant)>> = vec![None; queries.len()];
+        let mut records: Vec<Option<QueryRecord>> = vec![None; queries.len()];
+        for &i in &self.order {
+            let query = &queries[i];
+            let mut record = QueryRecord {
+                query_id: query.query_id.clone(),
+                status: QueryStatus::Answered,
+                latency_ms: None,
+                bindings: Bindings::new(),
+                answer: vec![],
+                error: None,
+            };
+            let mut upstream_missing = false;
+            for dependency in &query.depends_on {
+                let upstream = queries
+                    .iter()
+                    .position(|q| q.query_id == dependency.upstream_query_id)
+                    .expect("checked in new");
+                match &answers[upstream] {
+                    Some(answer) => {
+                        record.bindings.insert(
+                            dependency.variable.clone(),
+                            binding_values(answer, &dependency.output_column),
+                        );
+                    }
+                    None => upstream_missing = true,
+                }
+            }
+            if upstream_missing {
+                record.status = QueryStatus::SkippedUpstream;
+            } else if query.skip_if_empty && record.bindings.values().any(BTreeSet::is_empty) {
+                record.status = QueryStatus::SkippedEmptyBinding;
+            } else {
+                let started = Instant::now();
+                let result = tokio::time::timeout(
+                    self.query_timeout,
+                    bind_and_run(self.mode, runner, query, &record.bindings, time_ms),
+                )
+                .await;
+                let ended = Instant::now();
+                spans[i] = Some((started, ended));
+                record.latency_ms = Some(millis(ended - started));
+                match result {
+                    Ok(Ok(answer)) => {
+                        record.answer = answer
+                            .iter()
+                            .map(|sample| AnswerRow {
+                                labels: (*sample.labels).clone(),
+                                value: sample.value,
+                            })
+                            .collect();
+                        answers[i] = Some(answer);
+                    }
+                    Ok(Err(error)) => {
+                        record.status = QueryStatus::Failed;
+                        record.error = Some(error);
+                    }
+                    Err(_) => {
+                        record.status = QueryStatus::Failed;
+                        record.error = Some(format!(
+                            "timed out after {} ms",
+                            self.query_timeout.as_millis()
+                        ));
+                    }
+                }
+            }
+            records[i] = Some(record);
+        }
+        let groups = self
+            .schedule
+            .group_latency_ms
+            .iter()
+            .map(|group| {
+                let members: Vec<Option<(Instant, Instant)>> = group
+                    .query_ids
+                    .iter()
+                    .map(|id| {
+                        let i = queries.iter().position(|q| &q.query_id == id);
+                        spans[i.expect("checked in new")]
+                    })
+                    .collect();
+                let ran: Vec<(Instant, Instant)> = members.iter().flatten().copied().collect();
+                let latency_ms = ran
+                    .iter()
+                    .map(|(start, _)| *start)
+                    .min()
+                    .zip(ran.iter().map(|(_, end)| *end).max())
+                    .map(|(first, last)| millis(last - first));
+                let complete = ran.len() == members.len();
+                GroupRecord {
+                    query_ids: group.query_ids.clone(),
+                    max_ms: group.max_ms,
+                    latency_ms,
+                    complete,
+                    met: complete && latency_ms.is_some_and(|l| l <= group.max_ms as f64),
+                }
+            })
+            .collect();
+        RoundRecord {
+            round,
+            evaluation_ms: time_ms,
+            status: RoundStatus::Ran,
+            start_lag_ms: 0.0,
+            duration_ms: millis(round_start.elapsed()),
+            overrun: false,
+            queries: records.into_iter().flatten().collect(),
+            groups,
+        }
     }
 
     /// Runs `rounds` rounds: round r evaluates at `first_evaluation_ms + r
@@ -353,19 +463,59 @@ impl IntentLoop {
     }
 }
 
+/// The binding step: `query`'s answer at `time_ms` for `bindings`, in
+/// `mode`. A query that reads no variable runs as planned in either mode.
+async fn bind_and_run<R: QueryRunner>(
+    mode: BindMode,
+    runner: &R,
+    query: &IntentQuery,
+    bindings: &Bindings,
+    time_ms: i64,
+) -> Result<Vec<ResultSample>, String> {
+    if query.bind_slots.is_empty() {
+        let answer = runner.answer(&query.query, time_ms).await;
+        return answer.map(|a| a.to_vec()).map_err(|e| e.to_string());
+    }
+    match mode {
+        BindMode::FilterGroupedResult => {
+            let grouped = runner
+                .answer(&query.query, time_ms)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(filter_by_bindings(&grouped, &query.bind_slots, bindings))
+        }
+        // Follow-up: needs the planner's per-round parameter slots and an
+        // executor entry point that takes their values.
+        BindMode::ParameterSlot => Err(
+            "binding by parameter slot is not supported yet: the plan has no parameter slots to fill"
+                .into(),
+        ),
+    }
+}
+
 impl QueryRunner for crate::engine::EngineHandle {
     /// The result cache's answer, else a query run, as an HTTP instant
     /// query is answered.
     async fn answer(&self, query: &str, time_ms: i64) -> Result<Answer, Unanswered> {
-        let _ = (query, time_ms);
-        todo!("intent round loop: engine runner")
+        match self.cached(query, time_ms) {
+            Some(answer) => Ok(answer),
+            None => self.evaluate(query.to_string(), time_ms).await,
+        }
     }
 }
 
 /// The distinct values of `column` in `answer`.
 pub fn binding_values(answer: &[ResultSample], column: &str) -> BTreeSet<String> {
-    let _ = (answer, column);
-    todo!("intent round loop: binding values")
+    answer
+        .iter()
+        .filter_map(|sample| {
+            if column == VALUE_COLUMN {
+                Some(sample.value.to_string())
+            } else {
+                sample.labels.get(column).cloned()
+            }
+        })
+        .collect()
 }
 
 /// The rows of `answer` whose label `slot.column` holds one of
@@ -377,8 +527,23 @@ pub fn filter_by_bindings(
     slots: &[BindSlot],
     bindings: &Bindings,
 ) -> Vec<ResultSample> {
-    let _ = (answer, slots, bindings);
-    todo!("intent round loop: filter")
+    answer
+        .iter()
+        .filter(|sample| {
+            slots.iter().all(|slot| {
+                let values = bindings.get(&slot.variable);
+                sample
+                    .labels
+                    .get(&slot.column)
+                    .is_some_and(|value| values.is_some_and(|v| v.contains(value)))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+fn millis(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
 }
 
 #[cfg(test)]
