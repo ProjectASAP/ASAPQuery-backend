@@ -1,0 +1,747 @@
+//! Intent round loop: runs a planned intent's queries round by round.
+//!
+//! An intent is a set of planned queries with dependencies: a downstream
+//! query reads a variable (`$Y`) bound to the values of one output column of
+//! an upstream query's answer. At each round's evaluation time `T` the loop
+//! runs the queries in topological order, binds each upstream answer's
+//! column values into the downstream queries that read them, skips a query
+//! whose binding is empty, and records each query's latency, each latency
+//! group's latency, the bindings issued and the answers.
+//!
+//! The schedule type here mirrors the planner's `intent_rounds` output
+//! (the SIL planner <-> data plane contract); it is the one place to adapt
+//! when the planner's final JSON schema lands. No planning happens here: each
+//! query is answered by the installed plan, as an HTTP query is.
+//!
+//! How a bound value reaches the plan is the binding step
+//! ([`BindMode`]): today the downstream query is planned grouped by the
+//! bound column and its answer is filtered by the binding
+//! ([`BindMode::FilterGroupedResult`]); filling a parameter slot of the plan
+//! per round ([`BindMode::ParameterSlot`]) waits for the planner to emit
+//! such slots.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+
+use crate::query::{ResultSample, Unanswered};
+use crate::result_cache::Answer;
+
+/// The output column naming an answer row's value rather than a label.
+pub const VALUE_COLUMN: &str = "__value__";
+
+/// One planned intent's rounds: the queries run every `round_interval_ms`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntentSchedule {
+    /// Time between two rounds' evaluation times.
+    pub round_interval_ms: u64,
+    /// The intent's queries, in any order (the loop orders them).
+    pub queries: Vec<IntentQuery>,
+    /// Latency targets over sets of queries of one round (`GROUP (q1, q2) <= L`).
+    #[serde(default)]
+    pub group_latency_ms: Vec<GroupLatency>,
+}
+
+/// One query of an intent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntentQuery {
+    /// The query's name in the intent (`q1`).
+    pub query_id: String,
+    /// The installed plan's query text that answers it (the contract's
+    /// `plan_root`, resolved to its query text).
+    pub query: String,
+    /// The variables it reads and the upstream answers that bind them.
+    #[serde(default)]
+    pub depends_on: Vec<Dependency>,
+    /// Where each variable it reads is applied.
+    #[serde(default)]
+    pub bind_slots: Vec<BindSlot>,
+    /// Fraction of rounds it runs in; only 1 (every round) is supported.
+    #[serde(default = "every_round")]
+    pub rate: f64,
+    /// Skip the query in a round where one of its bindings is empty
+    /// (default true, as the contract requires).
+    #[serde(default = "skip_if_empty")]
+    pub skip_if_empty: bool,
+}
+
+fn every_round() -> f64 {
+    1.0
+}
+
+fn skip_if_empty() -> bool {
+    true
+}
+
+/// A variable bound to one output column of an upstream query's answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Dependency {
+    /// The variable's name (`Y` for `$Y`).
+    pub variable: String,
+    /// The query whose answer binds it.
+    pub upstream_query_id: String,
+    /// The upstream answer's column whose values bind it: a label name, or
+    /// [`VALUE_COLUMN`] for the value. (The contract's `output_position`,
+    /// resolved to the column it names.)
+    pub output_column: String,
+}
+
+/// Where a variable's values are applied to the downstream query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BindSlot {
+    /// The variable applied.
+    pub variable: String,
+    /// The downstream answer's label the binding filters on
+    /// ([`BindMode::FilterGroupedResult`]): `host` for `host IN $Y`.
+    pub column: String,
+}
+
+/// A latency target over queries of one round.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupLatency {
+    pub query_ids: Vec<String>,
+    /// From the first of them starting to the last of them ending.
+    pub max_ms: u64,
+}
+
+/// How a binding reaches the downstream query: the binding step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum BindMode {
+    /// Run the downstream query as planned (grouped by each bound column)
+    /// and keep the answer rows whose bound columns hold a bound value.
+    /// Needs no planner or executor change.
+    FilterGroupedResult,
+    /// Fill the plan's parameter slot (an `IN` list on a query-time filter
+    /// node) with the bound values each round. Follow-up: waits for the
+    /// planner to emit parameter slots and the executor to accept values.
+    ParameterSlot,
+}
+
+/// What the loop runs a planned query with.
+pub trait QueryRunner: Sync {
+    /// The installed plan's answer to `query` at `time_ms`.
+    fn answer(
+        &self,
+        query: &str,
+        time_ms: i64,
+    ) -> impl Future<Output = Result<Answer, Unanswered>> + Send;
+}
+
+/// A variable's values in one round, deduplicated and sorted.
+pub type Bindings = BTreeMap<String, BTreeSet<String>>;
+
+/// An intent ready to run: its schedule checked and its queries ordered.
+#[derive(Debug, Clone)]
+pub struct IntentLoop {
+    schedule: IntentSchedule,
+    /// Indices into `schedule.queries`, every upstream before its consumers.
+    order: Vec<usize>,
+    mode: BindMode,
+    query_timeout: Duration,
+}
+
+/// What happened to one query in one round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryStatus {
+    Answered,
+    /// A binding it reads was empty: not run.
+    SkippedEmptyBinding,
+    /// An upstream query failed or was skipped: not run.
+    SkippedUpstream,
+    /// Its run failed or timed out (`error` says which).
+    Failed,
+}
+
+/// One answer row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnswerRow {
+    pub labels: BTreeMap<String, String>,
+    pub value: f64,
+}
+
+/// One query in one round.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryRecord {
+    pub query_id: String,
+    pub status: QueryStatus,
+    /// From starting its run to having its (filtered) answer; `None` when
+    /// it did not run.
+    pub latency_ms: Option<f64>,
+    /// The bindings issued to it (empty ones included).
+    pub bindings: Bindings,
+    pub answer: Vec<AnswerRow>,
+    pub error: Option<String>,
+}
+
+/// One latency group in one round.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupRecord {
+    pub query_ids: Vec<String>,
+    pub max_ms: u64,
+    /// From the first member starting to the last member ending, over the
+    /// members that ran; `None` when none ran.
+    pub latency_ms: Option<f64>,
+    /// Whether every member ran.
+    pub complete: bool,
+    /// Every member ran and `latency_ms <= max_ms`.
+    pub met: bool,
+}
+
+/// Whether a round ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundStatus {
+    Ran,
+    /// Its start passed while an earlier round still ran: not run.
+    Missed,
+}
+
+/// One round: its queries and groups.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoundRecord {
+    pub round: u64,
+    pub evaluation_ms: i64,
+    pub status: RoundStatus,
+    /// How long after its scheduled start it started.
+    pub start_lag_ms: f64,
+    pub duration_ms: f64,
+    /// It ended after the next round's scheduled start.
+    pub overrun: bool,
+    pub queries: Vec<QueryRecord>,
+    pub groups: Vec<GroupRecord>,
+}
+
+impl IntentLoop {
+    /// Checks `schedule` and orders its queries. Refused (bad input): an
+    /// unknown upstream or group member, a variable bound by more than one
+    /// dependency or read without one, a dependency cycle, or a rate other
+    /// than 1.
+    pub fn new(
+        schedule: IntentSchedule,
+        mode: BindMode,
+        query_timeout: Duration,
+    ) -> anyhow::Result<Self> {
+        let _ = (schedule, mode, query_timeout);
+        todo!("intent round loop: validate and order")
+    }
+
+    /// The query ids in the order a round runs them.
+    pub fn order(&self) -> Vec<&str> {
+        self.order
+            .iter()
+            .map(|&i| self.schedule.queries[i].query_id.as_str())
+            .collect()
+    }
+
+    /// Runs round `round` at evaluation time `time_ms`.
+    pub async fn run_round<R: QueryRunner>(
+        &self,
+        runner: &R,
+        round: u64,
+        time_ms: i64,
+    ) -> RoundRecord {
+        let _ = (runner, round, time_ms, self.mode, self.query_timeout);
+        todo!("intent round loop: one round")
+    }
+
+    /// Runs `rounds` rounds: round r evaluates at `first_evaluation_ms + r
+    /// * interval` and starts at `start + r * interval`. Rounds never
+    /// overlap: a round whose start passes while an earlier one runs is
+    /// recorded as missed, not run. `emit` gets each round as it ends.
+    pub async fn run_rounds<R: QueryRunner>(
+        &self,
+        runner: &R,
+        first_evaluation_ms: i64,
+        rounds: u64,
+        start: Instant,
+        emit: impl FnMut(RoundRecord),
+    ) {
+        let _ = (runner, first_evaluation_ms, rounds, start, emit);
+        todo!("intent round loop: rounds")
+    }
+}
+
+impl QueryRunner for crate::engine::EngineHandle {
+    /// The result cache's answer, else a query run, as an HTTP instant
+    /// query is answered.
+    async fn answer(&self, query: &str, time_ms: i64) -> Result<Answer, Unanswered> {
+        let _ = (query, time_ms);
+        todo!("intent round loop: engine runner")
+    }
+}
+
+/// The distinct values of `column` in `answer`.
+pub fn binding_values(answer: &[ResultSample], column: &str) -> BTreeSet<String> {
+    let _ = (answer, column);
+    todo!("intent round loop: binding values")
+}
+
+/// The rows of `answer` whose label `slot.column` holds one of
+/// `bindings[slot.variable]`, for every slot. The harness filters the exact
+/// reference with it too: a dependent query's accuracy is defined for the
+/// binding actually issued.
+pub fn filter_by_bindings(
+    answer: &[ResultSample],
+    slots: &[BindSlot],
+    bindings: &Bindings,
+) -> Vec<ResultSample> {
+    let _ = (answer, slots, bindings);
+    todo!("intent round loop: filter")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A fake installed plan: each query text's answer, latency and error.
+    #[derive(Default)]
+    struct FakeRunner {
+        answers: BTreeMap<String, Vec<ResultSample>>,
+        delays: BTreeMap<String, Duration>,
+        errors: BTreeMap<String, String>,
+        /// Query texts in the order they were run.
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeRunner {
+        fn with(mut self, query: &str, rows: &[(&[(&str, &str)], f64)]) -> Self {
+            self.answers.insert(query.into(), rows_of(rows));
+            self
+        }
+        fn delay(mut self, query: &str, ms: u64) -> Self {
+            self.delays.insert(query.into(), Duration::from_millis(ms));
+            self
+        }
+        fn error(mut self, query: &str, error: &str) -> Self {
+            self.errors.insert(query.into(), error.into());
+            self
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl QueryRunner for FakeRunner {
+        async fn answer(&self, query: &str, _time_ms: i64) -> Result<Answer, Unanswered> {
+            self.calls.lock().unwrap().push(query.to_string());
+            if let Some(delay) = self.delays.get(query) {
+                tokio::time::sleep(*delay).await;
+            }
+            if let Some(error) = self.errors.get(query) {
+                return Err(Unanswered::Execution(error.clone()));
+            }
+            Ok(Arc::new(
+                self.answers.get(query).cloned().unwrap_or_default(),
+            ))
+        }
+    }
+
+    fn rows_of(rows: &[(&[(&str, &str)], f64)]) -> Vec<ResultSample> {
+        rows.iter()
+            .map(|(labels, value)| ResultSample {
+                labels: Arc::new(
+                    labels
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                ),
+                value: *value,
+            })
+            .collect()
+    }
+
+    /// A query whose text is its id, reading `deps` (variable, upstream,
+    /// output column) through slots filtering on (variable, column).
+    fn query(id: &str, deps: &[(&str, &str, &str)], slots: &[(&str, &str)]) -> IntentQuery {
+        IntentQuery {
+            query_id: id.into(),
+            query: id.into(),
+            depends_on: deps
+                .iter()
+                .map(|(variable, upstream, column)| Dependency {
+                    variable: (*variable).into(),
+                    upstream_query_id: (*upstream).into(),
+                    output_column: (*column).into(),
+                })
+                .collect(),
+            bind_slots: slots
+                .iter()
+                .map(|(variable, column)| BindSlot {
+                    variable: (*variable).into(),
+                    column: (*column).into(),
+                })
+                .collect(),
+            rate: 1.0,
+            skip_if_empty: true,
+        }
+    }
+
+    fn schedule(queries: Vec<IntentQuery>) -> IntentSchedule {
+        IntentSchedule {
+            round_interval_ms: 1_000,
+            queries,
+            group_latency_ms: vec![],
+        }
+    }
+
+    fn intent(queries: Vec<IntentQuery>) -> IntentLoop {
+        IntentLoop::new(
+            schedule(queries),
+            BindMode::FilterGroupedResult,
+            Duration::from_secs(10),
+        )
+        .unwrap()
+    }
+
+    fn record<'a>(round: &'a RoundRecord, id: &str) -> &'a QueryRecord {
+        round.queries.iter().find(|q| q.query_id == id).unwrap()
+    }
+
+    fn values(values: &[&str]) -> BTreeSet<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    fn label_values(record: &QueryRecord, label: &str) -> Vec<String> {
+        record
+            .answer
+            .iter()
+            .map(|row| row.labels[label].clone())
+            .collect()
+    }
+
+    /// q1 -> q2 over `host`: the shape most tests use.
+    fn host_pair() -> Vec<IntentQuery> {
+        vec![
+            query("q1", &[], &[]),
+            query("q2", &[("Y", "q1", "host")], &[("Y", "host")]),
+        ]
+    }
+
+    /// A downstream query whose binding is empty is skipped, not run, and
+    /// the empty binding is recorded.
+    #[tokio::test]
+    async fn empty_binding_skips_the_downstream_query() {
+        let runner = FakeRunner::default()
+            .with("q1", &[])
+            .with("q2", &[(&[("host", "a")], 1.0)]);
+        let round = intent(host_pair()).run_round(&runner, 0, 1_000).await;
+        let q2 = record(&round, "q2");
+        assert_eq!(q2.status, QueryStatus::SkippedEmptyBinding);
+        assert_eq!(q2.latency_ms, None);
+        assert_eq!(q2.bindings["Y"], values(&[]));
+        assert_eq!(runner.calls(), vec!["q1"]);
+    }
+
+    /// q1 -> q2 -> q3: each runs after its upstream, filtered by the values
+    /// its upstream's (filtered) answer holds.
+    #[tokio::test]
+    async fn chain_of_three_binds_each_hop() {
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 9.0), (&[("host", "b")], 8.0)])
+            .with(
+                "q2",
+                &[
+                    (&[("host", "a"), ("user", "u1")], 1.0),
+                    (&[("host", "b"), ("user", "u2")], 1.0),
+                    (&[("host", "c"), ("user", "u3")], 1.0),
+                ],
+            )
+            .with(
+                "q3",
+                &[
+                    (&[("user", "u1")], 5.0),
+                    (&[("user", "u2")], 6.0),
+                    (&[("user", "u3")], 7.0),
+                ],
+            );
+        let queries = vec![
+            query("q3", &[("Z", "q2", "user")], &[("Z", "user")]),
+            query("q1", &[], &[]),
+            query("q2", &[("Y", "q1", "host")], &[("Y", "host")]),
+        ];
+        let intent = intent(queries);
+        assert_eq!(intent.order(), vec!["q1", "q2", "q3"]);
+        let round = intent.run_round(&runner, 0, 1_000).await;
+        assert_eq!(runner.calls(), vec!["q1", "q2", "q3"]);
+        assert_eq!(record(&round, "q2").bindings["Y"], values(&["a", "b"]));
+        assert_eq!(label_values(record(&round, "q2"), "user"), ["u1", "u2"]);
+        assert_eq!(record(&round, "q3").bindings["Z"], values(&["u1", "u2"]));
+        assert_eq!(label_values(record(&round, "q3"), "user"), ["u1", "u2"]);
+        assert!(round
+            .queries
+            .iter()
+            .all(|q| q.status == QueryStatus::Answered));
+    }
+
+    /// One upstream feeding two downstream queries runs once; both get its
+    /// binding.
+    #[tokio::test]
+    async fn fan_out_runs_the_upstream_once() {
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 1.0)])
+            .with("q2", &[(&[("host", "a")], 1.0), (&[("host", "b")], 2.0)])
+            .with("q3", &[(&[("host", "a")], 3.0), (&[("host", "b")], 4.0)]);
+        let queries = vec![
+            query("q1", &[], &[]),
+            query("q2", &[("Y", "q1", "host")], &[("Y", "host")]),
+            query("q3", &[("Y", "q1", "host")], &[("Y", "host")]),
+        ];
+        let round = intent(queries).run_round(&runner, 0, 1_000).await;
+        assert_eq!(runner.calls(), vec!["q1", "q2", "q3"]);
+        assert_eq!(label_values(record(&round, "q2"), "host"), ["a"]);
+        assert_eq!(label_values(record(&round, "q3"), "host"), ["a"]);
+    }
+
+    /// Diamond q1 -> (q2, q3) -> q4: q4 runs last and keeps only rows
+    /// matching both bindings.
+    #[tokio::test]
+    async fn diamond_applies_every_binding() {
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 1.0), (&[("host", "b")], 1.0)])
+            .with(
+                "q2",
+                &[
+                    (&[("host", "a"), ("user", "u1")], 1.0),
+                    (&[("host", "x"), ("user", "u9")], 1.0),
+                ],
+            )
+            .with("q3", &[(&[("host", "b"), ("region", "r1")], 1.0)])
+            .with(
+                "q4",
+                &[
+                    (&[("user", "u1"), ("region", "r1")], 1.0),
+                    (&[("user", "u1"), ("region", "r2")], 2.0),
+                    (&[("user", "u2"), ("region", "r1")], 3.0),
+                ],
+            );
+        let queries = vec![
+            query(
+                "q4",
+                &[("U", "q2", "user"), ("R", "q3", "region")],
+                &[("U", "user"), ("R", "region")],
+            ),
+            query("q3", &[("Y3", "q1", "host")], &[("Y3", "host")]),
+            query("q2", &[("Y2", "q1", "host")], &[("Y2", "host")]),
+            query("q1", &[], &[]),
+        ];
+        let intent = intent(queries);
+        assert_eq!(intent.order().first(), Some(&"q1"));
+        assert_eq!(intent.order().last(), Some(&"q4"));
+        let round = intent.run_round(&runner, 0, 1_000).await;
+        let q4 = record(&round, "q4");
+        assert_eq!(q4.bindings["U"], values(&["u1"]));
+        assert_eq!(q4.bindings["R"], values(&["r1"]));
+        assert_eq!(q4.answer.len(), 1);
+        assert_eq!(q4.answer[0].value, 1.0);
+    }
+
+    /// Repeated upstream values bind once and duplicate no downstream row.
+    #[tokio::test]
+    async fn duplicate_values_bind_once() {
+        let runner = FakeRunner::default()
+            .with(
+                "q1",
+                &[
+                    (&[("host", "a"), ("dst", "d1")], 1.0),
+                    (&[("host", "a"), ("dst", "d2")], 2.0),
+                ],
+            )
+            .with("q2", &[(&[("host", "a")], 7.0), (&[("host", "b")], 8.0)]);
+        let round = intent(host_pair()).run_round(&runner, 0, 1_000).await;
+        let q2 = record(&round, "q2");
+        assert_eq!(q2.bindings["Y"], values(&["a"]));
+        assert_eq!(q2.answer.len(), 1);
+    }
+
+    /// An upstream that fails is recorded with its error; its downstream
+    /// query is skipped, not run.
+    #[tokio::test]
+    async fn upstream_error_skips_downstream() {
+        let runner = FakeRunner::default()
+            .error("q1", "pane missing")
+            .with("q2", &[(&[("host", "a")], 1.0)]);
+        let round = intent(host_pair()).run_round(&runner, 0, 1_000).await;
+        let q1 = record(&round, "q1");
+        assert_eq!(q1.status, QueryStatus::Failed);
+        assert!(q1.error.as_deref().unwrap().contains("pane missing"));
+        assert_eq!(record(&round, "q2").status, QueryStatus::SkippedUpstream);
+        assert_eq!(runner.calls(), vec!["q1"]);
+    }
+
+    /// An upstream slower than the query timeout fails as timed out; its
+    /// downstream query is skipped.
+    #[tokio::test(start_paused = true)]
+    async fn upstream_timeout_skips_downstream() {
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 1.0)])
+            .delay("q1", 5_000);
+        let intent = IntentLoop::new(
+            schedule(host_pair()),
+            BindMode::FilterGroupedResult,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let round = intent.run_round(&runner, 0, 1_000).await;
+        let q1 = record(&round, "q1");
+        assert_eq!(q1.status, QueryStatus::Failed);
+        assert!(q1.error.as_deref().unwrap().contains("timed out"));
+        assert_eq!(record(&round, "q2").status, QueryStatus::SkippedUpstream);
+    }
+
+    /// A round longer than the interval is marked overrun; the rounds whose
+    /// start passed meanwhile are recorded as missed, and the next round
+    /// runs at its own start and evaluation time.
+    #[tokio::test(start_paused = true)]
+    async fn overrun_misses_the_passed_rounds() {
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 1.0)])
+            .delay("q1", 2_500);
+        let intent = intent(vec![query("q1", &[], &[])]);
+        let mut rounds = Vec::new();
+        let start = Instant::now();
+        intent
+            .run_rounds(&runner, 10_000, 4, start, |r| rounds.push(r))
+            .await;
+        let status: Vec<_> = rounds.iter().map(|r| (r.round, r.status)).collect();
+        assert_eq!(
+            status,
+            vec![
+                (0, RoundStatus::Ran),
+                (1, RoundStatus::Missed),
+                (2, RoundStatus::Missed),
+                (3, RoundStatus::Ran),
+            ]
+        );
+        assert!(rounds[0].overrun);
+        assert_eq!(rounds[3].evaluation_ms, 13_000);
+        assert_eq!(rounds[3].start_lag_ms, 0.0);
+        assert_eq!(runner.calls().len(), 2);
+    }
+
+    /// Group latency spans the first member's start to the last member's
+    /// end; each query's latency is its own run.
+    #[tokio::test(start_paused = true)]
+    async fn group_latency_spans_its_members() {
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 1.0)])
+            .delay("q1", 300)
+            .with("q2", &[(&[("host", "a")], 1.0)])
+            .delay("q2", 200);
+        let mut schedule = schedule(host_pair());
+        schedule.group_latency_ms = vec![GroupLatency {
+            query_ids: vec!["q1".into(), "q2".into()],
+            max_ms: 400,
+        }];
+        let intent = IntentLoop::new(
+            schedule,
+            BindMode::FilterGroupedResult,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let round = intent.run_round(&runner, 0, 1_000).await;
+        assert_eq!(record(&round, "q1").latency_ms, Some(300.0));
+        assert_eq!(record(&round, "q2").latency_ms, Some(200.0));
+        let group = &round.groups[0];
+        assert_eq!(group.latency_ms, Some(500.0));
+        assert!(group.complete);
+        assert!(!group.met);
+    }
+
+    /// The dependent query answers for the binding the approximate upstream
+    /// issued ({a, c}), not the exact top hosts ({a, b}): it equals the
+    /// exact grouped answer filtered by the issued binding.
+    #[tokio::test]
+    async fn dependent_answer_follows_the_issued_binding() {
+        let grouped = [
+            (&[("host", "a")][..], 10.0),
+            (&[("host", "b")][..], 20.0),
+            (&[("host", "c")][..], 30.0),
+        ];
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 9.0), (&[("host", "c")], 8.0)])
+            .with("q2", &grouped);
+        let intent = intent(host_pair());
+        let round = intent.run_round(&runner, 0, 1_000).await;
+        let q2 = record(&round, "q2");
+        assert_eq!(q2.bindings["Y"], values(&["a", "c"]));
+        let slots = &host_pair()[1].bind_slots;
+        let reference = filter_by_bindings(&rows_of(&grouped), slots, &q2.bindings);
+        let reference: Vec<AnswerRow> = reference
+            .iter()
+            .map(|s| AnswerRow {
+                labels: (*s.labels).clone(),
+                value: s.value,
+            })
+            .collect();
+        assert_eq!(q2.answer, reference);
+        assert_eq!(label_values(q2, "host"), ["a", "c"]);
+    }
+
+    /// Bad schedules are refused with the reason.
+    #[test]
+    fn invalid_schedules_are_refused() {
+        let refused = |queries: Vec<IntentQuery>, reason: &str| {
+            let error = IntentLoop::new(
+                schedule(queries),
+                BindMode::FilterGroupedResult,
+                Duration::from_secs(1),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(reason), "{error:?} lacks {reason:?}");
+        };
+        refused(
+            vec![
+                query("q1", &[("X", "q2", "host")], &[("X", "host")]),
+                query("q2", &[("Y", "q1", "host")], &[("Y", "host")]),
+            ],
+            "cycle",
+        );
+        refused(
+            vec![query("q2", &[("Y", "q9", "host")], &[("Y", "host")])],
+            "unknown upstream",
+        );
+        refused(
+            vec![
+                query("q1", &[], &[]),
+                query("q0", &[], &[]),
+                query("q2", &[("Y", "q1", "host")], &[("Y", "host")]),
+                query("q3", &[("Y", "q0", "host")], &[("Y", "host")]),
+            ],
+            "bound by more than one",
+        );
+        refused(
+            vec![query("q1", &[], &[]), query("q2", &[], &[("Y", "host")])],
+            "no dependency binds",
+        );
+        let mut sampled = host_pair();
+        sampled[1].rate = 0.5;
+        refused(sampled, "rate");
+    }
+
+    /// Parameter-slot binding is a marked follow-up: the query fails with
+    /// the reason instead of running unbound.
+    #[tokio::test]
+    async fn parameter_slot_mode_is_not_supported_yet() {
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 1.0)])
+            .with("q2", &[(&[("host", "a")], 1.0)]);
+        let intent = IntentLoop::new(
+            schedule(host_pair()),
+            BindMode::ParameterSlot,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let round = intent.run_round(&runner, 0, 1_000).await;
+        let q2 = record(&round, "q2");
+        assert_eq!(q2.status, QueryStatus::Failed);
+        assert!(q2.error.as_deref().unwrap().contains("parameter slot"));
+        assert_eq!(runner.calls(), vec!["q1"]);
+    }
+}
