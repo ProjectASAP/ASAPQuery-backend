@@ -37,9 +37,7 @@ use asap_executor::planner::ir::schema::{DataType, FieldDataType, Schema, PROMQL
 use asap_executor::planner::plan::physical_asap_dag::PhysicalASAPNodeId;
 use asap_executor::planner::summary_type::{ExactKind, SketchAlgorithm};
 use asap_executor::summary_kernels::HydraCms;
-use asap_executor::values::{
-    family_has_mapped_form, state_view_bytes, Batch, BatchColumn, SchemaRef, Value,
-};
+use asap_executor::values::{family_has_view_layout, Batch, BatchColumn, SchemaRef, Value};
 use asap_executor::Error;
 use serde::{Deserialize, Serialize};
 
@@ -906,20 +904,14 @@ pub(crate) fn encode_fragment(
         // each state's mapped layout (`None` when a state has none, e.g. a
         // keyed exact state, or the column has no compact form).
         let mut compact = compact_kind(&field.dtype).and_then(|kind| {
-            let views = rows
-                .iter()
-                .map(|row| match &row[column] {
-                    Value::Summary { state, .. } => state_view_bytes(state.as_ref()),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()?;
+            let views = column_views(&field.dtype, rows, column)?;
             Some((kind, encode_states(kind, views.iter())?))
         });
         // Otherwise the column in the mapped layout, when it has one.
         let mut mapped = match &field.dtype {
             FieldDataType::Plain(_) => None,
             _ if compact.is_some() => None,
-            family if family_has_mapped_form(family) => mapped_states(rows, column),
+            family if family_has_view_layout(family) => mapped_states(&field.dtype, rows, column),
             _ => None,
         };
         let (kind, mut flags, data): (u32, u32, Vec<u8>) = match &field.dtype {
@@ -1105,19 +1097,47 @@ impl IdentityLabels {
 /// Column `column` of `rows` in the executor's mapped state layout: the
 /// `u32` offsets (`rows + 1`) and the states back to back, each padded to 8
 /// bytes; `None` when a state has no mapped form.
-fn mapped_states(rows: &[Vec<Value>], column: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+fn mapped_states(
+    family: &FieldDataType,
+    rows: &[Vec<Value>],
+    column: usize,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut offsets = Vec::with_capacity((rows.len() + 1) * 4);
     let mut states = Vec::new();
     offsets.extend_from_slice(&0u32.to_le_bytes());
-    for row in rows {
-        let Value::Summary { state, .. } = &row[column] else {
-            return None;
-        };
-        states.extend(state_view_bytes(state.as_ref())?);
+    for view in column_views(family, rows, column)? {
+        states.extend(view);
         states.resize(padded(states.len()), 0);
         offsets.extend_from_slice(&u32::try_from(states.len()).ok()?.to_le_bytes());
     }
     Some((offsets, states))
+}
+
+/// Each state of column `column` of `rows`, of `family`, in the executor's
+/// view layout ([`asap_executor::values::StateColumn::view_bytes`]); `None`
+/// when a value is not a state or a state has no view layout.
+pub(crate) fn column_views(
+    family: &FieldDataType,
+    rows: &[Vec<Value>],
+    column: usize,
+) -> Option<Vec<Vec<u8>>> {
+    if rows
+        .iter()
+        .any(|row| !matches!(row[column], Value::Summary { .. }))
+    {
+        return None;
+    }
+    let field = asap_executor::planner::ir::schema::Field {
+        name: "state".into(),
+        dtype: family.clone(),
+        nullable: true,
+    };
+    let values = rows.iter().map(|row| vec![row[column].clone()]).collect();
+    let (_, states) = one_column(&field, values).ok()?;
+    let states = states?;
+    (0..states.len())
+        .map(|index| states.view_bytes(index).map(|view| view.into_owned()))
+        .collect()
 }
 
 /// A little-endian `u64` at `at` of `bytes`.
@@ -1369,7 +1389,7 @@ fn decode_fragment(
                     decode_states(compact, &bytes[data.0..data.0 + data.1], rows)
                         .ok_or_else(damaged)?;
                 state_bytes += states.len() * 8 + offsets.len() * 4;
-                let column = asap_executor::values::StateColumn::from_mapped(
+                let column = asap_executor::values::StateColumn::from_views(
                     field.dtype.clone(),
                     Buffer::from(states),
                     ScalarBuffer::from(offsets),
@@ -1387,7 +1407,7 @@ fn decode_fragment(
                 state_bytes += data.1 + valid.1;
                 let offsets = ScalarBuffer::<u32>::new(buffer(bytes, data.0, data.1)?, 0, rows + 1);
                 let states = buffer(bytes, valid.0, valid.1)?;
-                let column = asap_executor::values::StateColumn::from_mapped(
+                let column = asap_executor::values::StateColumn::from_views(
                     field.dtype.clone(),
                     states,
                     offsets,

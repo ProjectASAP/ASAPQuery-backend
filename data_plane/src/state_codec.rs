@@ -2,7 +2,7 @@
 //! (docs/design/tiered-view-storage.md, "On-disk format").
 //!
 //! A state column is written in the executor's mapped layout
-//! ([`asap_executor::values::state_view_bytes`]): fixed-width fields and
+//! ([`asap_executor::values::StateColumn::view_bytes`]): fixed-width fields and
 //! 8-byte-aligned arrays. That layout is large for the small
 //! states of narrow panes: a DDSketch of ten samples is an 88-byte header
 //! plus a dense run of 1-byte bucket counts, most of them empty. This module

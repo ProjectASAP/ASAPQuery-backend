@@ -1116,7 +1116,17 @@ mod tests {
         DataType, Field, FieldDataType, Schema, PROMQL_SERIES_IDENTITY,
     };
     use asap_executor::planner::summary_type::{ExactKind, ExactParams, SketchAlgorithm};
-    use asap_executor::values::state_view_bytes;
+
+    /// One state's view bytes, as the segment writer stores them.
+    fn state_view_bytes(family: &FieldDataType, state: &Arc<dyn AggregateCore>) -> Vec<u8> {
+        let row = vec![vec![Value::Summary {
+            family: family.clone(),
+            state: state.clone(),
+        }]];
+        crate::segment::column_views(family, &row, 0)
+            .unwrap()
+            .remove(0)
+    }
 
     /// A fresh directory for one test's segments.
     fn segment_dir(test: &str) -> PathBuf {
@@ -1131,11 +1141,11 @@ mod tests {
         use SketchAlgorithm as A;
         Some(FieldDataType::Sketch(match kernel {
             SketchKernel::DDSketch => A::DDSketch,
-            SketchKernel::Kll => A::Kll,
-            SketchKernel::CountMin => A::Cms,
-            SketchKernel::Kmv => A::Kmv,
-            SketchKernel::Hll(_) => A::Hll,
-            SketchKernel::WeightedFrequency(FrequencyKind::CmsHeap) => A::CmsWithHeap,
+            SketchKernel::Kll => A::KLL,
+            SketchKernel::CountMin => A::CountMinSketch,
+            SketchKernel::Kmv => A::KMV,
+            SketchKernel::Hll(_) => A::HLL,
+            SketchKernel::WeightedFrequency(FrequencyKind::CmsHeap) => A::CountMinSketchWithHeap,
             SketchKernel::WeightedFrequency(FrequencyKind::CountSketchHeap) => {
                 A::CountSketchWithHeap
             }
@@ -1315,7 +1325,11 @@ mod tests {
             .collect();
         out.push((
             "HydraCms".into(),
-            window_batch(10, FieldDataType::Sketch(SketchAlgorithm::HydraCms), groups),
+            window_batch(
+                10,
+                FieldDataType::Sketch(SketchAlgorithm::HydraCountMinSketch),
+                groups,
+            ),
         ));
         out
     }
@@ -1364,7 +1378,9 @@ mod tests {
             .to_rows()
             .iter()
             .map(|row| match &row[4] {
-                Value::Summary { state, .. } => state_view_bytes(state.as_ref()).unwrap().len(),
+                Value::Summary { state, .. } => {
+                    state_view_bytes(&batch.schema().fields[4].dtype, state).len()
+                }
                 _ => unreachable!(),
             })
             .sum();
@@ -1472,14 +1488,14 @@ mod tests {
         let dir = segment_dir("cold-read");
         let (_, a, b) = states().remove(1);
         let (a, b): (Arc<dyn AggregateCore>, Arc<dyn AggregateCore>) = (Arc::from(a), Arc::from(b));
-        let kll = FieldDataType::Sketch(SketchAlgorithm::Kll);
+        let kll = FieldDataType::Sketch(SketchAlgorithm::KLL);
         let states: Vec<Arc<dyn AggregateCore>> = (0..1000)
             .map(|i| if i % 2 == 0 { a.clone() } else { b.clone() })
             .collect();
         let held = 4 * (states.len() + 1)
             + states
                 .iter()
-                .map(|s| state_view_bytes(s.as_ref()).unwrap().len().div_ceil(8) * 8)
+                .map(|s| state_view_bytes(&kll, s).len().div_ceil(8) * 8)
                 .sum::<usize>();
         let (first, second) = (
             window_batch(10, kll.clone(), states.clone()),
