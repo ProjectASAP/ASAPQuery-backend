@@ -1044,6 +1044,7 @@ fn compact_kind(family: &FieldDataType) -> Option<CompactKind> {
             ExactKind::Min | ExactKind::Max => CompactKind::MinMax,
             ExactKind::Counter => CompactKind::Counter,
             ExactKind::IRate => CompactKind::LastTwoSamples,
+            ExactKind::SumOfSquaredDeviations => CompactKind::SumOfSquaredDeviations,
         },
         _ => return None,
     })
