@@ -264,13 +264,23 @@ data_plane --plan plan.json --no-forward --stream-start-ms $S \
     --intent-delay-ms 6000
 ```
 
-Output (`rounds.jsonl`, one line per round): `round`, `evaluation_ms`,
+Each clock of the intent (its queries on one interval: a query reading no
+variable has its own `EVERY`, a dependent query runs on its upstream's) runs
+its own round loop, concurrently; `--intent-rounds` counts the fastest clock's
+rounds and every clock covers the same span. The planner's trigger rates are
+not read: a dependent query runs in a round iff its bindings are non-empty.
+
+Output (`rounds.jsonl`, one line per round of each clock):
+`round_interval_ms` (the clock), `round`, `evaluation_ms`,
 `status` (`ran` or `missed`: its start passed while the previous round still
 ran), `start_lag_ms`, `duration_ms`, `overrun`; per query `status`
-(`answered`, `skipped_empty_binding`, `skipped_upstream`, `failed`),
+(`answered`, `not_triggered`: a binding was empty or an upstream was not
+triggered, `skipped_upstream`, `failed`),
 `latency_ms`, `bindings` (the values issued), `answer`, `error`; per latency
 group `latency_ms` (round start to the last member's end, the queries run one
-after another in round order), `complete`, `met`. A dependent query's
+after another in round order), `complete` (every member ran or was not
+triggered), `met`; a group none of whose members was triggered has no record
+that round. A dependent query's
 accuracy is judged against the exact grouped answer filtered by the binding
 it was issued
 (`data_plane::intent::filter_by_bindings`), not by the exact upstream's.
