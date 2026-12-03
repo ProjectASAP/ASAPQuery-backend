@@ -80,6 +80,7 @@ impl Morsel {
         let batches: Vec<Batch> = self
             .raw
             .read(metric, &request, None, None)?
+            .batches
             .into_iter()
             .filter(|b| b.num_rows() > 0)
             .collect();

@@ -7,6 +7,7 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -194,12 +195,22 @@ async fn planned_text(text: &str, mode: IntentPlanningMode) -> IntentPlan {
 /// row a sample of the series `{__name__=table, host, user}`) and closed by
 /// the barrier at `EVALUATION_MS`.
 async fn install(plan: &IntentPlan, tables: &BTreeMap<&str, Vec<Row>>) -> Arc<DataPlane> {
+    install_with(plan, tables, true).await
+}
+
+/// [`install`], with label predicate pushdown on or off.
+async fn install_with(
+    plan: &IntentPlan,
+    tables: &BTreeMap<&str, Vec<Row>>,
+    label_pushdown: bool,
+) -> Arc<DataPlane> {
     let state = Arc::new(
         DataPlane::with_options(
             serde_json::to_string(&plan.plan).unwrap(),
             "http://127.0.0.1:1".into(),
             EngineOptions {
                 no_forward: true,
+                label_pushdown,
                 ..EngineOptions::default()
             },
         )
@@ -381,4 +392,89 @@ async fn each_clock_runs_its_queries_exactly() {
     let exact = exact_per_user(&tables, EVALUATION_MS, &every_host, true);
     assert_answers("q3", &rows_of(&slow, "q3"), "user", &exact);
     state.engine.stop();
+}
+
+/// The query runs' raw read rows so far: in the time ranges, returned.
+fn raw_read_rows(state: &DataPlane) -> (u64, u64) {
+    let counts = &state.engine.metrics().query_raw_reads;
+    (
+        counts.rows_in_time_range.load(Ordering::SeqCst),
+        counts.rows_returned.load(Ordering::SeqCst),
+    )
+}
+
+/// Label predicate pushdown: in each planning mode, the rounds' answers
+/// and q2's answer bound to one host are the same with pushdown as
+/// without; without it, q2's raw reads return every row in their time
+/// range; with it, only the bound host's (one host of four: a quarter).
+#[tokio::test(flavor = "multi_thread")]
+async fn label_pushdown_reads_the_bound_series_only_and_answers_the_same() {
+    let tables = tables();
+    for mode in [
+        IntentPlanningMode::QueryAtATime,
+        IntentPlanningMode::IntentOnDemandHoles,
+        IntentPlanningMode::IntentFull,
+    ] {
+        let plan = planned(mode).await;
+        let schedule = IntentSchedule::per_clock_from_intent_plan(&plan, "triage")
+            .unwrap()
+            .remove(0);
+        let q2_text = schedule.queries[1].query.clone();
+        let q2_slot = schedule.queries[1].bind_slots[0].clone();
+        let mut answers_by_pushdown = Vec::new();
+        for label_pushdown in [false, true] {
+            let what = format!("{mode:?}, pushdown {label_pushdown}");
+            let state = install_with(&plan, &tables, label_pushdown).await;
+            let intent = IntentLoop::new(
+                schedule.clone(),
+                BindMode::ParameterSlot,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            let mut answers = Vec::new();
+            for time_ms in [EVALUATION_MS - 10_000, EVALUATION_MS] {
+                let round = intent.run_round(&state.engine, 0, time_ms).await;
+                for id in ["q1", "q2", "q3"] {
+                    let mut rows = rows_of(&round, id)
+                        .into_iter()
+                        .map(|(labels, value)| format!("{labels:?} {value:?}"))
+                        .collect::<Vec<_>>();
+                    rows.sort();
+                    answers.push((time_ms, id, rows));
+                }
+            }
+            let (in_range_before, returned_before) = raw_read_rows(&state);
+            let slot = SlotBinding {
+                position: SlotPosition::InList,
+                placeholders: q2_slot.placeholder_values.clone(),
+                values: BTreeSet::from(["h0".to_string()]),
+            };
+            let answer = state
+                .engine
+                .answer_bound(&q2_text, EVALUATION_MS, &[slot])
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let mut rows: Vec<String> = answer
+                .iter()
+                .map(|s| format!("{:?} {:?}", s.labels, s.value))
+                .collect();
+            rows.sort();
+            answers.push((EVALUATION_MS, "q2 bound to h0", rows));
+            let (in_range_after, returned_after) = raw_read_rows(&state);
+            let in_range = in_range_after - in_range_before;
+            let returned = returned_after - returned_before;
+            assert!(in_range > 0, "{what}: q2 read no raw rows");
+            if label_pushdown {
+                assert_eq!(returned * 4, in_range, "{what}: rows returned");
+            } else {
+                assert_eq!(returned, in_range, "{what}: rows returned");
+            }
+            state.engine.stop();
+            answers_by_pushdown.push(answers);
+        }
+        assert_eq!(
+            answers_by_pushdown[0], answers_by_pushdown[1],
+            "{mode:?}: answers with and without pushdown"
+        );
+    }
 }

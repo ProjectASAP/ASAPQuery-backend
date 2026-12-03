@@ -324,6 +324,9 @@ pub struct Metrics {
     pub view_segments_marked_cold: AtomicU64,
     /// The views' cold tier, when they are persisted.
     pub view_tier: std::sync::OnceLock<std::sync::Arc<crate::store::ViewTier>>,
+    /// Rows of the query runs' raw reads: in their time ranges, and
+    /// returned after label predicate pushdown.
+    pub query_raw_reads: std::sync::Arc<crate::store::RawReadCounts>,
 }
 
 impl Metrics {
@@ -365,6 +368,7 @@ impl Metrics {
             view_file_bytes: AtomicU64::new(0),
             view_segments_marked_cold: AtomicU64::new(0),
             view_tier: std::sync::OnceLock::new(),
+            query_raw_reads: std::sync::Arc::default(),
         }
     }
 
