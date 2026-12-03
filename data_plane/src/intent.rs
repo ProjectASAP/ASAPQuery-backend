@@ -103,8 +103,8 @@ pub struct BindSlot {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GroupLatency {
     pub query_ids: Vec<String>,
-    /// From the first of them starting to the last of them ending.
-    pub max_ms: u64,
+    /// From the round's start to the last of them ending.
+    pub max_latency_ms: f64,
 }
 
 /// How a binding reaches the downstream query: the binding step.
@@ -182,13 +182,13 @@ pub struct QueryRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GroupRecord {
     pub query_ids: Vec<String>,
-    pub max_ms: u64,
-    /// From the first member starting to the last member ending, over the
-    /// members that ran; `None` when none ran.
+    pub max_latency_ms: f64,
+    /// From the round's start to the last member that ran ending; `None`
+    /// when none ran.
     pub latency_ms: Option<f64>,
     /// Whether every member ran.
     pub complete: bool,
-    /// Every member ran and `latency_ms <= max_ms`.
+    /// Every member ran and `latency_ms <= max_latency_ms`.
     pub met: bool,
 }
 
@@ -214,6 +214,70 @@ pub struct RoundRecord {
     pub overrun: bool,
     pub queries: Vec<QueryRecord>,
     pub groups: Vec<GroupRecord>,
+}
+
+/// The planner's output for planned intents (the SIL contract's final
+/// schema, v1): the fields the round loop reads; the others are ignored.
+#[derive(Debug, Clone, Deserialize)]
+pub struct IntentPlan {
+    /// The plan to install (`--plan`); every intent query is one of its
+    /// queries.
+    pub plan: asap_planner::InstallablePlan,
+    pub intent_rounds: Vec<PlannedIntent>,
+}
+
+/// One planned intent's rounds, as the planner writes them.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlannedIntent {
+    pub intent_name: String,
+    pub round_interval_ms: u64,
+    /// In round order (topological).
+    pub queries: Vec<PlannedIntentQuery>,
+    #[serde(default)]
+    pub group_latency_ms: Vec<GroupLatency>,
+}
+
+/// One planned intent query, as the planner writes it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlannedIntentQuery {
+    pub query_id: String,
+    /// Its query in the plan: `plan.query_texts[query_index]`, root
+    /// `plan.dag.roots[query_index]`.
+    pub query_index: usize,
+    #[serde(default)]
+    pub depends_on: Vec<PlannedDependency>,
+    /// One per hole occurrence; the placeholders and nodes they name are
+    /// for [`BindMode::ParameterSlot`].
+    #[serde(default)]
+    pub bind_slots: Vec<PlannedBindSlot>,
+    pub rate: f64,
+    pub skip_if_empty: bool,
+}
+
+/// A variable bound to the upstream result's column at `output_position`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlannedDependency {
+    pub variable: String,
+    pub upstream_query_id: String,
+    pub output_position: usize,
+}
+
+/// A hole of the planned query that `variable` fills.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlannedBindSlot {
+    pub variable: String,
+}
+
+impl IntentSchedule {
+    /// The rounds of the intent `intent_name` of `intent_plan`: each query's
+    /// text from the plan, and each `output_position` resolved to the
+    /// column of the upstream root's output schema (its value column:
+    /// [`VALUE_COLUMN`]). [`BindMode::FilterGroupedResult`] filters on the
+    /// bound upstream column's name.
+    pub fn from_intent_plan(intent_plan: &IntentPlan, intent_name: &str) -> anyhow::Result<Self> {
+        let _ = (intent_plan, intent_name);
+        todo!("intent round loop: planner schema adapter")
+    }
 }
 
 impl IntentLoop {
@@ -427,10 +491,10 @@ impl IntentLoop {
                 let complete = ran.len() == members.len();
                 GroupRecord {
                     query_ids: group.query_ids.clone(),
-                    max_ms: group.max_ms,
+                    max_latency_ms: group.max_latency_ms,
                     latency_ms,
                     complete,
-                    met: complete && latency_ms.is_some_and(|l| l <= group.max_ms as f64),
+                    met: complete && latency_ms.is_some_and(|l| l <= group.max_latency_ms),
                 }
             })
             .collect();
@@ -903,20 +967,32 @@ mod tests {
         assert_eq!(runner.calls().len(), 2);
     }
 
-    /// Group latency spans the first member's start to the last member's
-    /// end; each query's latency is its own run.
+    /// Group latency runs from the round's start to the last member's end
+    /// (the contract's L_G, measured from the round time): a group of q2
+    /// alone also counts q1, which ran before it. Each query's latency is
+    /// its own run.
     #[tokio::test(start_paused = true)]
-    async fn group_latency_spans_its_members() {
+    async fn group_latency_runs_from_the_round_start() {
         let runner = FakeRunner::default()
             .with("q1", &[(&[("host", "a")], 1.0)])
             .delay("q1", 300)
             .with("q2", &[(&[("host", "a")], 1.0)])
             .delay("q2", 200);
         let mut schedule = schedule(host_pair());
-        schedule.group_latency_ms = vec![GroupLatency {
-            query_ids: vec!["q1".into(), "q2".into()],
-            max_ms: 400,
-        }];
+        schedule.group_latency_ms = vec![
+            GroupLatency {
+                query_ids: vec!["q1".into(), "q2".into()],
+                max_latency_ms: 400.0,
+            },
+            GroupLatency {
+                query_ids: vec!["q1".into()],
+                max_latency_ms: 400.0,
+            },
+            GroupLatency {
+                query_ids: vec!["q2".into()],
+                max_latency_ms: 600.0,
+            },
+        ];
         let intent = IntentLoop::new(
             schedule,
             BindMode::FilterGroupedResult,
@@ -926,10 +1002,19 @@ mod tests {
         let round = intent.run_round(&runner, 0, 1_000).await;
         assert_eq!(record(&round, "q1").latency_ms, Some(300.0));
         assert_eq!(record(&round, "q2").latency_ms, Some(200.0));
-        let group = &round.groups[0];
-        assert_eq!(group.latency_ms, Some(500.0));
-        assert!(group.complete);
-        assert!(!group.met);
+        let latency: Vec<_> = round
+            .groups
+            .iter()
+            .map(|g| (g.latency_ms, g.complete, g.met))
+            .collect();
+        assert_eq!(
+            latency,
+            vec![
+                (Some(500.0), true, false),
+                (Some(300.0), true, true),
+                (Some(500.0), true, true),
+            ]
+        );
     }
 
     /// The dependent query answers for the binding the approximate upstream

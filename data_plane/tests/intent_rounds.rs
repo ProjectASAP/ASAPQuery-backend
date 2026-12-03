@@ -1,7 +1,7 @@
-//! The intent round loop over a real installed plan: an upstream query's
-//! answer binds a downstream query planned grouped by the bound label, and
-//! the downstream answer is the engine's grouped answer filtered by the
-//! values the upstream issued.
+//! The intent round loop over a real installed plan, from the planner's
+//! intent output: an upstream query's answer binds a downstream query
+//! planned grouped by the bound label, and the downstream answer is the
+//! engine's grouped answer filtered by the values the upstream issued.
 
 mod common;
 
@@ -13,8 +13,7 @@ use asap_planner::PlanningWorkload;
 use control_plane::plan_workload;
 use data_plane::engine::EngineOptions;
 use data_plane::intent::{
-    BindMode, BindSlot, Dependency, IntentLoop, IntentQuery, IntentSchedule, QueryRunner,
-    QueryStatus,
+    BindMode, IntentLoop, IntentPlan, IntentSchedule, QueryRunner, QueryStatus, VALUE_COLUMN,
 };
 use data_plane::remote_write::{Label, Sample, TimeSeries};
 use data_plane::{router, DataPlane};
@@ -132,35 +131,47 @@ async fn round_over_installed_plan_filters_by_upstream_answer() {
     }
     common::barrier(&app, EVALUATION_MS).await;
 
-    let schedule = IntentSchedule {
-        round_interval_ms: 10_000,
-        queries: vec![
-            IntentQuery {
-                query_id: "q1".into(),
-                query: UPSTREAM.into(),
-                depends_on: vec![],
-                bind_slots: vec![],
-                rate: 1.0,
-                skip_if_empty: true,
-            },
-            IntentQuery {
-                query_id: "q2".into(),
-                query: DOWNSTREAM.into(),
-                depends_on: vec![Dependency {
-                    variable: "R".into(),
-                    upstream_query_id: "q1".into(),
-                    output_column: "region".into(),
-                }],
-                bind_slots: vec![BindSlot {
-                    variable: "R".into(),
-                    column: "region".into(),
-                }],
-                rate: 1.0,
-                skip_if_empty: true,
-            },
-        ],
-        group_latency_ms: vec![],
+    // The planner's intent output (SIL contract, final schema v1) over
+    // this plan: q2 reads $R, bound to q1's `region` column (position 1 of
+    // `topk`'s output: the value, then `region`).
+    let index = |text: &str| {
+        plan.query_texts
+            .iter()
+            .position(|q| q.trim() == text)
+            .unwrap()
     };
+    let intent_plan: IntentPlan = serde_json::from_value(serde_json::json!({
+        "planning_mode": "intent_full",
+        "plan": plan,
+        "lightcone_query_indices": [],
+        "intent_rounds": [{
+            "intent_name": "triage",
+            "round_interval_ms": 10_000,
+            "round_phase_ms": 0,
+            "queries": [
+                {"query_id": "q1", "query_index": index(UPSTREAM),
+                 "plan_root": plan.dag.roots[index(UPSTREAM)],
+                 "output_variables": [null, "R"], "depends_on": [], "bind_slots": [],
+                 "rate": 1.0, "planned_rate": 1.0, "when_condition": null,
+                 "skip_if_empty": false, "accuracy": null, "max_latency_ms": null},
+                {"query_id": "q2", "query_index": index(DOWNSTREAM),
+                 "plan_root": plan.dag.roots[index(DOWNSTREAM)],
+                 "output_variables": [null, null, null],
+                 "depends_on": [{"variable": "R", "upstream_query_id": "q1", "output_position": 1}],
+                 "bind_slots": [{"variable": "R", "position": "in_list", "planned_value_count": 1,
+                                 "placeholder_values": [{"Utf8": "__sil_R_0"}], "plan_node_ids": []}],
+                 "rate": 1.0, "planned_rate": 1.0, "when_condition": null,
+                 "skip_if_empty": true, "accuracy": null, "max_latency_ms": null}
+            ],
+            "group_latency_ms": [{"query_ids": ["q1", "q2"], "max_latency_ms": 60_000.0}]
+        }]
+    }))
+    .unwrap();
+    let schedule = IntentSchedule::from_intent_plan(&intent_plan, "triage").unwrap();
+    assert_eq!(schedule.queries[0].query, UPSTREAM);
+    assert_eq!(schedule.queries[1].depends_on[0].output_column, "region");
+    assert_eq!(schedule.queries[1].bind_slots[0].column, "region");
+    assert!(IntentSchedule::from_intent_plan(&intent_plan, "other").is_err());
     let intent = IntentLoop::new(
         schedule,
         BindMode::FilterGroupedResult,
@@ -197,4 +208,14 @@ async fn round_over_installed_plan_filters_by_upstream_answer() {
     answered.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(answered, expected);
     assert!(q1.latency_ms.is_some() && q2.latency_ms.is_some());
+    assert!(round.groups[0].complete && round.groups[0].met);
+
+    // Position 0 of `topk`'s output is its value column.
+    let mut by_value = intent_plan.clone();
+    by_value.intent_rounds[0].queries[1].depends_on[0].output_position = 0;
+    let schedule = IntentSchedule::from_intent_plan(&by_value, "triage").unwrap();
+    assert_eq!(
+        schedule.queries[1].depends_on[0].output_column,
+        VALUE_COLUMN
+    );
 }
