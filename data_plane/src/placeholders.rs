@@ -48,15 +48,198 @@ pub fn bind(
     dag: &PhysicalASAPDAG,
     slots: &[SlotBinding],
 ) -> Result<(PhysicalASAPDAG, BTreeSet<PhysicalASAPNodeId>), String> {
-    let _ = (dag, slots);
-    todo!("parameter slots: bind a DAG")
+    let mut json = serde_json::to_value(dag).map_err(|e| format!("the plan: {e}"))?;
+    let mut changed = BTreeSet::new();
+    for slot in slots {
+        let nodes = json["nodes"]
+            .as_array_mut()
+            .ok_or("the plan has no node list")?;
+        for node in nodes {
+            if bind_json(node, slot)? {
+                let id = serde_json::from_value(node["id"].clone())
+                    .map_err(|e| format!("a node id: {e}"))?;
+                changed.insert(id);
+            }
+        }
+        // The edges, and anything else the plan holds; this also checks
+        // that no placeholder is left anywhere.
+        bind_json(&mut json, slot)?;
+    }
+    let bound = serde_json::from_value(json).map_err(|e| format!("the bound plan: {e}"))?;
+    Ok((bound, changed))
 }
 
 /// Rewrites `json` (any serialized part of a plan) for `slot`; whether it
 /// changed. Fails as [`bind`] does, a placeholder left over included.
 pub fn bind_json(json: &mut Json, slot: &SlotBinding) -> Result<bool, String> {
-    let _ = (json, slot);
-    todo!("parameter slots: rewrite")
+    if slot.placeholders.is_empty() {
+        return Err("the slot has no placeholders".into());
+    }
+    let placeholders: Vec<Json> = slot
+        .placeholders
+        .iter()
+        .map(|p| serde_json::to_value(p).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    let values = bound_values(slot)?;
+    if slot.position == SlotPosition::Comparison && values.len() != 1 {
+        return Err(format!(
+            "a comparison hole takes exactly one value, not {} ({:?})",
+            values.len(),
+            slot.values
+        ));
+    }
+    let rewrite = Rewrite {
+        placeholders: &placeholders,
+        values: &values,
+        position: slot.position,
+    };
+    let changed = rewrite.apply(json);
+    if let Some(left) = rewrite.find(json) {
+        return Err(format!(
+            "placeholder {left} is left in a form the binding does not rewrite"
+        ));
+    }
+    Ok(changed)
+}
+
+/// The slot's values as JSON scalars of its placeholders' type.
+fn bound_values(slot: &SlotBinding) -> Result<Vec<Json>, String> {
+    let bad = |value: &str, kind: &str| format!("bound value {value:?} is not a {kind}");
+    slot.values
+        .iter()
+        .map(|value| {
+            let scalar = match &slot.placeholders[0] {
+                ScalarValue::Utf8(_) => ScalarValue::Utf8(value.clone()),
+                ScalarValue::Int64(_) => {
+                    ScalarValue::Int64(parse_integer(value).ok_or_else(|| bad(value, "integer"))?)
+                }
+                ScalarValue::Timestamp(_) => ScalarValue::Timestamp(
+                    parse_integer(value).ok_or_else(|| bad(value, "timestamp"))?,
+                ),
+                ScalarValue::Float64(_) => {
+                    ScalarValue::Float64(value.parse().map_err(|_| bad(value, "number"))?)
+                }
+                other => return Err(format!("a hole of type {other:?} cannot be bound")),
+            };
+            serde_json::to_value(scalar).map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+/// `text` as an integer: `12`, or a whole float such as `12` printed as `12.0`.
+fn parse_integer(text: &str) -> Option<i64> {
+    text.parse().ok().or_else(|| {
+        let float: f64 = text.parse().ok()?;
+        (float.fract() == 0.0 && float.abs() < 9.0e15).then_some(float as i64)
+    })
+}
+
+/// One slot's rewrite of serialized plan parts.
+struct Rewrite<'a> {
+    placeholders: &'a [Json],
+    values: &'a [Json],
+    position: SlotPosition,
+}
+
+impl Rewrite<'_> {
+    /// Whether `json` is one of the placeholders, bare (`Some(false)`) or as
+    /// a literal expression (`Some(true)`).
+    fn placeholder(&self, json: &Json) -> Option<bool> {
+        if self.placeholders.contains(json) {
+            return Some(false);
+        }
+        let literal = json.as_object().filter(|o| o.len() == 1)?.get("Literal")?;
+        self.placeholders.contains(literal).then_some(true)
+    }
+
+    /// The values, bare or as literal expressions.
+    fn values(&self, literal: bool) -> Vec<Json> {
+        self.values
+            .iter()
+            .map(|value| match literal {
+                true => serde_json::json!({ "Literal": value }),
+                false => value.clone(),
+            })
+            .collect()
+    }
+
+    /// `col = p_0 OR .. OR col = p_n-1`'s column side, when `json` is one.
+    fn disjunction_column(&self, json: &Json) -> Option<Json> {
+        let terms = json
+            .as_object()
+            .filter(|o| o.len() == 1)?
+            .get("BoolOr")?
+            .as_array()?;
+        let mut column: Option<&Json> = None;
+        for term in terms {
+            let compare = term.as_object().filter(|o| o.len() == 1)?.get("Compare")?;
+            if compare.get("op")? != "Eq" {
+                return None;
+            }
+            let (left, right) = (compare.get("left")?, compare.get("right")?);
+            let other = match (self.placeholder(left), self.placeholder(right)) {
+                (None, Some(true)) => left,
+                (Some(true), None) => right,
+                _ => return None,
+            };
+            if column.is_some_and(|c| c != other) {
+                return None;
+            }
+            column = Some(other);
+        }
+        column.cloned()
+    }
+
+    /// Rewrites every placeholder form in `json`; whether any was.
+    fn apply(&self, json: &mut Json) -> bool {
+        if self.position == SlotPosition::InList {
+            if let Some(column) = self.disjunction_column(json) {
+                *json = serde_json::json!({"InList": {
+                    "expr": column,
+                    "list": self.values(true),
+                    "negated": false,
+                }});
+                return true;
+            }
+            if let Some(items) = json.as_array() {
+                let kinds: Vec<Option<bool>> = items.iter().map(|i| self.placeholder(i)).collect();
+                if let Some(Some(literal)) = kinds.first().copied() {
+                    if kinds.iter().all(|kind| *kind == Some(literal)) {
+                        *json = Json::Array(self.values(literal));
+                        return true;
+                    }
+                }
+            }
+        } else if let Some(literal) = self.placeholder(json) {
+            *json = self.values(literal).remove(0);
+            return true;
+        }
+        match json {
+            Json::Array(items) => items.iter_mut().fold(false, |any, i| self.apply(i) | any),
+            Json::Object(fields) => fields
+                .values_mut()
+                .fold(false, |any, f| self.apply(f) | any),
+            _ => false,
+        }
+    }
+
+    /// A placeholder still in `json`, as text.
+    fn find(&self, json: &Json) -> Option<String> {
+        if self.placeholders.contains(json) {
+            return Some(json.to_string());
+        }
+        if let Json::String(text) = json {
+            let as_text = |p: &Json| p.get("Utf8").and_then(Json::as_str) == Some(text.as_str());
+            if self.placeholders.iter().any(as_text) {
+                return Some(json.to_string());
+            }
+        }
+        match json {
+            Json::Array(items) => items.iter().find_map(|i| self.find(i)),
+            Json::Object(fields) => fields.values().find_map(|f| self.find(f)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
