@@ -175,6 +175,39 @@ pub fn by_identity(identity: &str) -> Option<&'static Series> {
     Some(interner.series[id as usize])
 }
 
+/// The number of series interned so far, over every metric.
+pub fn interned_count() -> usize {
+    interner().read().expect("interner lock").series.len()
+}
+
+/// The number of series of `metric` interned so far (a scan of every
+/// series: for tests and benches).
+pub fn interned_count_of(metric: &str) -> usize {
+    let interner = interner().read().expect("interner lock");
+    interner
+        .series
+        .iter()
+        .filter(|series| &*series.metric == metric)
+        .count()
+}
+
+/// `name` as a `&'static str`, one copy per distinct name: a table row's
+/// field names ([`crate::store::RawSample::fields`]). Never forgets a name.
+pub fn intern_name(name: &str) -> &'static str {
+    static NAMES: OnceLock<RwLock<ahash::HashSet<&'static str>>> = OnceLock::new();
+    let names = NAMES.get_or_init(RwLock::default);
+    if let Some(&known) = names.read().expect("names lock").get(name) {
+        return known;
+    }
+    let mut names = names.write().expect("names lock");
+    if let Some(&known) = names.get(name) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(name.into());
+    names.insert(leaked);
+    leaked
+}
+
 /// A series' label set, shared by every row and answer that carries it.
 pub type Labels = Arc<BTreeMap<String, String>>;
 

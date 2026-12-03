@@ -566,6 +566,12 @@ pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
     );
     gauge(
         &mut out,
+        "asap_series_interned",
+        "Series interned so far (a table with a series key: one per key value).",
+        crate::series_ids::interned_count() as f64,
+    );
+    gauge(
+        &mut out,
         "asap_raw_data_samples",
         "Raw samples held.",
         load(&metrics.raw_data_samples),

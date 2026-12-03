@@ -3,7 +3,7 @@
 use prost::Message;
 
 use crate::series_ids::Series;
-use crate::store::RawSample;
+use crate::store::{RawSample, RowFields};
 
 #[derive(Clone, PartialEq, Message)]
 pub struct WriteRequest {
@@ -41,6 +41,9 @@ pub struct Limits {
     pub max_compressed_bytes: usize,
     pub max_decompressed_bytes: usize,
     pub max_samples: usize,
+    /// The tables whose rows are stored by series key: a row of one is
+    /// interned by its key labels, its other labels kept as its fields.
+    pub table_layouts: std::sync::Arc<crate::table_layout::TableLayouts>,
 }
 
 impl Default for Limits {
@@ -49,6 +52,7 @@ impl Default for Limits {
             max_compressed_bytes: 32 * 1024 * 1024,
             max_decompressed_bytes: 128 * 1024 * 1024,
             max_samples: 1_000_000,
+            table_layouts: Default::default(),
         }
     }
 }
@@ -185,11 +189,11 @@ fn decode_series(
     }
     let labels = match (labels_start, contiguous) {
         (Some(start), true) => {
-            let labels = cached_series(&series[start..labels_end])?;
+            let (labels, fields) = row_series(&series[start..labels_end], limits)?;
             // Second pass: the samples, in the fields before and after the
             // labels (both whole fields, as the first pass found).
-            push_samples(&series[..start], labels, samples, limits)?;
-            return push_samples(&series[labels_end..], labels, samples, limits);
+            push_samples(&series[..start], labels, &fields, samples, limits)?;
+            return push_samples(&series[labels_end..], labels, &fields, samples, limits);
         }
         (None, _) => return Err(RemoteWriteError::MissingMetricName),
         (Some(_), false) => {
@@ -202,10 +206,46 @@ fn decode_series(
                     key.extend_from_slice(&series[reader.field_start..reader.position]);
                 }
             }
-            cached_series(&key)?
+            row_series(&key, limits)?
         }
     };
-    push_samples(series, labels, samples, limits)
+    push_samples(series, labels.0, &labels.1, samples, limits)
+}
+
+/// The series of the encoded labels `key` and the row's fields: for a
+/// table with a series key ([`crate::table_layout`]), the series of its key
+/// labels and its other labels as fields, sorted by name; otherwise the
+/// series of every label (cached by `key`) and no fields. A keyed table's
+/// rows are not cached by their label bytes, which rarely repeat.
+fn row_series(
+    key: &[u8],
+    limits: &Limits,
+) -> Result<(&'static Series, RowFields), RemoteWriteError> {
+    let layouts = &limits.table_layouts;
+    if layouts.is_empty() {
+        return Ok((cached_series(key)?, RowFields::default()));
+    }
+    if let Some(series) = SERIES_CACHE.with(|cache| cache.borrow_mut().get(key)) {
+        return Ok((series, RowFields::default()));
+    }
+    let pairs = parse_pairs(key)?;
+    let metric = pairs
+        .iter()
+        .find(|(name, _)| *name == "__name__")
+        .map_or("", |(_, value)| *value);
+    if layouts.get(metric).is_none() {
+        let series = crate::series_ids::intern_pairs(&pairs);
+        SERIES_CACHE.with(|cache| cache.borrow_mut().insert(key, series));
+        return Ok((series, RowFields::default()));
+    }
+    let (key_pairs, field_pairs) = layouts.split(&pairs);
+    let series = crate::series_ids::intern_pairs(&key_pairs);
+    let mut fields: Vec<(&'static str, Box<str>)> = field_pairs
+        .iter()
+        .map(|(name, value)| (crate::series_ids::intern_name(name), Box::from(*value)))
+        .collect();
+    fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    Ok((series, fields.into()))
 }
 
 /// The end of the `Label` field (tag `0x0a`) at `start` of `series`, when
@@ -230,12 +270,13 @@ fn short_label_end(series: &[u8], start: usize) -> Option<usize> {
 /// `fields` to `samples`, each with series `labels`.
 #[inline]
 fn push_samples(
-    fields: &[u8],
+    encoded: &[u8],
     labels: &'static Series,
+    fields: &RowFields,
     samples: &mut Vec<RawSample>,
     limits: &Limits,
 ) -> Result<(), RemoteWriteError> {
-    let mut reader = Reader::new(fields);
+    let mut reader = Reader::new(encoded);
     while let Some((field, value)) = reader.field()? {
         let (2, Value::Bytes(sample)) = (field, value) else {
             continue;
@@ -251,6 +292,7 @@ fn push_samples(
             labels,
             timestamp_ms,
             value,
+            fields: fields.clone(),
         });
     }
     Ok(())
@@ -293,17 +335,19 @@ fn sample_generic(sample: &[u8]) -> Result<(i64, f64), RemoteWriteError> {
     Ok((timestamp_ms, value))
 }
 
+thread_local! {
+    /// This thread's series by the bytes of their encoded labels.
+    static SERIES_CACHE: std::cell::RefCell<SeriesCache> = std::cell::RefCell::default();
+}
+
 /// The series of the encoded labels `key` (a run of `TimeSeries` field-1
 /// entries): from this thread's cache, or parsed, validated and interned.
 fn cached_series(key: &[u8]) -> Result<&'static Series, RemoteWriteError> {
-    thread_local! {
-        static CACHE: std::cell::RefCell<SeriesCache> = std::cell::RefCell::default();
-    }
-    if let Some(series) = CACHE.with(|cache| cache.borrow_mut().get(key)) {
+    if let Some(series) = SERIES_CACHE.with(|cache| cache.borrow_mut().get(key)) {
         return Ok(series);
     }
     let series = parse_labels(key)?;
-    CACHE.with(|cache| cache.borrow_mut().insert(key, series));
+    SERIES_CACHE.with(|cache| cache.borrow_mut().insert(key, series));
     Ok(series)
 }
 
@@ -377,6 +421,12 @@ impl SeriesCache {
 
 /// Parses, validates and interns the labels encoded in `key`.
 fn parse_labels(key: &[u8]) -> Result<&'static Series, RemoteWriteError> {
+    Ok(crate::series_ids::intern_pairs(&parse_pairs(key)?))
+}
+
+/// The label pairs of the encoded labels `key`, checked: each name once,
+/// `__name__` among them.
+fn parse_pairs(key: &[u8]) -> Result<Vec<(&str, &str)>, RemoteWriteError> {
     let mut pairs: Vec<(&str, &str)> = Vec::new();
     let mut reader = Reader::new(key);
     while let Some((_, value)) = reader.field()? {
@@ -404,7 +454,7 @@ fn parse_labels(key: &[u8]) -> Result<&'static Series, RemoteWriteError> {
     if !names.contains(&"__name__") {
         return Err(RemoteWriteError::MissingMetricName);
     }
-    Ok(crate::series_ids::intern_pairs(&pairs))
+    Ok(pairs)
 }
 
 /// One protobuf field value.
@@ -567,6 +617,109 @@ mod tests {
             }
         }
         Ok(request)
+    }
+
+    /// Limits applying `layouts` (`--table-layouts`).
+    fn with_layouts(layouts: &str) -> Limits {
+        Limits {
+            table_layouts: std::sync::Arc::new(
+                crate::table_layout::TableLayouts::from_json(layouts).unwrap(),
+            ),
+            ..Limits::default()
+        }
+    }
+
+    /// A row of a table keyed by `src_p16` is interned by its key labels
+    /// only: 100 rows from 100 hosts in two /16s make two series, each
+    /// sample carrying its other labels as fields (sorted by name); a
+    /// metric's samples, sent alongside and also carrying `src_p16`, keep
+    /// one series per label set and no fields.
+    #[test]
+    fn keyed_table_rows_intern_one_series_per_key_and_carry_their_other_labels() {
+        let limits = with_layouts(r#"{"t_rw_keyed": {"series_key": ["src_p16"]}}"#);
+        let mut timeseries = Vec::new();
+        for host in 0..100u32 {
+            let src_ip = (host % 2) * 65_536 + host;
+            let (dst_ip, src_p16) = ((host * 3).to_string(), (src_ip / 65_536).to_string());
+            let src_ip = src_ip.to_string();
+            timeseries.push(series(
+                &[
+                    ("__name__", "t_rw_keyed"),
+                    ("dst_ip", dst_ip.as_str()),
+                    ("src_ip", src_ip.as_str()),
+                    ("src_p16", src_p16.as_str()),
+                ],
+                &[(1_000 + host as i64, host as f64)],
+            ));
+        }
+        for instance in ["a", "b", "c"] {
+            timeseries.push(series(
+                &[
+                    ("__name__", "m_rw_up"),
+                    ("instance", instance),
+                    ("src_p16", "1"),
+                ],
+                &[(1_000, 1.0)],
+            ));
+        }
+        let samples = decode_samples(&encode(&WriteRequest { timeseries }), &limits).unwrap();
+        assert_eq!(samples.len(), 103);
+        let (rows, metric): (Vec<_>, Vec<_>) = samples
+            .iter()
+            .partition(|s| &*s.labels.metric == "t_rw_keyed");
+        let keys: std::collections::BTreeSet<u32> = rows.iter().map(|s| s.labels.id).collect();
+        assert_eq!(keys.len(), 2, "one series per src_p16");
+        for (host, sample) in rows.iter().enumerate() {
+            let src_ip = (host as u32 % 2) * 65_536 + host as u32;
+            let key: BTreeMap<String, String> = [
+                ("__name__".to_string(), "t_rw_keyed".to_string()),
+                ("src_p16".to_string(), (src_ip / 65_536).to_string()),
+            ]
+            .into();
+            assert_eq!(**sample.labels, key);
+            let fields: Vec<(&str, &str)> = sample.fields.iter().map(|(n, v)| (*n, &**v)).collect();
+            let (dst_ip, src_ip) = ((host * 3).to_string(), src_ip.to_string());
+            assert_eq!(
+                fields,
+                [("dst_ip", dst_ip.as_str()), ("src_ip", src_ip.as_str())]
+            );
+            assert_eq!(sample.value, host as f64);
+        }
+        let metric_series: std::collections::BTreeSet<u32> =
+            metric.iter().map(|s| s.labels.id).collect();
+        assert_eq!(metric_series.len(), 3);
+        assert!(metric
+            .iter()
+            .all(|s| s.fields.is_empty() && s.labels.len() == 3));
+    }
+
+    /// A keyed table's row lacking a key label is the series of the key
+    /// labels it has (here only `__name__`); its other labels are fields.
+    #[test]
+    fn a_keyed_row_missing_a_key_label_is_the_series_of_the_key_labels_it_has() {
+        let limits = with_layouts(r#"{"t_rw_keyed2": {"series_key": ["src_p16", "proto"]}}"#);
+        let timeseries = vec![
+            series(&[("__name__", "t_rw_keyed2"), ("src_ip", "1")], &[(1, 1.0)]),
+            series(&[("__name__", "t_rw_keyed2"), ("src_ip", "2")], &[(2, 2.0)]),
+            series(
+                &[("__name__", "t_rw_keyed2"), ("proto", "6"), ("src_ip", "3")],
+                &[(3, 3.0)],
+            ),
+        ];
+        let samples = decode_samples(&encode(&WriteRequest { timeseries }), &limits).unwrap();
+        assert_eq!(samples[0].labels.id, samples[1].labels.id);
+        assert_eq!(samples[0].labels.len(), 1);
+        assert_ne!(samples[2].labels.id, samples[0].labels.id);
+        assert_eq!(
+            samples[2].labels.get("proto").map(String::as_str),
+            Some("6")
+        );
+        for (sample, src_ip) in samples.iter().zip(["1", "2", "3"]) {
+            assert_eq!(
+                sample.fields.to_vec(),
+                vec![("src_ip", Box::<str>::from(src_ip))]
+            );
+        }
     }
 
     fn series(labels: &[(&str, &str)], samples: &[(i64, f64)]) -> TimeSeries {

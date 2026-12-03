@@ -57,17 +57,25 @@ use crate::series_ids::Series;
 use crate::window_cache::{WindowCache, WindowKey};
 
 /// One raw sample: its series (interned: its id and full label set,
-/// `__name__` included), time and value.
+/// `__name__` included), time and value. A row of a table with a series
+/// key ([`crate::table_layout`]) also carries its fields: the labels not in
+/// its key, by name, sorted by name; empty for every other sample.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawSample {
     pub labels: &'static Series,
     pub timestamp_ms: i64,
     pub value: f64,
+    pub fields: RowFields,
 }
+
+/// A row's fields: `(column name, text)`, sorted by name.
+pub type RowFields = Box<[(&'static str, Box<str>)]>;
 
 /// Raw samples of one metric, columnar and immutable: one Remote Write
 /// request's samples of a pane, or a closed pane's samples compacted into
-/// one chunk. Rows keep arrival order.
+/// one chunk. Rows keep arrival order, except in a compacted chunk with
+/// fields (a table stored by series key), whose rows are sorted by series,
+/// then time (ties in arrival order).
 #[derive(Debug)]
 struct Chunk {
     time: TimestampMillisecondArray,
@@ -76,18 +84,72 @@ struct Chunk {
     codes: UInt32Array,
     /// The chunk's distinct series, in order of their first row.
     series: Vec<&'static Series>,
-    /// Each series' identity text, by code: the dictionary of the series
-    /// identity column, built by the first read that needs it and shared by
-    /// every later one.
-    identities: std::sync::OnceLock<ArrayRef>,
+    /// A keyed table's fields (its labels outside the series key), sorted
+    /// by name: each row's text, dictionary-coded over the chunk's
+    /// distinct values (`''` for a row without the field).
+    fields: Vec<(&'static str, TextColumn)>,
+    /// Rows sorted by series, then time.
+    sorted: bool,
+    /// The columns built from the series' labels (each a dictionary whose
+    /// keys are `codes`: one entry per series, no work per row), built by
+    /// the first read that needs one and shared by every later read, for
+    /// the chunk's life.
+    built: Mutex<ahash::HashMap<ColumnKind, ArrayRef>>,
     /// The oldest and newest sample time.
     time_bounds_ms: (i64, i64),
+}
+
+/// A text column: `u32` codes over its distinct values.
+type TextColumn = DictionaryArray<UInt32Type>;
+
+/// Builds a [`TextColumn`]: one code per distinct text, in order of first
+/// appearance.
+#[derive(Default)]
+struct TextBuilder<'a> {
+    code_of: ahash::HashMap<&'a str, u32>,
+    texts: Vec<&'a str>,
+    keys: Vec<u32>,
+}
+
+impl<'a> TextBuilder<'a> {
+    fn push(&mut self, text: &'a str) {
+        let code = *self.code_of.entry(text).or_insert_with(|| {
+            self.texts.push(text);
+            self.texts.len() as u32 - 1
+        });
+        self.keys.push(code);
+    }
+
+    fn finish(self) -> TextColumn {
+        DictionaryArray::new(
+            UInt32Array::from(self.keys),
+            Arc::new(StringArray::from(self.texts)),
+        )
+    }
+}
+
+/// The text of `column` at `row`.
+fn text_at(column: &TextColumn, row: usize) -> &str {
+    let texts = column
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("text columns are dictionaries over strings");
+    texts.value(column.keys().value(row) as usize)
+}
+
+/// The field `name` of a row's fields (sorted by name); `''` without it.
+fn field_text<'a>(fields: &'a RowFields, name: &str) -> &'a str {
+    match fields.binary_search_by(|(n, _)| (*n).cmp(name)) {
+        Ok(index) => &fields[index].1,
+        Err(_) => "",
+    }
 }
 
 impl Chunk {
     /// `rows` (series, time, value), in order; `None` when there is none.
     fn new(rows: impl Iterator<Item = (&'static Series, i64, f64)>) -> Option<Self> {
-        let mut code_of: HashMap<u32, u32> = HashMap::new();
+        let mut code_of: ahash::HashMap<u32, u32> = ahash::HashMap::default();
         let mut series: Vec<&'static Series> = Vec::new();
         let (mut times, mut values, mut codes) = (Vec::new(), Vec::new(), Vec::new());
         for (row_series, time, value) in rows {
@@ -99,15 +161,93 @@ impl Chunk {
             values.push(value);
             codes.push(code);
         }
+        Self::from_parts(times, values, codes, series, Vec::new(), false)
+    }
+
+    fn from_parts(
+        times: Vec<i64>,
+        values: Vec<f64>,
+        codes: Vec<u32>,
+        series: Vec<&'static Series>,
+        fields: Vec<(&'static str, TextColumn)>,
+        sorted: bool,
+    ) -> Option<Self> {
         let time_bounds_ms = (*times.iter().min()?, *times.iter().max()?);
         Some(Self {
             time: TimestampMillisecondArray::from(times),
             value: Float64Array::from(values),
             codes: UInt32Array::from(codes),
             series,
-            identities: std::sync::OnceLock::new(),
+            fields,
+            sorted,
+            built: Mutex::default(),
             time_bounds_ms,
         })
+    }
+
+    /// `samples`, in order, with their fields; `None` when there is none.
+    fn from_samples(samples: &[&RawSample]) -> Option<Self> {
+        let names: BTreeSet<&'static str> = samples
+            .iter()
+            .flat_map(|s| s.fields.iter().map(|(name, _)| *name))
+            .collect();
+        let mut chunk = Self::new(samples.iter().map(|s| (s.labels, s.timestamp_ms, s.value)))?;
+        chunk.fields = names
+            .into_iter()
+            .map(|name| {
+                let mut column = TextBuilder::default();
+                for sample in samples {
+                    column.push(field_text(&sample.fields, name));
+                }
+                (name, column.finish())
+            })
+            .collect();
+        Some(chunk)
+    }
+
+    /// The chunks' rows as one chunk: in order for chunks without fields;
+    /// with fields, sorted by series (id), then time, ties in order, each
+    /// field's dictionary rebuilt over the rows' values.
+    fn compacted(chunks: &[Arc<Chunk>]) -> Option<Self> {
+        if chunks.iter().all(|chunk| chunk.fields.is_empty()) {
+            return Self::new(chunks.iter().flat_map(|chunk| chunk.rows()));
+        }
+        let mut rows: Vec<(u32, u32)> = chunks
+            .iter()
+            .enumerate()
+            .flat_map(|(c, chunk)| (0..chunk.len() as u32).map(move |r| (c as u32, r)))
+            .collect();
+        let series_of = |&(c, r): &(u32, u32)| {
+            let chunk = &chunks[c as usize];
+            chunk.series[chunk.codes.value(r as usize) as usize]
+        };
+        let time_of = |&(c, r): &(u32, u32)| chunks[c as usize].time.value(r as usize);
+        rows.sort_by_key(|row| (series_of(row).id, time_of(row)));
+        let mut chunk = Self::new(rows.iter().map(|row| {
+            (
+                series_of(row),
+                time_of(row),
+                chunks[row.0 as usize].value.value(row.1 as usize),
+            )
+        }))?;
+        let names: BTreeSet<&'static str> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.fields.iter().map(|(name, _)| *name))
+            .collect();
+        chunk.fields = names
+            .into_iter()
+            .map(|name| {
+                let sources: Vec<Option<&TextColumn>> =
+                    chunks.iter().map(|chunk| chunk.field(name)).collect();
+                let mut column = TextBuilder::default();
+                for &(c, r) in &rows {
+                    column.push(sources[c as usize].map_or("", |f| text_at(f, r as usize)));
+                }
+                (name, column.finish())
+            })
+            .collect();
+        chunk.sorted = true;
+        Some(chunk)
     }
 
     fn rows(&self) -> impl Iterator<Item = (&'static Series, i64, f64)> + '_ {
@@ -123,24 +263,71 @@ impl Chunk {
         self.time.len()
     }
 
-    /// Each series' identity text, by code.
-    fn identities(&self) -> &ArrayRef {
-        self.identities.get_or_init(|| {
-            Arc::new(StringArray::from_iter_values(
-                self.series.iter().map(|s| &*s.identity),
-            ))
-        })
+    fn field(&self, name: &str) -> Option<&TextColumn> {
+        self.fields
+            .iter()
+            .find(|(field, _)| *field == name)
+            .map(|(_, column)| column)
     }
 
     fn bytes(&self) -> usize {
+        let built: usize = self
+            .built
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(
+                |column| match column.as_any().downcast_ref::<TextColumn>() {
+                    // The keys are `codes`, counted once.
+                    Some(dictionary) => dictionary.values().get_array_memory_size(),
+                    None => column.get_array_memory_size(),
+                },
+            )
+            .sum();
         self.time.get_array_memory_size()
             + self.value.get_array_memory_size()
             + self.codes.get_array_memory_size()
             + self
-                .identities
-                .get()
-                .map_or(0, |identities| identities.get_array_memory_size())
+                .fields
+                .iter()
+                .map(|(_, column)| column.get_array_memory_size())
+                .sum::<usize>()
+            + built
             + self.series.len() * std::mem::size_of::<&Series>()
+    }
+
+    /// The rows `rows` (ascending), as a chunk; `None` for none. Fields
+    /// keep their dictionaries.
+    fn take(&self, rows: &[u32]) -> Option<Self> {
+        const DROPPED: u32 = u32::MAX;
+        let mut new_code = vec![DROPPED; self.series.len()];
+        let mut series = Vec::new();
+        let (mut times, mut values, mut codes) = (
+            Vec::with_capacity(rows.len()),
+            Vec::with_capacity(rows.len()),
+            Vec::with_capacity(rows.len()),
+        );
+        for &row in rows {
+            let row = row as usize;
+            let old = self.codes.value(row) as usize;
+            if new_code[old] == DROPPED {
+                new_code[old] = series.len() as u32;
+                series.push(self.series[old]);
+            }
+            codes.push(new_code[old]);
+            times.push(self.time.value(row));
+            values.push(self.value.value(row));
+        }
+        let fields = self
+            .fields
+            .iter()
+            .map(|(name, column)| {
+                let keys = column.keys().values();
+                let taken = UInt32Array::from_iter_values(rows.iter().map(|&r| keys[r as usize]));
+                (*name, DictionaryArray::new(taken, column.values().clone()))
+            })
+            .collect();
+        Self::from_parts(times, values, codes, series, fields, self.sorted)
     }
 
     /// The rows in `(start, end]`; the chunk itself when all are.
@@ -152,7 +339,13 @@ impl Chunk {
         if newest <= start || end < oldest {
             return None;
         }
-        Self::new(self.rows().filter(|(_, t, _)| start < *t && *t <= end)).map(Arc::new)
+        let rows: Vec<u32> = (0..self.len() as u32)
+            .filter(|&r| {
+                let t = self.time.value(r as usize);
+                start < t && t <= end
+            })
+            .collect();
+        self.take(&rows).map(Arc::new)
     }
 
     /// The rows of the series in `partition`, in order: the chunk itself
@@ -163,83 +356,113 @@ impl Chunk {
 
     /// The rows of the series `keep` holds, in order: the chunk itself
     /// when it holds every series, `None` (no row touched) when it holds
-    /// none. `keep` is asked once per series of the chunk, and the rows
-    /// are copied in one pass with no lookup per row: each series' new
-    /// code is found once.
+    /// none. `keep` is asked once per series of the chunk.
     fn select(self: &Arc<Self>, mut keep: impl FnMut(&Series) -> bool) -> Option<Arc<Self>> {
-        const DROPPED: u32 = u32::MAX;
-        let mut new_code = vec![DROPPED; self.series.len()];
-        let mut series = Vec::new();
-        for (code, one) in self.series.iter().enumerate() {
-            if keep(one) {
-                new_code[code] = series.len() as u32;
-                series.push(*one);
+        let kept: Vec<bool> = self.series.iter().map(|series| keep(series)).collect();
+        self.cut(&kept, &[])
+    }
+
+    /// The rows a label selection keeps: of the series it selects by their
+    /// labels (`verdicts`), and, for a restricted label that is a field of
+    /// this chunk, whose field value it allows (the allowed dictionary
+    /// entries found once per chunk; a chunk allowing none is skipped
+    /// without touching its rows).
+    fn select_by(self: &Arc<Self>, verdicts: &SeriesVerdicts) -> Option<Arc<Self>> {
+        let mut allowed_entries: Vec<(usize, Vec<bool>)> = Vec::new();
+        for (label, values) in verdicts.selection.restrictions() {
+            let Some(index) = self
+                .fields
+                .iter()
+                .position(|(name, _)| *name == label.as_str())
+            else {
+                continue;
+            };
+            let texts = self.fields[index]
+                .1
+                .values()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("text columns are dictionaries over strings");
+            let allowed: Vec<bool> = (0..texts.len())
+                .map(|entry| values.contains(texts.value(entry)))
+                .collect();
+            if !allowed.iter().any(|&a| a) {
+                return None;
             }
+            allowed_entries.push((index, allowed));
         }
-        if series.len() == self.series.len() {
-            return Some(self.clone());
-        }
-        if series.is_empty() {
+        let is_field = |label: &str| self.field(label).is_some();
+        let kept: Vec<bool> = self
+            .series
+            .iter()
+            .map(|series| verdicts.keeps(series, is_field))
+            .collect();
+        self.cut(&kept, &allowed_entries)
+    }
+
+    /// The rows of the series `kept` keeps (by code) whose fields hold an
+    /// allowed entry in each of `allowed_entries` (field index, allowed
+    /// dictionary entries): the chunk itself when that is every row.
+    fn cut(
+        self: &Arc<Self>,
+        kept: &[bool],
+        allowed_entries: &[(usize, Vec<bool>)],
+    ) -> Option<Arc<Self>> {
+        if !kept.iter().any(|&k| k) {
             return None;
         }
-        let (mut times, mut values, mut codes) = (Vec::new(), Vec::new(), Vec::new());
-        let rows = self
-            .codes
-            .values()
-            .iter()
-            .zip(self.time.values().iter())
-            .zip(self.value.values().iter());
-        for ((&code, &time), &value) in rows {
-            let code = new_code[code as usize];
-            if code != DROPPED {
-                times.push(time);
-                values.push(value);
-                codes.push(code);
-            }
+        if allowed_entries.is_empty() && kept.iter().all(|&k| k) {
+            return Some(self.clone());
         }
-        let time_bounds_ms = (*times.iter().min()?, *times.iter().max()?);
-        Some(Arc::new(Self {
-            time: TimestampMillisecondArray::from(times),
-            value: Float64Array::from(values),
-            codes: UInt32Array::from(codes),
-            series,
-            identities: std::sync::OnceLock::new(),
-            time_bounds_ms,
-        }))
+        let codes = self.codes.values();
+        let field_keys: Vec<(&[u32], &[bool])> = allowed_entries
+            .iter()
+            .map(|(index, allowed)| (&self.fields[*index].1.keys().values()[..], &allowed[..]))
+            .collect();
+        let rows: Vec<u32> = (0..self.len())
+            .filter(|&r| {
+                kept[codes[r] as usize]
+                    && field_keys
+                        .iter()
+                        .all(|(keys, allowed)| allowed[keys[r] as usize])
+            })
+            .map(|r| r as u32)
+            .collect();
+        if rows.len() == self.len() {
+            return Some(self.clone());
+        }
+        self.take(&rows).map(Arc::new)
     }
 
     fn column(&self, kind: &ColumnKind) -> Result<ArrayRef, Error> {
-        Ok(match kind {
-            ColumnKind::Time => Arc::new(self.time.clone()),
-            ColumnKind::Value => Arc::new(self.value.clone()),
-            ColumnKind::SeriesIdentity => Arc::new(
-                DictionaryArray::try_new(self.codes.clone(), self.identities().clone())
-                    .map_err(|e| Error::Invalid(e.to_string()))?,
-            ),
-            ColumnKind::Label(name) => {
-                // Series sharing a label value share its dictionary entry.
-                let mut code_of_text: HashMap<&str, u32> = HashMap::new();
-                let mut texts: Vec<&str> = Vec::new();
-                let label_code: Vec<u32> = self
-                    .series
+        let label = match kind {
+            ColumnKind::Time => return Ok(Arc::new(self.time.clone())),
+            ColumnKind::Value => return Ok(Arc::new(self.value.clone())),
+            ColumnKind::Label(name) => match self.field(name) {
+                Some(field) => return Ok(Arc::new(field.clone())),
+                None => Some(name),
+            },
+            ColumnKind::SeriesIdentity => None,
+        };
+        let mut built = self.built.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(column) = built.get(kind) {
+            return Ok(column.clone());
+        }
+        // One entry per series: series sharing a value repeat it.
+        let texts: StringArray = match label {
+            Some(name) => StringArray::from_iter_values(
+                self.series
                     .iter()
-                    .map(|series| {
-                        let text = series.get(name).map_or("", String::as_str);
-                        *code_of_text.entry(text).or_insert_with(|| {
-                            texts.push(text);
-                            texts.len() as u32 - 1
-                        })
-                    })
-                    .collect();
-                let keys = UInt32Array::from_iter_values(
-                    self.codes.values().iter().map(|&c| label_code[c as usize]),
-                );
-                Arc::new(
-                    DictionaryArray::try_new(keys, Arc::new(StringArray::from(texts)))
-                        .map_err(|e| Error::Invalid(e.to_string()))?,
-                )
-            }
-        })
+                    .map(|series| series.get(name).map_or("", String::as_str)),
+            ),
+            None => StringArray::from_iter_values(self.series.iter().map(|s| &*s.identity)),
+        };
+        let column: ArrayRef = Arc::new(
+            DictionaryArray::try_new(self.codes.clone(), Arc::new(texts))
+                .map_err(|e| Error::Invalid(e.to_string()))?,
+        );
+        built.insert(kind.clone(), column.clone());
+        Ok(column)
     }
 }
 
@@ -302,7 +525,7 @@ impl RawData {
             let Some(metric) = self.by_metric.get_mut(metric) else {
                 continue;
             };
-            let chunk = Chunk::new(rows.iter().map(|s| (s.labels, s.timestamp_ms, s.value)));
+            let chunk = Chunk::from_samples(&rows);
             metric
                 .panes
                 .entry(pane_end)
@@ -317,8 +540,9 @@ impl RawData {
     pub fn seal_through(&mut self, watermark_ms: i64) {
         for metric in self.by_metric.values_mut() {
             for (_, pane) in metric.panes.range_mut(..=watermark_ms) {
-                if pane.len() > 1 {
-                    let compacted = Chunk::new(pane.iter().flat_map(|chunk| chunk.rows()));
+                let unsorted = |chunk: &Arc<Chunk>| !chunk.fields.is_empty() && !chunk.sorted;
+                if pane.len() > 1 || pane.iter().any(unsorted) {
+                    let compacted = Chunk::compacted(pane);
                     *pane = compacted.map(Arc::new).into_iter().collect();
                 }
             }
@@ -435,14 +659,14 @@ impl RawData {
                 // `reads` and selection.
                 (Some(verdicts), Some(reads)) if is_whole => {
                     reads.get_or_select(stored, request.schema, &verdicts.selection, || {
-                        match stored.select(|series| verdicts.keeps(series)) {
+                        match stored.select_by(verdicts) {
                             None => Ok(None),
                             Some(cut) if Arc::ptr_eq(&cut, stored) => whole(stored).map(Some),
                             Some(cut) => convert(&cut).map(Some),
                         }
                     })?
                 }
-                (Some(verdicts), _) => match chunk.select(|series| verdicts.keeps(series)) {
+                (Some(verdicts), _) => match chunk.select_by(verdicts) {
                     None => None,
                     Some(cut) if Arc::ptr_eq(&cut, stored) => Some(whole(stored)?),
                     Some(cut) => Some(convert(&cut)?),
@@ -473,16 +697,39 @@ impl SeriesVerdicts {
         }
     }
 
-    fn keeps(&self, series: &Series) -> bool {
+    /// Whether `series` holds one of the allowed values of every
+    /// restricted label, a label it lacks passing when `is_field` says the
+    /// chunk holds it as a field (its rows are then judged by value).
+    fn keeps(&self, series: &Series, is_field: impl Fn(&str) -> bool) -> bool {
         let mut by_id = self.by_id.borrow_mut();
         let id = series.id as usize;
         if by_id.len() <= id {
             by_id.resize(id + 1, 0);
         }
         if by_id[id] == 0 {
-            by_id[id] = if self.selection.holds(series) { 1 } else { 2 };
+            let mut lacks = false;
+            let mut holds = true;
+            for (label, values) in self.selection.restrictions() {
+                match series.get(label) {
+                    Some(value) => holds &= values.contains(value),
+                    None => lacks = true,
+                }
+            }
+            by_id[id] = match (holds, lacks) {
+                (false, _) => 2,
+                (true, false) => 1,
+                (true, true) => 3,
+            };
         }
-        by_id[id] == 1
+        match by_id[id] {
+            1 => true,
+            2 => false,
+            _ => self
+                .selection
+                .restrictions()
+                .keys()
+                .all(|label| series.get(label).is_some() || is_field(label)),
+        }
     }
 }
 
@@ -527,7 +774,7 @@ pub(crate) struct PartitionReads {
     partition: SeriesPartition,
     /// By chunk address; each entry holds the chunk, so its address is not
     /// reused while it is kept.
-    chunks: Mutex<HashMap<usize, CutChunk>>,
+    chunks: Mutex<ahash::HashMap<usize, CutChunk>>,
 }
 
 /// A stored chunk and its rows of one part of the series (`None`: none).
@@ -569,10 +816,10 @@ pub struct RawReads {
     conversions: AtomicU64,
 }
 
-type ConvertedChunks = HashMap<(usize, usize), (Arc<Chunk>, SchemaRef, Batch)>;
+type ConvertedChunks = ahash::HashMap<(usize, usize), (Arc<Chunk>, SchemaRef, Batch)>;
 
 type SelectedChunks =
-    HashMap<(usize, usize, Arc<LabelSelection>), (Arc<Chunk>, SchemaRef, Option<Batch>)>;
+    ahash::HashMap<(usize, usize, Arc<LabelSelection>), (Arc<Chunk>, SchemaRef, Option<Batch>)>;
 
 impl Default for RawReads {
     fn default() -> Self {
@@ -650,13 +897,14 @@ pub(crate) fn stored_series(source: &Source) -> &str {
 }
 
 /// What one column of a time series table holds.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ColumnKind {
     Time,
     Value,
     /// The canonical JSON of every label, `__name__` included.
     SeriesIdentity,
-    /// One label's value, empty when the series lacks it.
+    /// One label's value, empty when the series lacks it; a keyed
+    /// table's field when the chunk holds one of that name.
     Label(String),
 }
 
@@ -1897,6 +2145,7 @@ mod tests {
                     labels: series,
                     timestamp_ms: t + index as i64,
                     value: (t / 100 + index as i64) as f64,
+                    fields: Box::default(),
                 });
             }
         }
@@ -1904,6 +2153,7 @@ mod tests {
             labels: series[0],
             timestamp_ms: 4_242,
             value: -1.0,
+            fields: Box::default(),
         }]);
         requests
     }
@@ -2100,6 +2350,7 @@ mod tests {
             labels,
             timestamp_ms,
             value: 1.0,
+            fields: Box::default(),
         };
         let mut raw = RawData::for_metrics(&["m_store_test".to_string()], 5_000);
         // Pane 5 000: both series; pane 10 000: `b` only, in two chunks.
@@ -2185,6 +2436,380 @@ mod tests {
                 "partition {index}"
             );
         }
+    }
+
+    // --- Tables stored by series key (`crate::table_layout`) ---
+
+    const TABLE: &str = "t_store_rows";
+
+    /// `(ts, job, instance, value)`: a table read.
+    fn table_schema() -> Arc<Schema> {
+        Arc::new(Schema::with_time_index(
+            vec![
+                Field::plain("ts", DataType::Timestamp, false),
+                Field::plain("job", DataType::Utf8, false),
+                Field::plain("instance", DataType::Utf8, false),
+                Field::plain("value", DataType::Float64, false),
+            ],
+            0,
+            vec![],
+        ))
+    }
+
+    /// One table row: job, instance, time, value.
+    type TableRow = (&'static str, String, i64, f64);
+
+    /// Rows of [`TABLE`] every 300 ms over 30 s, in requests of 2 s: job
+    /// `a` with instances i0..i2 and job `b` with i3, i4, plus i5 (job b)
+    /// from 20 s on only; rows of one request interleave jobs, and times
+    /// repeat across jobs.
+    fn table_rows() -> Vec<Vec<TableRow>> {
+        let mut requests: Vec<Vec<TableRow>> = Vec::new();
+        for t in (0..30_000).step_by(300) {
+            if t % 2_000 < 300 {
+                requests.push(Vec::new());
+            }
+            for i in 0..6 {
+                if i == 5 && t < 20_000 {
+                    continue;
+                }
+                let job = if i < 3 { "a" } else { "b" };
+                requests.last_mut().unwrap().push((
+                    job,
+                    format!("i{i}"),
+                    t + (5 - i) * 7,
+                    (t / 300 * 10 + i) as f64,
+                ));
+            }
+        }
+        requests
+    }
+
+    /// `rows` as samples of the label layout: each `(job, instance)` its
+    /// own series.
+    fn label_layout(rows: &[TableRow]) -> Vec<RawSample> {
+        rows.iter()
+            .map(|(job, instance, t, v)| RawSample {
+                labels: intern_pairs(&[
+                    ("__name__", TABLE),
+                    ("instance", instance.as_str()),
+                    ("job", *job),
+                ]),
+                timestamp_ms: *t,
+                value: *v,
+                fields: Box::default(),
+            })
+            .collect()
+    }
+
+    /// `rows` as samples of the table keyed by `job`: one series per job,
+    /// `instance` a field.
+    fn keyed_layout(rows: &[TableRow]) -> Vec<RawSample> {
+        rows.iter()
+            .map(|(job, instance, t, v)| RawSample {
+                labels: intern_pairs(&[("__name__", TABLE), ("job", *job)]),
+                timestamp_ms: *t,
+                value: *v,
+                fields: Box::new([("instance", instance.clone().into_boxed_str())]),
+            })
+            .collect()
+    }
+
+    /// The table's rows in `range`, as a read of [`table_schema`] returns
+    /// them.
+    fn table_read(rows: &[TableRow], range: Option<(i64, i64)>) -> Vec<Vec<Value>> {
+        rows.iter()
+            .filter(|(_, _, t, _)| range.is_none_or(|(start, end)| start < *t && *t <= end))
+            .map(|(job, instance, t, v)| {
+                vec![
+                    Value::Timestamp(*t),
+                    Value::Utf8((*job).into()),
+                    Value::Utf8(instance.as_str().into()),
+                    Value::Float64(*v),
+                ]
+            })
+            .collect()
+    }
+
+    fn table_data(requests: &[Vec<RawSample>]) -> RawData {
+        let mut raw = RawData::for_metrics(&[TABLE.to_string()], 5_000);
+        for request in requests {
+            raw.append(request);
+        }
+        raw
+    }
+
+    /// A read of [`TABLE`] with `predicates`: its batches and rows in the
+    /// time range.
+    fn table_read_with(
+        raw: &RawData,
+        range: Option<(i64, i64)>,
+        predicates: &[ScalarExpr<()>],
+        reads: Option<&RawReads>,
+    ) -> (Vec<Batch>, u64) {
+        let schema = table_schema();
+        let request = RawDataRequest {
+            time_range_ms: range,
+            schema: &schema,
+            predicates,
+        };
+        let read = raw.read(TABLE, &request, reads, None).unwrap();
+        (read.batches, read.rows_in_time_range)
+    }
+
+    fn rows_of(batches: &[Batch]) -> Vec<Vec<Value>> {
+        batches.iter().flat_map(Batch::to_rows).collect()
+    }
+
+    /// `column = 'v'` (`in_list`: `column IN (..)`) on [`table_schema`].
+    fn text_is(column: usize, values: &[&str]) -> ScalarExpr<()> {
+        let literal = |v: &str| ScalarExpr::Literal(ScalarValue::Utf8(v.into()));
+        match values {
+            [one] => ScalarExpr::Compare {
+                left: Box::new(ScalarExpr::Column(column)),
+                op: CompareOpKind::Eq,
+                right: Box::new(literal(one)),
+                semantics: ExprSemantics::Sql,
+            },
+            many => ScalarExpr::InList {
+                expr: Box::new(ScalarExpr::Column(column)),
+                list: many.iter().map(|v| literal(v)).collect(),
+                negated: false,
+            },
+        }
+    }
+
+    /// A table keyed by `job` reads the same rows as the label layout
+    /// (each `(job, instance)` its own series), for ranges in one pane,
+    /// across panes and unbounded, before and after compaction, with and
+    /// without shared conversions: a field column reads each row's own
+    /// value.
+    #[test]
+    fn keyed_table_reads_the_label_layout_rows() {
+        let requests = table_rows();
+        let rows: Vec<TableRow> = requests.iter().flatten().cloned().collect();
+        let mut labels = table_data(&requests.iter().map(|r| label_layout(r)).collect::<Vec<_>>());
+        let mut keyed = table_data(&requests.iter().map(|r| keyed_layout(r)).collect::<Vec<_>>());
+        let ranges = [
+            None,
+            Some((5_000, 10_000)),
+            Some((4_000, 4_242)),
+            Some((2_100, 27_001)),
+        ];
+        for sealed in [false, true] {
+            if sealed {
+                labels.seal_through(20_000);
+                keyed.seal_through(20_000);
+            }
+            let shared = RawReads::default();
+            for range in ranges {
+                for reads in [None, Some(&shared), Some(&shared)] {
+                    let what = format!(
+                        "range {range:?}, sealed {sealed}, shared {}",
+                        reads.is_some()
+                    );
+                    let expected = sorted(table_read(&rows, range));
+                    let (batches, _) = table_read_with(&labels, range, &[], reads);
+                    assert_eq!(sorted(rows_of(&batches)), expected, "label layout, {what}");
+                    let (batches, _) = table_read_with(&keyed, range, &[], reads);
+                    assert_eq!(sorted(rows_of(&batches)), expected, "keyed, {what}");
+                }
+            }
+        }
+    }
+
+    /// A sealed pane of a keyed table holds each series' rows together, in
+    /// time order (ties in arrival order): the pane's batch lists each job
+    /// in one run, its times ascending.
+    #[test]
+    fn sealed_keyed_panes_hold_each_series_rows_together_in_time_order() {
+        let requests = table_rows();
+        let mut keyed = table_data(&requests.iter().map(|r| keyed_layout(r)).collect::<Vec<_>>());
+        keyed.seal_through(30_000);
+        for pane_end in [5_000, 10_000, 30_000] {
+            let (batches, _) =
+                table_read_with(&keyed, Some((pane_end - 5_000, pane_end)), &[], None);
+            assert_eq!(batches.len(), 1, "pane {pane_end}: one chunk");
+            // (job, time) of each row, in batch order.
+            let rows: Vec<(String, i64)> = rows_of(&batches)
+                .into_iter()
+                .map(|row| match (&row[1], &row[0]) {
+                    (Value::Utf8(job), Value::Timestamp(t)) => (job.to_string(), *t),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            for pair in rows.windows(2) {
+                if pair[0].0 == pair[1].0 {
+                    assert!(
+                        pair[0].1 <= pair[1].1,
+                        "pane {pane_end}: time order in {pair:?}"
+                    );
+                }
+            }
+            let mut runs: Vec<&str> = Vec::new();
+            for (job, _) in &rows {
+                if runs.last() != Some(&job.as_str()) {
+                    runs.push(job);
+                }
+            }
+            assert_eq!(runs.len(), 2, "pane {pane_end}: one run per job: {runs:?}");
+        }
+    }
+
+    /// In a keyed chunk's batch, a key column's dictionary has one entry per
+    /// series of the chunk (its keys are the rows' series codes), and a
+    /// field column's dictionary one entry per distinct value.
+    #[test]
+    fn key_columns_have_an_entry_per_series_and_fields_per_value() {
+        let requests = table_rows();
+        let mut keyed = table_data(&requests.iter().map(|r| keyed_layout(r)).collect::<Vec<_>>());
+        keyed.seal_through(30_000);
+        let dictionary_len = |batch: &Batch, column: usize| {
+            batch
+                .column(column)
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt32Type>>()
+                .expect("text columns are dictionaries")
+                .values()
+                .len()
+        };
+        for (pane_end, instances) in [(5_000, 5), (30_000, 6)] {
+            let (batches, _) =
+                table_read_with(&keyed, Some((pane_end - 5_000, pane_end)), &[], None);
+            assert_eq!(dictionary_len(&batches[0], 1), 2, "pane {pane_end}: job");
+            assert_eq!(
+                dictionary_len(&batches[0], 2),
+                instances,
+                "pane {pane_end}: instance"
+            );
+        }
+    }
+
+    /// A sealed chunk's columns are built once and shared by every later
+    /// read, whatever run makes it (no shared conversions between them):
+    /// the second read's columns are the first's arrays.
+    #[test]
+    fn sealed_chunk_columns_are_built_once_across_runs() {
+        let requests = table_rows();
+        for keyed_rows in [false, true] {
+            let samples: Vec<Vec<RawSample>> = requests
+                .iter()
+                .map(|r| {
+                    if keyed_rows {
+                        keyed_layout(r)
+                    } else {
+                        label_layout(r)
+                    }
+                })
+                .collect();
+            let mut raw = table_data(&samples);
+            raw.seal_through(30_000);
+            let range = Some((5_000, 10_000));
+            let (first, _) = table_read_with(&raw, range, &[], None);
+            let (second, _) = table_read_with(&raw, range, &[], Some(&RawReads::default()));
+            for column in 0..4 {
+                let buffer = |batches: &[Batch]| {
+                    batches[0].column(column).to_data().buffers()[0].as_ptr() as usize
+                };
+                assert_eq!(
+                    buffer(&first),
+                    buffer(&second),
+                    "keyed {keyed_rows}, column {column}: built again"
+                );
+            }
+        }
+    }
+
+    /// The columns a read builds count in the raw data's bytes; a pane
+    /// compacted after a read reads its new rows (no column of a replaced
+    /// chunk is served), and eviction frees the cached columns with their
+    /// chunks.
+    #[test]
+    fn cached_columns_are_counted_and_follow_compaction_and_eviction() {
+        let requests = table_rows();
+        let rows: Vec<TableRow> = requests.iter().flatten().cloned().collect();
+        let (early, late) = requests.split_at(requests.len() / 2);
+        let mut keyed = table_data(&early.iter().map(|r| keyed_layout(r)).collect::<Vec<_>>());
+        keyed.seal_through(10_000);
+        let before = keyed.bytes();
+        table_read_with(&keyed, None, &[], None);
+        assert!(
+            keyed.bytes() > before,
+            "built columns are counted: {before} -> {}",
+            keyed.bytes()
+        );
+        for request in late {
+            keyed.append(&keyed_layout(request));
+        }
+        table_read_with(&keyed, None, &[], None);
+        keyed.seal_through(30_000);
+        let (batches, _) = table_read_with(&keyed, None, &[], None);
+        assert_eq!(sorted(rows_of(&batches)), sorted(table_read(&rows, None)));
+        keyed.evict_through(TABLE, 30_000);
+        assert_eq!(keyed.bytes(), 0);
+    }
+
+    /// Pushdown on a key column selects series: `job = 'a'` returns job
+    /// a's rows only (with their own instances), the rows in the time range
+    /// counting every job's; a pane without job a's series yields no batch.
+    #[test]
+    fn pushdown_on_a_key_column_selects_series() {
+        let requests = table_rows();
+        let rows: Vec<TableRow> = requests.iter().flatten().cloned().collect();
+        let job_a: Vec<TableRow> = rows.iter().filter(|r| r.0 == "a").cloned().collect();
+        let mut keyed = table_data(&requests.iter().map(|r| keyed_layout(r)).collect::<Vec<_>>());
+        for sealed in [false, true] {
+            if sealed {
+                keyed.seal_through(20_000);
+            }
+            for range in [None, Some((2_100, 27_001))] {
+                let (batches, in_range) =
+                    table_read_with(&keyed, range, &[text_is(1, &["a"])], None);
+                assert_eq!(
+                    sorted(rows_of(&batches)),
+                    sorted(table_read(&job_a, range)),
+                    "sealed {sealed}, {range:?}"
+                );
+                assert_eq!(in_range as usize, table_read(&rows, range).len());
+            }
+        }
+        let mut only_b = table_data(&[keyed_layout(&[("b", "i3".into(), 1_000, 1.0)])]);
+        only_b.seal_through(5_000);
+        let (batches, in_range) = table_read_with(&only_b, None, &[text_is(1, &["a"])], None);
+        assert_eq!((batches.len(), in_range), (0, 1));
+    }
+
+    /// Pushdown on a field column: a chunk whose dictionary holds none of
+    /// the values yields no batch, and a chunk holding one returns only the
+    /// rows with those values (the executor's filter would keep no other);
+    /// it composes with a key column's selection.
+    #[test]
+    fn pushdown_on_a_field_column_skips_chunks_and_rows_without_the_values() {
+        let requests = table_rows();
+        let rows: Vec<TableRow> = requests.iter().flatten().cloned().collect();
+        let mut keyed = table_data(&requests.iter().map(|r| keyed_layout(r)).collect::<Vec<_>>());
+        keyed.seal_through(30_000);
+        // i5 appears from 20 s on only: panes 25 000 and 30 000.
+        let i5: Vec<TableRow> = rows.iter().filter(|r| r.1 == "i5").cloned().collect();
+        let (batches, in_range) = table_read_with(&keyed, None, &[text_is(2, &["i5"])], None);
+        assert_eq!(sorted(rows_of(&batches)), sorted(table_read(&i5, None)));
+        assert_eq!(batches.len(), 2, "only the chunks holding i5");
+        assert_eq!(in_range as usize, rows.len());
+        // Field and key restrictions together.
+        let selected: Vec<TableRow> = rows
+            .iter()
+            .filter(|r| r.0 == "a" && (r.1 == "i1" || r.1 == "i4"))
+            .cloned()
+            .collect();
+        let predicates = [text_is(1, &["a"]), text_is(2, &["i1", "i4"])];
+        let (batches, _) = table_read_with(&keyed, None, &predicates, Some(&RawReads::default()));
+        assert_eq!(
+            sorted(rows_of(&batches)),
+            sorted(table_read(&selected, None))
+        );
+        // A value no chunk holds: nothing read.
+        let (batches, _) = table_read_with(&keyed, None, &[text_is(2, &["i9"])], None);
+        assert!(batches.is_empty());
     }
 
     /// Eviction drops the panes ending at or before the cutoff, keeps the

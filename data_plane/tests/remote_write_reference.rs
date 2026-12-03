@@ -108,6 +108,7 @@ mod reference {
                 labels,
                 timestamp_ms,
                 value,
+                fields: Box::default(),
             });
         }
         Ok(())
