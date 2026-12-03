@@ -8,17 +8,17 @@
 //! whose binding is empty, and records each query's latency, each latency
 //! group's latency, the bindings issued and the answers.
 //!
-//! The schedule type here mirrors the planner's `intent_rounds` output
-//! (the SIL planner <-> data plane contract); it is the one place to adapt
-//! when the planner's final JSON schema lands. No planning happens here: each
+//! The planner's intent output ([`IntentPlan`], the SIL contract's final
+//! schema v1) is read into the loop's [`IntentSchedule`]
+//! ([`IntentSchedule::from_intent_plan`]). No planning happens here: each
 //! query is answered by the installed plan, as an HTTP query is.
 //!
 //! How a bound value reaches the plan is the binding step
-//! ([`BindMode`]): today the downstream query is planned grouped by the
-//! bound column and its answer is filtered by the binding
-//! ([`BindMode::FilterGroupedResult`]); filling a parameter slot of the plan
-//! per round ([`BindMode::ParameterSlot`]) waits for the planner to emit
-//! such slots.
+//! ([`BindMode`]): today the downstream query's answer, grouped by the
+//! bound column, is filtered by the binding
+//! ([`BindMode::FilterGroupedResult`]); substituting the bound values for
+//! the plan's placeholders each round ([`BindMode::ParameterSlot`]) is the
+//! follow-up.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -115,9 +115,10 @@ pub enum BindMode {
     /// and keep the answer rows whose bound columns hold a bound value.
     /// Needs no planner or executor change.
     FilterGroupedResult,
-    /// Fill the plan's parameter slot (an `IN` list on a query-time filter
-    /// node) with the bound values each round. Follow-up: waits for the
-    /// planner to emit parameter slots and the executor to accept values.
+    /// Substitute the bound values for the slot's placeholders in a copy of
+    /// the plan (`col IN (placeholders)` in the slot's query-time nodes) and
+    /// compile and run the query's root each round. Follow-up: the engine
+    /// compiles each run once, at install time.
     ParameterSlot,
 }
 

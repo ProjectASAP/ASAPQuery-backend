@@ -21,7 +21,7 @@ static malloc_conf: &[u8] =
     b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:8\0";
 use data_plane::engine::{EngineOptions, PrecomputeMode};
 use data_plane::ingestion::IngestionOptions;
-use data_plane::intent::{BindMode, IntentLoop};
+use data_plane::intent::{BindMode, IntentLoop, IntentPlan, IntentSchedule};
 use data_plane::persist::ViewRead;
 use data_plane::{router, DataPlane, DEFAULT_FORWARD_TIMEOUT};
 
@@ -171,10 +171,14 @@ struct Args {
     /// `pread`.
     #[arg(long, value_enum, default_value_t = ViewRead::Mmap)]
     view_read: ViewRead,
-    /// An intent's planned rounds (`data_plane::intent::IntentSchedule`
-    /// JSON) to run against the installed plan, beside serving as usual.
-    #[arg(long, requires = "intent_first_evaluation_ms")]
+    /// The planner's intent output (`IntentPlan` JSON): its intent
+    /// `--intent-name` is run round by round against the installed plan,
+    /// beside serving as usual. `--plan` must install its `plan`.
+    #[arg(long, requires_all = ["intent_first_evaluation_ms", "intent_name"])]
     intent: Option<PathBuf>,
+    /// Which of the output's intents to run.
+    #[arg(long)]
+    intent_name: Option<String>,
     /// Where each intent round is written, one JSON line per round: per
     /// query its status, latency, bindings and answer; per latency group
     /// its span.
@@ -263,7 +267,12 @@ async fn main() -> anyhow::Result<()> {
     };
     tracing::info!(queries = state.queries.len(), "installed plan");
     if let Some(path) = &args.intent {
-        let schedule = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+        let intent_plan: IntentPlan = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+        let name = args
+            .intent_name
+            .as_deref()
+            .expect("clap requires it with --intent");
+        let schedule = IntentSchedule::from_intent_plan(&intent_plan, name)?;
         let intent = IntentLoop::new(
             schedule,
             args.intent_bind_mode,
