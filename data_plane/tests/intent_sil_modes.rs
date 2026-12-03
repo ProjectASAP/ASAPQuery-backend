@@ -167,12 +167,18 @@ async fn planned(mode: IntentPlanningMode) -> IntentPlan {
 
 /// The planner's plan of the SIL program `text` in `mode`.
 async fn planned_text(text: &str, mode: IntentPlanningMode) -> IntentPlan {
-    let catalog = SqlCatalog::new().with_table("flows", table_schema());
+    planned_on("flows", text, mode).await
+}
+
+/// The planner's plan of `text` with its table `flows` named `table`.
+async fn planned_on(table: &str, text: &str, mode: IntentPlanningMode) -> IntentPlan {
+    let text = text.replace("FROM flows", &format!("FROM {table}"));
+    let catalog = SqlCatalog::new().with_table(table, table_schema());
     // Declared at production scale, so that keeping state pays off.
     let data = serde_json::from_value(serde_json::json!({
         "arrival": {"ingesting": {"rows_per_second": 100_000.0}},
         "sources": {
-            "flows": {"distinct_values_per_label": {"host": 300, "user": 1000}, "rows_held": 1_000_000_000u64},
+            table: {"distinct_values_per_label": {"host": 300, "user": 1000}, "rows_held": 1_000_000_000u64},
         },
     }))
     .unwrap();
@@ -180,7 +186,7 @@ async fn planned_text(text: &str, mode: IntentPlanningMode) -> IntentPlan {
     let models = PlanningModels::builtin()
         .with_deployment_capabilities(&inputs.deployment_capabilities)
         .with_cost_inputs(&inputs.cost_inputs);
-    let intents = asap_frontend_sil::parse_intents(text).unwrap();
+    let intents = asap_frontend_sil::parse_intents(&text).unwrap();
     let options = IntentPlanningOptions {
         mode,
         ..IntentPlanningOptions::default()
@@ -204,14 +210,30 @@ async fn install_with(
     tables: &BTreeMap<&str, Vec<Row>>,
     label_pushdown: bool,
 ) -> Arc<DataPlane> {
+    install_options(
+        plan,
+        tables,
+        EngineOptions {
+            label_pushdown,
+            ..EngineOptions::default()
+        },
+    )
+    .await
+}
+
+/// [`install`] with `options` (never forwarding).
+async fn install_options(
+    plan: &IntentPlan,
+    tables: &BTreeMap<&str, Vec<Row>>,
+    options: EngineOptions,
+) -> Arc<DataPlane> {
     let state = Arc::new(
         DataPlane::with_options(
             serde_json::to_string(&plan.plan).unwrap(),
             "http://127.0.0.1:1".into(),
             EngineOptions {
                 no_forward: true,
-                label_pushdown,
-                ..EngineOptions::default()
+                ..options
             },
         )
         .unwrap(),
@@ -476,5 +498,116 @@ async fn label_pushdown_reads_the_bound_series_only_and_answers_the_same() {
             answers_by_pushdown[0], answers_by_pushdown[1],
             "{mode:?}: answers with and without pushdown"
         );
+    }
+}
+
+/// Two rounds' answers of the plan installed on `state` and q2's answer
+/// bound to `h0`, each sorted, and the raw rows q2's bound call read:
+/// (in its time ranges, returned).
+async fn rounds_and_bound_q2(
+    plan: &IntentPlan,
+    state: &DataPlane,
+) -> (Vec<(i64, String, Vec<String>)>, (u64, u64)) {
+    let schedule = IntentSchedule::per_clock_from_intent_plan(plan, "triage")
+        .unwrap()
+        .remove(0);
+    let q2_text = schedule.queries[1].query.clone();
+    let q2_slot = schedule.queries[1].bind_slots[0].clone();
+    let intent =
+        IntentLoop::new(schedule, BindMode::ParameterSlot, Duration::from_secs(30)).unwrap();
+    let mut answers = Vec::new();
+    for time_ms in [EVALUATION_MS - 10_000, EVALUATION_MS] {
+        let round = intent.run_round(&state.engine, 0, time_ms).await;
+        for id in ["q1", "q2", "q3"] {
+            let mut rows = rows_of(&round, id)
+                .into_iter()
+                .map(|(labels, value)| format!("{labels:?} {value:?}"))
+                .collect::<Vec<_>>();
+            rows.sort();
+            answers.push((time_ms, id.to_string(), rows));
+        }
+    }
+    let (in_range_before, returned_before) = raw_read_rows(state);
+    let slot = SlotBinding {
+        position: SlotPosition::InList,
+        placeholders: q2_slot.placeholder_values.clone(),
+        values: BTreeSet::from(["h0".to_string()]),
+    };
+    let answer = state
+        .engine
+        .answer_bound(&q2_text, EVALUATION_MS, &[slot])
+        .await
+        .unwrap();
+    let mut rows: Vec<String> = answer
+        .iter()
+        .map(|s| format!("{:?} {:?}", s.labels, s.value))
+        .collect();
+    rows.sort();
+    answers.push((EVALUATION_MS, "q2 bound to h0".into(), rows));
+    let (in_range_after, returned_after) = raw_read_rows(state);
+    (
+        answers,
+        (
+            in_range_after - in_range_before,
+            returned_after - returned_before,
+        ),
+    )
+}
+
+/// A table stored by series key answers every query as the label layout
+/// does (each `(host, user)` its own series), in each planning mode and
+/// for keys the queries group or filter by (`host`), both columns (q1's
+/// `host` dictionary then repeats values across series), or neither of
+/// the filtered column (`user`: `host` is a field). It interns one series
+/// per key value (4 hosts, 12 pairs, 3 users, against 12 label sets), and
+/// q2 bound to one host of four still reads a quarter of the rows in its
+/// time range, by series (key `host`) or by the field's values (key
+/// `user`).
+#[tokio::test(flavor = "multi_thread")]
+async fn keyed_table_answers_equal_the_label_layout_and_exact() {
+    let rows = tables().remove("flows").unwrap();
+    for mode in [
+        IntentPlanningMode::QueryAtATime,
+        IntentPlanningMode::IntentOnDemandHoles,
+        IntentPlanningMode::IntentFull,
+    ] {
+        let plan = planned(mode).await;
+        let state = install(&plan, &tables()).await;
+        let (expected, _) = rounds_and_bound_q2(&plan, &state).await;
+        state.engine.stop();
+        // The label layout's answers are exact (q1's top two hosts are h1, h3).
+        assert_eq!(expected[0].2.len(), 2, "{mode:?}: {:?}", expected[0]);
+        assert!(expected[0].2[0].contains("h1") && expected[0].2[1].contains("h3"));
+        for (key, series) in [
+            (vec!["host"], 4),
+            (vec!["host", "user"], 12),
+            (vec!["user"], 3),
+        ] {
+            let table = format!("flows_by_{}_{mode:?}", key.join("_")).to_lowercase();
+            let what = format!("{mode:?}, key {key:?}");
+            let plan = planned_on(&table, INTENT, mode).await;
+            let layouts = serde_json::json!({ &table: {"series_key": key} }).to_string();
+            let tables = BTreeMap::from([(table.as_str(), rows.clone())]);
+            let state = install_options(
+                &plan,
+                &tables,
+                EngineOptions {
+                    table_layouts: data_plane::table_layout::TableLayouts::from_json(&layouts)
+                        .unwrap(),
+                    ..EngineOptions::default()
+                },
+            )
+            .await;
+            let (answers, (in_range, returned)) = rounds_and_bound_q2(&plan, &state).await;
+            assert_eq!(answers, expected, "{what}: answers");
+            assert_eq!(
+                data_plane::series_ids::interned_count_of(&table),
+                series,
+                "{what}: series interned"
+            );
+            assert!(in_range > 0, "{what}: q2 read no raw rows");
+            assert_eq!(returned * 4, in_range, "{what}: rows returned");
+            state.engine.stop();
+        }
     }
 }

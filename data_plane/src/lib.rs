@@ -32,6 +32,7 @@ pub mod segment;
 pub mod series_ids;
 mod state_codec;
 pub mod store;
+pub mod table_layout;
 pub mod window_cache;
 
 use std::sync::atomic::Ordering;
@@ -95,13 +96,21 @@ impl DataPlane {
         options: EngineOptions,
     ) -> anyhow::Result<Self> {
         let no_forward = options.no_forward;
+        let table_layouts = options.table_layouts.clone();
+        // Push pipelines fold samples without their fields.
+        if options.precompute_mode == engine::PrecomputeMode::Push && !table_layouts.is_empty() {
+            anyhow::bail!("--table-layouts is not supported with push precompute mode");
+        }
         let (engine, queries) = EngineHandle::spawn(plan_json, options)?;
         Ok(Self {
             no_forward,
             queries,
             engine,
             prometheus_url: prometheus_url.trim_end_matches('/').to_string(),
-            limits: remote_write::Limits::default(),
+            limits: remote_write::Limits {
+                table_layouts: std::sync::Arc::new(table_layouts),
+                ..remote_write::Limits::default()
+            },
             client: forward_client(DEFAULT_FORWARD_TIMEOUT),
             raw_forward: None,
         })

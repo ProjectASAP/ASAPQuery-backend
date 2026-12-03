@@ -59,6 +59,11 @@ impl LabelSelection {
         (!values_by_label.is_empty()).then_some(Self { values_by_label })
     }
 
+    /// The values each restricted label may take.
+    pub fn restrictions(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.values_by_label
+    }
+
     /// Whether `series` holds one of the values of every restricted label.
     pub fn holds(&self, series: &Series) -> bool {
         self.values_by_label.iter().all(|(label, values)| {

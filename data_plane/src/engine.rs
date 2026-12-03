@@ -136,6 +136,10 @@ pub struct EngineOptions {
     /// select ([`crate::label_selection`]); `false` reads every series in
     /// the time range (for comparison). The answers are the same.
     pub label_pushdown: bool,
+    /// The series key of each SQL table that declares one
+    /// (`--table-layouts`, [`crate::table_layout`]); other tables and
+    /// metrics keep one series per label set.
+    pub table_layouts: crate::table_layout::TableLayouts,
     /// How long a query-time result is kept after its evaluation time,
     /// counted back from the newest evaluation time computed.
     pub query_time_results_retention_ms: u64,
@@ -220,6 +224,7 @@ impl Default for EngineOptions {
             query_threads: std::thread::available_parallelism().map_or(1, usize::from),
             share_one_evaluation_results: true,
             label_pushdown: true,
+            table_layouts: Default::default(),
             query_time_results_retention_ms: 60_000,
             query_time_results_max_bytes: 1 << 30,
             result_cache: true,
@@ -2741,6 +2746,7 @@ mod tests {
             labels: series,
             timestamp_ms: 15_000,
             value: 1.0,
+            fields: Box::default(),
         };
         let routed = ingestion.routing().route(vec![sample], 25_000);
         assert_eq!(routed.accepted.len(), 1, "{:?}", routed.stats);

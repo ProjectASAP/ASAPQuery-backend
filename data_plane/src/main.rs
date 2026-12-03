@@ -132,6 +132,11 @@ struct Args {
     /// label predicates (for comparison; the answers are the same).
     #[arg(long)]
     no_label_pushdown: bool,
+    /// A JSON file naming each SQL table's series key columns
+    /// (`{"packets": {"series_key": ["src_p16"]}}`): a table's other columns
+    /// are stored as columns of its series' rows, not as labels.
+    #[arg(long)]
+    table_layouts: Option<std::path::PathBuf>,
     /// How long a query-time result is kept behind the watermark.
     #[arg(long, default_value_t = EngineOptions::default().query_time_results_retention_ms)]
     query_time_results_retention_ms: u64,
@@ -241,6 +246,12 @@ async fn main() -> anyhow::Result<()> {
                 query_threads: args.query_threads,
                 share_one_evaluation_results: !args.no_shared_results,
                 label_pushdown: !args.no_label_pushdown,
+                table_layouts: match &args.table_layouts {
+                    Some(path) => data_plane::table_layout::TableLayouts::from_json(
+                        &std::fs::read_to_string(path)?,
+                    )?,
+                    None => Default::default(),
+                },
                 query_time_results_retention_ms: args.query_time_results_retention_ms,
                 query_time_results_max_bytes: args.query_time_results_max_bytes,
                 result_cache: !args.no_result_cache,
