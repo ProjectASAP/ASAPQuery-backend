@@ -44,6 +44,7 @@ use crate::ingestion::{
 };
 use crate::metrics::{Gauges, Metrics, PushMetrics, Timer};
 use crate::persist::{plan_hash, ViewFiles, ViewRead};
+use crate::placeholders::SlotBinding;
 use crate::push::{Partial, PushGroup, PushShard};
 use crate::query::{QueryEngine, Snapshot, Unanswered};
 use crate::result_cache::{Answer, ResultCache};
@@ -709,11 +710,23 @@ impl EngineHandle {
     pub async fn evaluate(&self, query: String, time_ms: i64) -> Result<Answer, Unanswered> {
         let started = std::time::Instant::now();
         let metrics = self.shared.metrics.query(&query);
-        let answer = self.run_on_worker(query, time_ms, None).await;
+        let answer = self.run_on_worker(query, time_ms, None, None).await;
         if let Some(metrics) = metrics {
             metrics.latency.observe(started.elapsed().as_secs_f64());
         }
         answer
+    }
+
+    /// Answers an intent's planned `query` at `time_ms` on a query worker
+    /// with its holes bound to `slots`' values
+    /// ([`QueryEngine::evaluate_bound`]); never from the result cache.
+    pub async fn evaluate_bound(
+        &self,
+        query: String,
+        time_ms: i64,
+        slots: Vec<SlotBinding>,
+    ) -> Result<Answer, Unanswered> {
+        self.run_on_worker(query, time_ms, None, Some(slots)).await
     }
 
     /// Evaluates one step of a range query over `snapshot`, which every
@@ -727,7 +740,8 @@ impl EngineHandle {
         time_ms: i64,
         snapshot: Arc<Snapshot>,
     ) -> Result<Answer, Unanswered> {
-        self.run_on_worker(query, time_ms, Some(snapshot)).await
+        self.run_on_worker(query, time_ms, Some(snapshot), None)
+            .await
     }
 
     /// The newest published store, for the steps of one range request.
@@ -746,6 +760,7 @@ impl EngineHandle {
         query: String,
         time_ms: i64,
         range_step: Option<Arc<Snapshot>>,
+        bound: Option<Vec<SlotBinding>>,
     ) -> Result<Answer, Unanswered> {
         let stopped = || Unanswered::Execution("the query workers have stopped".into());
         let (reply, answer) = oneshot::channel();
@@ -754,6 +769,7 @@ impl EngineHandle {
                 query,
                 time_ms,
                 range_step,
+                bound,
                 reply,
             })
             .map_err(|_| stopped())?;
@@ -910,6 +926,9 @@ struct QueryJob {
     time_ms: i64,
     /// One step of a range query, and the snapshot every step reads.
     range_step: Option<Arc<Snapshot>>,
+    /// An intent query's holes bound to these values
+    /// ([`QueryEngine::evaluate_bound`]); `None`: as planned.
+    bound: Option<Vec<SlotBinding>>,
     reply: Reply<Answer>,
 }
 
@@ -960,7 +979,12 @@ fn spawn_query_workers(
                         Some(snapshot) => snapshot.clone(),
                         None => Arc::new(query.snapshot(&shared.published)),
                     };
-                    query.evaluate(&job.query, job.time_ms, &snapshot)
+                    match &job.bound {
+                        Some(slots) => {
+                            query.evaluate_bound(&job.query, job.time_ms, &snapshot, slots)
+                        }
+                        None => query.evaluate(&job.query, job.time_ms, &snapshot),
+                    }
                 }))
                 .unwrap_or_else(|panic| {
                     let reason = panic

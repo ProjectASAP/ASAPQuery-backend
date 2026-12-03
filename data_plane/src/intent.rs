@@ -371,6 +371,16 @@ impl IntentSchedule {
                         })
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
+                if intent_plan
+                    .lightcone_query_indices
+                    .contains(&query.query_index)
+                {
+                    anyhow::bail!(
+                        "query {} is the planner's lightcone query {}, which is never issued",
+                        query.query_id,
+                        query.query_index
+                    );
+                }
                 Ok(IntentQuery {
                     query_id: query.query_id.clone(),
                     query: query_text(query.query_index)?,
@@ -681,7 +691,25 @@ async fn bind_and_run<R: QueryRunner>(
             Ok(filter_by_bindings(&grouped, &query.bind_slots, bindings))
         }
         BindMode::ParameterSlot => {
-            todo!("parameter slots: bind and run")
+            let slots = query
+                .bind_slots
+                .iter()
+                .map(|slot| {
+                    if slot.placeholder_values.is_empty() {
+                        return Err(format!(
+                            "the slot of ${} has no placeholders to bind in the plan",
+                            slot.variable
+                        ));
+                    }
+                    Ok(SlotBinding {
+                        position: slot.position,
+                        placeholders: slot.placeholder_values.clone(),
+                        values: bindings.get(&slot.variable).cloned().unwrap_or_default(),
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let answer = runner.answer_bound(&query.query, time_ms, &slots).await;
+            answer.map(|a| a.to_vec()).map_err(|e| e.to_string())
         }
     }
 }
@@ -704,8 +732,8 @@ impl QueryRunner for crate::engine::EngineHandle {
         time_ms: i64,
         slots: &[SlotBinding],
     ) -> Result<Answer, Unanswered> {
-        let _ = (query, time_ms, slots);
-        todo!("parameter slots: engine")
+        self.evaluate_bound(query.to_string(), time_ms, slots.to_vec())
+            .await
     }
 }
 

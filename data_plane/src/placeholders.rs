@@ -40,15 +40,15 @@ pub struct SlotBinding {
     pub values: BTreeSet<String>,
 }
 
-/// A copy of `dag` with every slot's placeholders replaced by its bound
+/// A copy of `dag` (serialized) with every slot's placeholders replaced by its bound
 /// values, and the nodes whose contents changed. Fails when a bound value
 /// does not convert to its placeholders' type, a comparison is bound to
 /// other than one value, or a placeholder is left in a form not rewritten.
 pub fn bind(
-    dag: &PhysicalASAPDAG,
+    dag: &Json,
     slots: &[SlotBinding],
 ) -> Result<(PhysicalASAPDAG, BTreeSet<PhysicalASAPNodeId>), String> {
-    let mut json = serde_json::to_value(dag).map_err(|e| format!("the plan: {e}"))?;
+    let mut json = dag.clone();
     let mut changed = BTreeSet::new();
     for slot in slots {
         let nodes = json["nodes"]

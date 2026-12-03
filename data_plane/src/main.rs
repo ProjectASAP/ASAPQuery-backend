@@ -198,8 +198,10 @@ struct Args {
     /// The longest one intent query may run before it fails as timed out.
     #[arg(long, default_value_t = 30_000)]
     intent_query_timeout_ms: u64,
-    /// How bound values reach a downstream query.
-    #[arg(long, value_enum, default_value_t = BindMode::FilterGroupedResult)]
+    /// How bound values reach a downstream query: `parameter-slot` (the
+    /// planner's placeholders replaced in the plan) or the fallback
+    /// `filter-grouped-result` (a grouped answer filtered by the values).
+    #[arg(long, value_enum, default_value_t = BindMode::ParameterSlot)]
     intent_bind_mode: BindMode,
 }
 
