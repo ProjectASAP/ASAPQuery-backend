@@ -172,6 +172,12 @@ async fn round_over_installed_plan_filters_by_upstream_answer() {
     assert_eq!(schedule.queries[1].depends_on[0].output_column, "region");
     assert_eq!(schedule.queries[1].bind_slots[0].column, "region");
     assert!(IntentSchedule::from_intent_plan(&intent_plan, "other").is_err());
+    // A lightcone query of the planner's is never issued: a round that
+    // lists one is refused.
+    let mut with_lightcone = intent_plan.clone();
+    with_lightcone.lightcone_query_indices = vec![index(UPSTREAM)];
+    let error = IntentSchedule::from_intent_plan(&with_lightcone, "triage").unwrap_err();
+    assert!(error.to_string().contains("lightcone"), "{error}");
     let intent = IntentLoop::new(
         schedule,
         BindMode::FilterGroupedResult,

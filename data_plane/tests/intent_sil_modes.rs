@@ -27,12 +27,16 @@ const EVALUATION_MS: i64 = 3_600_000;
 const WINDOW_MS: i64 = 100_000;
 
 /// q1 binds `$Y` to the two hosts with the largest `flows` sum; q2 sums
-/// `auth` per user over those hosts only.
+/// and q3 takes the largest `flows` value per user over those hosts only.
+/// Planned jointly, q2 and q3 share the query-time scan of those hosts.
 const INTENT: &str = "INTENT triage EVERY 10s;
 q1: ($Y, _) := SELECT host, sum(value) AS s FROM flows
     WHERE ts > $now - INTERVAL '100 seconds' GROUP BY host ORDER BY s DESC LIMIT 2
     REQUIRE EXACT;
-q2: SELECT user, sum(value) AS s FROM auth
+q2: SELECT user, sum(value) AS s FROM flows
+    WHERE host IN $Y AND ts > $now - INTERVAL '100 seconds' GROUP BY user
+    REQUIRE EXACT;
+q3: SELECT user, max(value) AS m FROM flows
     WHERE host IN $Y AND ts > $now - INTERVAL '100 seconds' GROUP BY user
     REQUIRE EXACT;";
 
@@ -59,37 +63,26 @@ struct Row {
     value: f64,
 }
 
-/// `flows`: 4 hosts x 2 users; `auth`: 4 hosts x 3 users; one row per
-/// (host, user) every 10 s over the two minutes before `EVALUATION_MS`.
-/// Host `h{i}`'s flows grow with `i`, but h1's is the largest, so the top
-/// two hosts are h1 and h3.
+/// `flows`: 4 hosts x 3 users, one row per (host, user) every 10 s over
+/// the two minutes before `EVALUATION_MS`. Host `h{i}`'s rows grow with
+/// `i`, but h1's are the largest, so the top two hosts are h1 and h3.
 fn tables() -> BTreeMap<&'static str, Vec<Row>> {
-    let mut tables: BTreeMap<&'static str, Vec<Row>> = BTreeMap::new();
+    let mut rows = Vec::new();
     for step in 0..12 {
         let ts = EVALUATION_MS - 120_000 + 5_000 + step * 10_000;
         for h in 0..4 {
             for u in 0..3 {
-                let host = format!("h{h}");
-                let user = format!("u{u}");
-                if u < 2 {
-                    let scale = if h == 1 { 100.0 } else { (h + 1) as f64 * 10.0 };
-                    tables.entry("flows").or_default().push(Row {
-                        host: host.clone(),
-                        user: user.clone(),
-                        ts,
-                        value: scale + u as f64 + step as f64,
-                    });
-                }
-                tables.entry("auth").or_default().push(Row {
-                    host,
-                    user,
+                let scale = if h == 1 { 100.0 } else { (h + 1) as f64 * 10.0 };
+                rows.push(Row {
+                    host: format!("h{h}"),
+                    user: format!("u{u}"),
                     ts,
-                    value: (u + 1) as f64 + h as f64 * 0.5 + step as f64 * 0.1,
+                    value: scale + u as f64 + step as f64,
                 });
             }
         }
     }
-    tables
+    BTreeMap::from([("flows", rows)])
 }
 
 /// The rows of `table` in the window ending at `time_ms`.
@@ -109,17 +102,26 @@ fn exact_q1(tables: &BTreeMap<&str, Vec<Row>>, time_ms: i64) -> BTreeMap<String,
     ranked.into_iter().take(2).collect()
 }
 
-/// Exact q2 at `time_ms` for the hosts `bound`: the sum per user.
-fn exact_q2(
+/// Exact q2 (`max`: q3) at `time_ms` for the hosts `bound`: the sum (the
+/// largest value) per user.
+fn exact_per_user(
     tables: &BTreeMap<&str, Vec<Row>>,
     time_ms: i64,
     bound: &BTreeSet<String>,
+    max: bool,
 ) -> BTreeMap<String, f64> {
-    let mut sums: BTreeMap<String, f64> = BTreeMap::new();
-    for row in window(&tables["auth"], time_ms).filter(|r| bound.contains(&r.host)) {
-        *sums.entry(row.user.clone()).or_default() += row.value;
+    let mut per_user: BTreeMap<String, f64> = BTreeMap::new();
+    for row in window(&tables["flows"], time_ms).filter(|r| bound.contains(&r.host)) {
+        let entry = per_user
+            .entry(row.user.clone())
+            .or_insert(if max { f64::MIN } else { 0.0 });
+        *entry = if max {
+            entry.max(row.value)
+        } else {
+            *entry + row.value
+        };
     }
-    sums
+    per_user
 }
 
 /// `rows`' `label` -> value, compared with `exact` to 1e-9.
@@ -159,14 +161,12 @@ fn rows_of(round: &RoundRecord, id: &str) -> Vec<(BTreeMap<String, String>, f64)
 
 /// The planner's plan of [`INTENT`] in `mode`, as the data plane reads it.
 async fn planned(mode: IntentPlanningMode) -> IntentPlan {
-    let catalog = SqlCatalog::new()
-        .with_table("flows", table_schema())
-        .with_table("auth", table_schema());
+    let catalog = SqlCatalog::new().with_table("flows", table_schema());
+    // Declared at production scale, so that keeping state pays off.
     let data = serde_json::from_value(serde_json::json!({
-        "arrival": {"ingesting": {"rows_per_second": 2.0}},
+        "arrival": {"ingesting": {"rows_per_second": 100_000.0}},
         "sources": {
-            "flows": {"distinct_values_per_label": {"host": 4, "user": 2}, "rows_held": 100_000},
-            "auth": {"distinct_values_per_label": {"host": 4, "user": 3}, "rows_held": 100_000},
+            "flows": {"distinct_values_per_label": {"host": 300, "user": 1000}, "rows_held": 1_000_000_000u64},
         },
     }))
     .unwrap();
@@ -237,10 +237,10 @@ async fn install(plan: &IntentPlan, tables: &BTreeMap<&str, Vec<Row>>) -> Arc<Da
     state
 }
 
-/// In each planning mode: two rounds, each query's answer exact, q2's for
-/// the hosts q1 issued; the planner's lightcone queries are never issued;
-/// and q2 bound to different hosts at one evaluation time answers each
-/// binding (a shared query-time result is keyed by its binding).
+/// In each planning mode: two rounds, each query's answer exact, q2's and
+/// q3's for the hosts q1 issued; the planner's lightcone queries are never
+/// issued; and q2 bound to different hosts at one evaluation time answers
+/// each binding (the shared query-time result is keyed by its binding).
 #[tokio::test(flavor = "multi_thread")]
 async fn every_planning_mode_answers_exactly_round_by_round() {
     let tables = tables();
@@ -259,6 +259,11 @@ async fn every_planning_mode_answers_exactly_round_by_round() {
         let q2_text = schedule.queries[1].query.clone();
         let q2_slot = schedule.queries[1].bind_slots[0].clone();
         let state = install(&plan, &tables).await;
+        // Planned jointly, q2 and q3 share a query-time node that holds
+        // `$Y`'s placeholders: the binding keys its result.
+        if mode != IntentPlanningMode::QueryAtATime {
+            assert!(state.engine.shared_nodes() > 0, "{mode:?} shares no node");
+        }
         let intent =
             IntentLoop::new(schedule, BindMode::ParameterSlot, Duration::from_secs(30)).unwrap();
         for time_ms in [EVALUATION_MS - 10_000, EVALUATION_MS] {
@@ -273,10 +278,19 @@ async fn every_planning_mode_answers_exactly_round_by_round() {
                 &top.keys().cloned().collect::<BTreeSet<_>>(),
                 "{what}"
             );
-            let exact = exact_q2(&tables, time_ms, bound);
+            let exact = exact_per_user(&tables, time_ms, bound, false);
             assert_answers(
                 &format!("{what} q2"),
                 &rows_of(&round, "q2"),
+                "user",
+                &exact,
+            );
+            let q3 = round.queries.iter().find(|q| q.query_id == "q3").unwrap();
+            assert_eq!(&q3.bindings["Y"], bound, "{what}");
+            let exact = exact_per_user(&tables, time_ms, bound, true);
+            assert_answers(
+                &format!("{what} q3"),
+                &rows_of(&round, "q3"),
                 "user",
                 &exact,
             );
@@ -298,7 +312,7 @@ async fn every_planning_mode_answers_exactly_round_by_round() {
                 .iter()
                 .map(|s| ((*s.labels).clone(), s.value))
                 .collect();
-            let exact = exact_q2(&tables, EVALUATION_MS, &values);
+            let exact = exact_per_user(&tables, EVALUATION_MS, &values, false);
             assert_answers(
                 &format!("{mode:?} q2 bound to {hosts:?}"),
                 &rows,
