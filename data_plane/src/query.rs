@@ -503,7 +503,7 @@ fn slots_read(
 /// The column holding a result row's value: the one `Float64` column, or,
 /// with none, the one `Int64` column (a `count` answers in integers, e.g.
 /// `count by (region) (... > 1000)`).
-fn value_column(schema: &Schema) -> Result<usize, Unanswered> {
+pub(crate) fn value_column(schema: &Schema) -> Result<usize, Unanswered> {
     use asap_executor::planner::ir::schema::{DataType, FieldDataType};
     let columns = |dtype: DataType| -> Vec<usize> {
         schema

@@ -275,8 +275,84 @@ impl IntentSchedule {
     /// [`VALUE_COLUMN`]). [`BindMode::FilterGroupedResult`] filters on the
     /// bound upstream column's name.
     pub fn from_intent_plan(intent_plan: &IntentPlan, intent_name: &str) -> anyhow::Result<Self> {
-        let _ = (intent_plan, intent_name);
-        todo!("intent round loop: planner schema adapter")
+        let intent = intent_plan
+            .intent_rounds
+            .iter()
+            .find(|intent| intent.intent_name == intent_name)
+            .ok_or_else(|| anyhow::anyhow!("the plan has no intent {intent_name:?}"))?;
+        let plan = &intent_plan.plan;
+        let query_text = |index: usize| {
+            plan.query_texts
+                .get(index)
+                .map(|text| text.trim().to_string())
+                .ok_or_else(|| anyhow::anyhow!("query index {index} is not in the plan"))
+        };
+        let queries = intent
+            .queries
+            .iter()
+            .map(|query| {
+                let depends_on = query
+                    .depends_on
+                    .iter()
+                    .map(|dependency| {
+                        let upstream = intent
+                            .queries
+                            .iter()
+                            .find(|q| q.query_id == dependency.upstream_query_id)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "query {}: unknown upstream query {}",
+                                    query.query_id,
+                                    dependency.upstream_query_id
+                                )
+                            })?;
+                        Ok(Dependency {
+                            variable: dependency.variable.clone(),
+                            upstream_query_id: dependency.upstream_query_id.clone(),
+                            output_column: output_column(
+                                plan,
+                                upstream.query_index,
+                                dependency.output_position,
+                            )?,
+                        })
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let bind_slots = query
+                    .bind_slots
+                    .iter()
+                    .map(|slot| {
+                        let column = depends_on
+                            .iter()
+                            .find(|d| d.variable == slot.variable)
+                            .map(|d| d.output_column.clone())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "query {}: no dependency binds the variable ${}",
+                                    query.query_id,
+                                    slot.variable
+                                )
+                            })?;
+                        Ok(BindSlot {
+                            variable: slot.variable.clone(),
+                            column,
+                        })
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                Ok(IntentQuery {
+                    query_id: query.query_id.clone(),
+                    query: query_text(query.query_index)?,
+                    depends_on,
+                    bind_slots,
+                    rate: query.rate,
+                    skip_if_empty: query.skip_if_empty,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Self {
+            round_interval_ms: intent.round_interval_ms,
+            queries,
+            group_latency_ms: intent.group_latency_ms.clone(),
+        })
     }
 }
 
@@ -398,9 +474,10 @@ impl IntentLoop {
     ) -> RoundRecord {
         let round_start = Instant::now();
         let queries = &self.schedule.queries;
-        // Per query: its answer when it was answered, and when it ran.
+        // Per query: its answer when it was answered, and when its run
+        // ended (group latency runs from the round's start to it).
         let mut answers: Vec<Option<Vec<ResultSample>>> = vec![None; queries.len()];
-        let mut spans: Vec<Option<(Instant, Instant)>> = vec![None; queries.len()];
+        let mut ends: Vec<Option<Instant>> = vec![None; queries.len()];
         let mut records: Vec<Option<QueryRecord>> = vec![None; queries.len()];
         for &i in &self.order {
             let query = &queries[i];
@@ -440,7 +517,7 @@ impl IntentLoop {
                 )
                 .await;
                 let ended = Instant::now();
-                spans[i] = Some((started, ended));
+                ends[i] = Some(ended);
                 record.latency_ms = Some(millis(ended - started));
                 match result {
                     Ok(Ok(answer)) => {
@@ -473,21 +550,16 @@ impl IntentLoop {
             .group_latency_ms
             .iter()
             .map(|group| {
-                let members: Vec<Option<(Instant, Instant)>> = group
+                let members: Vec<Option<Instant>> = group
                     .query_ids
                     .iter()
                     .map(|id| {
                         let i = queries.iter().position(|q| &q.query_id == id);
-                        spans[i.expect("checked in new")]
+                        ends[i.expect("checked in new")]
                     })
                     .collect();
-                let ran: Vec<(Instant, Instant)> = members.iter().flatten().copied().collect();
-                let latency_ms = ran
-                    .iter()
-                    .map(|(start, _)| *start)
-                    .min()
-                    .zip(ran.iter().map(|(_, end)| *end).max())
-                    .map(|(first, last)| millis(last - first));
+                let ran: Vec<Instant> = members.iter().flatten().copied().collect();
+                let latency_ms = ran.iter().max().map(|&last| millis(last - round_start));
                 let complete = ran.len() == members.len();
                 GroupRecord {
                     query_ids: group.query_ids.clone(),
@@ -593,6 +665,38 @@ impl QueryRunner for crate::engine::EngineHandle {
             None => self.evaluate(query.to_string(), time_ms).await,
         }
     }
+}
+
+/// The name of the column at `position` of query `query_index`'s root
+/// output: a label, or [`VALUE_COLUMN`] for the value column the answer
+/// rows carry.
+fn output_column(
+    plan: &asap_planner::InstallablePlan,
+    query_index: usize,
+    position: usize,
+) -> anyhow::Result<String> {
+    let root = *plan
+        .dag
+        .roots
+        .get(query_index)
+        .ok_or_else(|| anyhow::anyhow!("query index {query_index} has no root in the plan"))?;
+    let schema = &plan
+        .dag
+        .nodes
+        .iter()
+        .find(|node| node.id == root)
+        .ok_or_else(|| anyhow::anyhow!("the plan has no node {root}"))?
+        .output_schema;
+    let field = schema.fields.get(position).ok_or_else(|| {
+        anyhow::anyhow!(
+            "query index {query_index}: no output column at position {position} (it has {})",
+            schema.fields.len()
+        )
+    })?;
+    if crate::query::value_column(schema).ok() == Some(position) {
+        return Ok(VALUE_COLUMN.to_string());
+    }
+    Ok(field.name.clone())
 }
 
 /// The distinct values of `column` in `answer`.
