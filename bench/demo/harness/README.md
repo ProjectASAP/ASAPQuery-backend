@@ -235,3 +235,47 @@ dashboards. `live/ingest_exporter.py` (port 19724) exports, per engine:
 The asap-demo row "Ingestion while querying" shows these. The live setup gives
 each engine 12 cores (ASAP 24-35, VictoriaMetrics 36-47). The feeders, the
 query load, the proxies and the browser use 48-55.
+
+# Intent workloads (round loop)
+
+An intent is a set of planned queries where a downstream query reads the
+values of an upstream query's output column (`host IN $Y`). The data plane
+runs it round by round (`data_plane::intent`): queries in dependency order,
+each binding the distinct values its upstream answered, a query skipped when
+a binding is empty or an upstream failed, and every round written as one
+JSON line.
+
+Inputs: the installed plan (`plan.json`, every intent query planned, a
+downstream query grouped by each label it is filtered on), the intent's
+schedule (`intent.json`, below), and the data feed by Remote Write as for
+any other arm (paced feeder, `stream_start_ms` S).
+
+```json
+{"round_interval_ms": 10000,
+ "queries": [
+  {"query_id": "q1", "query": "topk(1, sum by (region) (sum_over_time(data[100s])))"},
+  {"query_id": "q2", "query": "sum by (region, service) (sum_over_time(data[100s]))",
+   "depends_on": [{"variable": "R", "upstream_query_id": "q1", "output_column": "region"}],
+   "bind_slots": [{"variable": "R", "column": "region"}]}],
+ "group_latency_ms": [{"query_ids": ["q1", "q2"], "max_ms": 15}]}
+```
+
+```sh
+data_plane --plan plan.json --no-forward --stream-start-ms $S \
+    --intent intent.json --intent-out rounds.jsonl \
+    --intent-first-evaluation-ms $((S + LONGEST_LOOKBACK_MS)) --intent-rounds 30 \
+    --intent-delay-ms 6000
+```
+
+Output (`rounds.jsonl`, one line per round): `round`, `evaluation_ms`,
+`status` (`ran` or `missed`: its start passed while the previous round still
+ran), `start_lag_ms`, `duration_ms`, `overrun`; per query `status`
+(`answered`, `skipped_empty_binding`, `skipped_upstream`, `failed`),
+`latency_ms`, `bindings` (the values issued), `answer`, `error`; per latency
+group `latency_ms` (first member's start to last member's end), `complete`,
+`met`. A dependent query's accuracy is judged against the exact grouped
+answer filtered by the binding it was issued
+(`data_plane::intent::filter_by_bindings`), not by the exact upstream's.
+
+The schedule format mirrors the planner's `intent_rounds` contract; the
+planner's final output is adapted in `data_plane::intent` when it lands.
