@@ -1455,6 +1455,22 @@ impl<E: Clone> QueryTimeResults<E> {
         }
     }
 
+    /// [`Self::get_or_compute`] for `node` computed under one binding of an
+    /// intent's holes (`binding`, a hash of the bound values; never 0, the
+    /// unbound result's key): kept apart from its result under any other
+    /// binding at the same time.
+    pub fn get_or_compute_bound(
+        &self,
+        node: PhysicalASAPNodeId,
+        time_ms: i64,
+        binding: u64,
+        watermark_ms: Option<i64>,
+        compute: impl FnOnce() -> Result<Vec<Batch>, E>,
+    ) -> Result<Arc<Vec<Batch>>, E> {
+        let _ = (node, time_ms, binding, watermark_ms, compute);
+        todo!("parameter slots: keyed query-time results")
+    }
+
     /// `node`'s output at `time_ms`: stored, or computed now by `compute`
     /// (once, however many runs ask at once, when `time_ms` is at or
     /// before `watermark_ms`; by each run otherwise).
@@ -2040,6 +2056,53 @@ mod tests {
         results.get_or_compute(7, 11_001, Some(11_001), ok).unwrap();
         assert_eq!(results.len(), 2);
         assert_eq!(results.bytes(), 0);
+    }
+
+    /// A node's result under one binding of an intent's holes is kept
+    /// apart from its result under another binding and from its unbound
+    /// result at the same time: each is computed once, and a run reads
+    /// only its own binding's.
+    #[test]
+    fn bound_results_are_keyed_by_their_binding() {
+        let results = QueryTimeResults::<()>::new(10_000, usize::MAX);
+        let watermark = Some(1_000);
+        let rows = |n: usize| {
+            move || {
+                let schema = Arc::new(Schema::new(vec![Field::plain(
+                    "value",
+                    asap_executor::planner::ir::schema::DataType::Float64,
+                    false,
+                )]));
+                let values = vec![vec![Value::Float64(1.0)]; n];
+                Ok::<_, ()>(vec![Batch::try_new(schema, values).unwrap()])
+            }
+        };
+        let unbound = results
+            .get_or_compute(7, 1_000, watermark, rows(1))
+            .unwrap();
+        let a = results
+            .get_or_compute_bound(7, 1_000, 11, watermark, rows(2))
+            .unwrap();
+        let b = results
+            .get_or_compute_bound(7, 1_000, 22, watermark, rows(3))
+            .unwrap();
+        let a_again = results
+            .get_or_compute_bound(7, 1_000, 11, watermark, || panic!("recomputed"))
+            .unwrap();
+        let rows_of = |r: &Arc<Vec<Batch>>| r[0].num_rows();
+        assert_eq!(
+            (
+                rows_of(&unbound),
+                rows_of(&a),
+                rows_of(&b),
+                rows_of(&a_again)
+            ),
+            (1, 2, 3, 2)
+        );
+        assert_eq!(
+            (results.computes(), results.hits(), results.len()),
+            (3, 1, 3)
+        );
     }
 
     /// Runs waiting for a result being computed get its value, or its

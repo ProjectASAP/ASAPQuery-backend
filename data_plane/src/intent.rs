@@ -27,6 +27,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+use asap_executor::planner::ir::scalar::expr_ir::ScalarValue;
+
+use crate::placeholders::{SlotBinding, SlotPosition};
 use crate::query::{ResultSample, Unanswered};
 use crate::result_cache::Answer;
 
@@ -97,6 +100,17 @@ pub struct BindSlot {
     /// The downstream answer's label the binding filters on
     /// ([`BindMode::FilterGroupedResult`]): `host` for `host IN $Y`.
     pub column: String,
+    /// Where the hole sits ([`BindMode::ParameterSlot`]).
+    #[serde(default = "in_list")]
+    pub position: SlotPosition,
+    /// The literals the planner put in the plan for this hole, which
+    /// [`BindMode::ParameterSlot`] replaces with the bound values.
+    #[serde(default)]
+    pub placeholder_values: Vec<ScalarValue>,
+}
+
+fn in_list() -> SlotPosition {
+    SlotPosition::InList
 }
 
 /// A latency target over queries of one round.
@@ -115,10 +129,11 @@ pub enum BindMode {
     /// and keep the answer rows whose bound columns hold a bound value.
     /// Needs no planner or executor change.
     FilterGroupedResult,
-    /// Substitute the bound values for the slot's placeholders in a copy of
+    /// Replace the slot's placeholders with the bound values in a copy of
     /// the plan (`col IN (placeholders)` in the slot's query-time nodes) and
-    /// compile and run the query's root each round. Follow-up: the engine
-    /// compiles each run once, at install time.
+    /// compile and run the query's root each round
+    /// ([`crate::placeholders`]). The default for the planner's intent
+    /// plans.
     ParameterSlot,
 }
 
@@ -129,6 +144,15 @@ pub trait QueryRunner: Sync {
         &self,
         query: &str,
         time_ms: i64,
+    ) -> impl Future<Output = Result<Answer, Unanswered>> + Send;
+
+    /// The answer to `query` at `time_ms` with its holes bound: each slot's
+    /// placeholders replaced by its values ([`BindMode::ParameterSlot`]).
+    fn answer_bound(
+        &self,
+        query: &str,
+        time_ms: i64,
+        slots: &[SlotBinding],
     ) -> impl Future<Output = Result<Answer, Unanswered>> + Send;
 }
 
@@ -224,6 +248,9 @@ pub struct IntentPlan {
     /// The plan to install (`--plan`); every intent query is one of its
     /// queries.
     pub plan: asap_planner::InstallablePlan,
+    /// Plan queries the planner added (lightcone queries): never issued.
+    #[serde(default)]
+    pub lightcone_query_indices: Vec<usize>,
     pub intent_rounds: Vec<PlannedIntent>,
 }
 
@@ -267,6 +294,9 @@ pub struct PlannedDependency {
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlannedBindSlot {
     pub variable: String,
+    pub position: SlotPosition,
+    /// The literals that stand for the hole in the plan.
+    pub placeholder_values: Vec<ScalarValue>,
 }
 
 impl IntentSchedule {
@@ -336,6 +366,8 @@ impl IntentSchedule {
                         Ok(BindSlot {
                             variable: slot.variable.clone(),
                             column,
+                            position: slot.position,
+                            placeholder_values: slot.placeholder_values.clone(),
                         })
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
@@ -648,12 +680,9 @@ async fn bind_and_run<R: QueryRunner>(
                 .map_err(|e| e.to_string())?;
             Ok(filter_by_bindings(&grouped, &query.bind_slots, bindings))
         }
-        // Follow-up: needs the planner's per-round parameter slots and an
-        // executor entry point that takes their values.
-        BindMode::ParameterSlot => Err(
-            "binding by parameter slot is not supported yet: the plan has no parameter slots to fill"
-                .into(),
-        ),
+        BindMode::ParameterSlot => {
+            todo!("parameter slots: bind and run")
+        }
     }
 }
 
@@ -665,6 +694,18 @@ impl QueryRunner for crate::engine::EngineHandle {
             Some(answer) => Ok(answer),
             None => self.evaluate(query.to_string(), time_ms).await,
         }
+    }
+
+    /// A query run of `query` over a copy of the plan with its holes bound;
+    /// never from or into the result cache.
+    async fn answer_bound(
+        &self,
+        query: &str,
+        time_ms: i64,
+        slots: &[SlotBinding],
+    ) -> Result<Answer, Unanswered> {
+        let _ = (query, time_ms, slots);
+        todo!("parameter slots: engine")
     }
 }
 
@@ -753,8 +794,11 @@ mod tests {
         answers: BTreeMap<String, Vec<ResultSample>>,
         delays: BTreeMap<String, Duration>,
         errors: BTreeMap<String, String>,
-        /// Query texts in the order they were run.
+        /// Query texts in the order they were run (` (bound)` when run
+        /// with bound holes).
         calls: Mutex<Vec<String>>,
+        /// The slots of every bound run.
+        bound: Mutex<Vec<SlotBinding>>,
     }
 
     impl FakeRunner {
@@ -773,6 +817,9 @@ mod tests {
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
+        fn bound_slots(&self) -> Vec<SlotBinding> {
+            self.bound.lock().unwrap().clone()
+        }
     }
 
     impl QueryRunner for FakeRunner {
@@ -784,6 +831,21 @@ mod tests {
             if let Some(error) = self.errors.get(query) {
                 return Err(Unanswered::Execution(error.clone()));
             }
+            Ok(Arc::new(
+                self.answers.get(query).cloned().unwrap_or_default(),
+            ))
+        }
+
+        /// The fake plan's answer as if its holes were bound (the test
+        /// sets the bound plan's answer).
+        async fn answer_bound(
+            &self,
+            query: &str,
+            _time_ms: i64,
+            slots: &[SlotBinding],
+        ) -> Result<Answer, Unanswered> {
+            self.calls.lock().unwrap().push(format!("{query} (bound)"));
+            self.bound.lock().unwrap().extend(slots.iter().cloned());
             Ok(Arc::new(
                 self.answers.get(query).cloned().unwrap_or_default(),
             ))
@@ -823,11 +885,18 @@ mod tests {
                 .map(|(variable, column)| BindSlot {
                     variable: (*variable).into(),
                     column: (*column).into(),
+                    position: SlotPosition::InList,
+                    placeholder_values: vec![placeholder(variable)],
                 })
                 .collect(),
             rate: 1.0,
             skip_if_empty: true,
         }
+    }
+
+    /// The placeholder the fake plan holds for `variable`.
+    fn placeholder(variable: &str) -> ScalarValue {
+        ScalarValue::Utf8(format!("__sil_{variable}_0"))
     }
 
     fn schedule(queries: Vec<IntentQuery>) -> IntentSchedule {
@@ -1194,13 +1263,14 @@ mod tests {
         refused(sampled, "rate");
     }
 
-    /// Parameter-slot binding is a marked follow-up: the query fails with
-    /// the reason instead of running unbound.
+    /// Parameter-slot binding hands the runner each slot's placeholders
+    /// and the values bound to them, and answers what the bound plan
+    /// answers (no filter on the loop's side).
     #[tokio::test]
-    async fn parameter_slot_mode_is_not_supported_yet() {
+    async fn parameter_slot_mode_binds_the_plan() {
         let runner = FakeRunner::default()
-            .with("q1", &[(&[("host", "a")], 1.0)])
-            .with("q2", &[(&[("host", "a")], 1.0)]);
+            .with("q1", &[(&[("host", "a")], 1.0), (&[("host", "b")], 2.0)])
+            .with("q2", &[(&[("user", "u1")], 5.0)]);
         let intent = IntentLoop::new(
             schedule(host_pair()),
             BindMode::ParameterSlot,
@@ -1209,8 +1279,41 @@ mod tests {
         .unwrap();
         let round = intent.run_round(&runner, 0, 1_000).await;
         let q2 = record(&round, "q2");
+        assert_eq!(q2.status, QueryStatus::Answered, "{q2:?}");
+        assert_eq!(label_values(q2, "user"), ["u1"]);
+        assert_eq!(runner.calls(), vec!["q1", "q2 (bound)"]);
+        assert_eq!(
+            runner.bound_slots(),
+            vec![SlotBinding {
+                position: SlotPosition::InList,
+                placeholders: vec![placeholder("Y")],
+                values: values(&["a", "b"]),
+            }]
+        );
+    }
+
+    /// A slot without placeholders cannot be bound in the plan: the query
+    /// fails with the reason rather than running with its holes unfilled.
+    #[tokio::test]
+    async fn parameter_slot_without_placeholders_fails() {
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 1.0)])
+            .with("q2", &[(&[("host", "a")], 1.0)]);
+        let mut queries = host_pair();
+        queries[1].bind_slots[0].placeholder_values.clear();
+        let intent = IntentLoop::new(
+            schedule(queries),
+            BindMode::ParameterSlot,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let round = intent.run_round(&runner, 0, 1_000).await;
+        let q2 = record(&round, "q2");
         assert_eq!(q2.status, QueryStatus::Failed);
-        assert!(q2.error.as_deref().unwrap().contains("parameter slot"));
+        assert!(
+            q2.error.as_deref().unwrap().contains("no placeholders"),
+            "{q2:?}"
+        );
         assert_eq!(runner.calls(), vec!["q1"]);
     }
 }

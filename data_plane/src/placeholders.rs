@@ -1,0 +1,216 @@
+//! Binds an intent query's holes: replaces the placeholder literals the
+//! planner put in its plan with the values bound this round, in a copy of
+//! the plan's DAG (the SIL contract's binding procedure, step 2).
+//!
+//! A hole in an IN-list is planned as `col IN (p_0, .., p_n-1)`, or, after
+//! the planner's rollup compensation, `col = p_0 OR .. OR col = p_n-1`;
+//! either becomes `col IN (v_1, .., v_m)` with the bound values (`m` may
+//! differ from `n`). A hole in a comparison holds one placeholder, replaced
+//! by the one bound value. The rewrite works on the DAG's serialized form,
+//! so it reaches every expression of a node (Scan predicates, Filter and
+//! Join predicates, a summary build's filter, selection properties)
+//! without naming each operator; a placeholder left in a form it does not
+//! know is an error rather than a silently empty answer.
+
+use std::collections::BTreeSet;
+
+use asap_executor::planner::ir::scalar::expr_ir::ScalarValue;
+use asap_executor::planner::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+
+/// Where a hole sits in its query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotPosition {
+    /// `col IN $Y`: any number of values.
+    InList,
+    /// `col > $T`: exactly one value.
+    Comparison,
+}
+
+/// One hole of a query and the values bound to it this round.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotBinding {
+    pub position: SlotPosition,
+    /// The literals the planner put in the plan for this hole.
+    pub placeholders: Vec<ScalarValue>,
+    /// The bound values, as the upstream answer's text; each is converted
+    /// to its placeholders' type.
+    pub values: BTreeSet<String>,
+}
+
+/// A copy of `dag` with every slot's placeholders replaced by its bound
+/// values, and the nodes whose contents changed. Fails when a bound value
+/// does not convert to its placeholders' type, a comparison is bound to
+/// other than one value, or a placeholder is left in a form not rewritten.
+pub fn bind(
+    dag: &PhysicalASAPDAG,
+    slots: &[SlotBinding],
+) -> Result<(PhysicalASAPDAG, BTreeSet<PhysicalASAPNodeId>), String> {
+    let _ = (dag, slots);
+    todo!("parameter slots: bind a DAG")
+}
+
+/// Rewrites `json` (any serialized part of a plan) for `slot`; whether it
+/// changed. Fails as [`bind`] does, a placeholder left over included.
+pub fn bind_json(json: &mut Json, slot: &SlotBinding) -> Result<bool, String> {
+    let _ = (json, slot);
+    todo!("parameter slots: rewrite")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn utf8(text: &str) -> ScalarValue {
+        ScalarValue::Utf8(text.into())
+    }
+
+    fn literal(value: &ScalarValue) -> Json {
+        json!({ "Literal": serde_json::to_value(value).unwrap() })
+    }
+
+    fn column() -> Json {
+        json!({"Column": {"name": "host"}})
+    }
+
+    fn slot(position: SlotPosition, placeholders: &[ScalarValue], values: &[&str]) -> SlotBinding {
+        SlotBinding {
+            position,
+            placeholders: placeholders.to_vec(),
+            values: values.iter().map(|v| v.to_string()).collect(),
+        }
+    }
+
+    fn placeholders(n: usize) -> Vec<ScalarValue> {
+        (0..n).map(|i| utf8(&format!("__sil_Y_{i}"))).collect()
+    }
+
+    /// `host IN (p0, p1, p2)` becomes `host IN ('a', 'b')`: the list takes
+    /// the bound values, however many.
+    #[test]
+    fn in_list_takes_the_bound_values() {
+        let p = placeholders(3);
+        let mut expr = json!({"Filter": {"pred": {"InList": {
+            "expr": column(),
+            "list": p.iter().map(literal).collect::<Vec<_>>(),
+            "negated": false,
+        }}}});
+        let changed = bind_json(&mut expr, &slot(SlotPosition::InList, &p, &["a", "b"])).unwrap();
+        assert!(changed);
+        assert_eq!(
+            expr,
+            json!({"Filter": {"pred": {"InList": {
+                "expr": column(),
+                "list": [literal(&utf8("a")), literal(&utf8("b"))],
+                "negated": false,
+            }}}})
+        );
+    }
+
+    /// The rollup compensation form `host = p0 OR host = p1` becomes
+    /// `host IN ('a', 'b', 'c')`.
+    #[test]
+    fn disjunction_of_equalities_becomes_an_in_list() {
+        let p = placeholders(2);
+        let eq = |value: &ScalarValue| {
+            json!({"Compare": {"left": column(), "op": "Eq", "right": literal(value),
+                "semantics": "Sql"}})
+        };
+        let mut expr = json!({"BoolAnd": [
+            {"BoolOr": p.iter().map(eq).collect::<Vec<_>>()},
+            {"Literal": {"Boolean": true}},
+        ]});
+        bind_json(&mut expr, &slot(SlotPosition::InList, &p, &["a", "b", "c"])).unwrap();
+        assert_eq!(
+            expr,
+            json!({"BoolAnd": [
+                {"InList": {
+                    "expr": column(),
+                    "list": [literal(&utf8("a")), literal(&utf8("b")), literal(&utf8("c"))],
+                    "negated": false,
+                }},
+                {"Literal": {"Boolean": true}},
+            ]})
+        );
+    }
+
+    /// A selection property's list of placeholder values (not wrapped as
+    /// literals) takes the bound values too.
+    #[test]
+    fn bare_value_lists_take_the_bound_values() {
+        let p = placeholders(2);
+        let mut selection =
+            json!({"In": p.iter().map(|v| serde_json::to_value(v).unwrap()).collect::<Vec<_>>()});
+        bind_json(&mut selection, &slot(SlotPosition::InList, &p, &["z"])).unwrap();
+        assert_eq!(
+            selection,
+            json!({"In": [serde_json::to_value(utf8("z")).unwrap()]})
+        );
+    }
+
+    /// A comparison hole takes its one value, converted to the
+    /// placeholder's type; two values are an error.
+    #[test]
+    fn comparison_takes_exactly_one_value() {
+        let p = vec![ScalarValue::Float64(1.5e300)];
+        let mut expr = json!({"Compare": {"left": {"Column": {"name": "value"}}, "op": "Gt",
+            "right": literal(&p[0]), "semantics": "Sql"}});
+        let mut two = expr.clone();
+        bind_json(&mut expr, &slot(SlotPosition::Comparison, &p, &["42.5"])).unwrap();
+        assert_eq!(
+            expr["Compare"]["right"],
+            literal(&ScalarValue::Float64(42.5))
+        );
+        let error =
+            bind_json(&mut two, &slot(SlotPosition::Comparison, &p, &["1", "2"])).unwrap_err();
+        assert!(error.contains("one value"), "{error}");
+    }
+
+    /// A bound value that is not of the placeholder's type is an error.
+    #[test]
+    fn values_convert_to_the_placeholder_type() {
+        let p = vec![
+            ScalarValue::Int64(-7_000_000_001),
+            ScalarValue::Int64(-7_000_000_002),
+        ];
+        let mut expr = json!({"InList": {"expr": column(),
+            "list": p.iter().map(literal).collect::<Vec<_>>(), "negated": false}});
+        let mut bad = expr.clone();
+        bind_json(&mut expr, &slot(SlotPosition::InList, &p, &["3", "12"])).unwrap();
+        assert_eq!(
+            expr["InList"]["list"],
+            json!([
+                literal(&ScalarValue::Int64(12)),
+                literal(&ScalarValue::Int64(3))
+            ])
+        );
+        let error = bind_json(&mut bad, &slot(SlotPosition::InList, &p, &["x"])).unwrap_err();
+        assert!(error.contains("\"x\""), "{error}");
+    }
+
+    /// A placeholder in a form the rewrite does not know (here an IN-list
+    /// mixing a placeholder with another value) is an error, not a query
+    /// silently filtering on the placeholder.
+    #[test]
+    fn a_leftover_placeholder_is_an_error() {
+        let p = placeholders(2);
+        let mut expr = json!({"InList": {"expr": column(),
+            "list": [literal(&p[0]), literal(&utf8("other"))], "negated": false}});
+        let error = bind_json(&mut expr, &slot(SlotPosition::InList, &p, &["a"])).unwrap_err();
+        assert!(error.contains("__sil_Y_0"), "{error}");
+    }
+
+    /// An expression without the slot's placeholders is left as it is.
+    #[test]
+    fn other_expressions_are_unchanged() {
+        let p = placeholders(1);
+        let mut expr = json!({"InList": {"expr": column(),
+            "list": [literal(&utf8("a"))], "negated": false}});
+        let before = expr.clone();
+        assert!(!bind_json(&mut expr, &slot(SlotPosition::InList, &p, &["b"])).unwrap());
+        assert_eq!(expr, before);
+    }
+}
