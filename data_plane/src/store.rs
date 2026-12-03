@@ -1434,8 +1434,13 @@ type QueryTimeEntry<E> = Arc<(Mutex<ResultState<E>>, Condvar)>;
 /// one at a later time is computed by each run that needs it. A result is
 /// kept while `T` is within `retention_ms` of the watermark, and the
 /// oldest are dropped while more than `max_bytes` are held.
+/// The binding key of a query-time result computed with no intent binding.
+pub const UNBOUND: u64 = 0;
+
 pub struct QueryTimeResults<E = crate::query::Unanswered> {
-    entries: Mutex<BTreeMap<(i64, PhysicalASAPNodeId), QueryTimeEntry<E>>>,
+    /// By evaluation time, node and binding key ([`UNBOUND`]: no intent
+    /// binding).
+    entries: Mutex<BTreeMap<(i64, PhysicalASAPNodeId, u64), QueryTimeEntry<E>>>,
     retention_ms: i64,
     max_bytes: usize,
     bytes: AtomicU64,
@@ -1467,8 +1472,8 @@ impl<E: Clone> QueryTimeResults<E> {
         watermark_ms: Option<i64>,
         compute: impl FnOnce() -> Result<Vec<Batch>, E>,
     ) -> Result<Arc<Vec<Batch>>, E> {
-        let _ = (node, time_ms, binding, watermark_ms, compute);
-        todo!("parameter slots: keyed query-time results")
+        debug_assert_ne!(binding, UNBOUND, "0 keys the unbound result");
+        self.get_or_compute_keyed(node, time_ms, binding, watermark_ms, compute)
     }
 
     /// `node`'s output at `time_ms`: stored, or computed now by `compute`
@@ -1481,18 +1486,30 @@ impl<E: Clone> QueryTimeResults<E> {
         watermark_ms: Option<i64>,
         compute: impl FnOnce() -> Result<Vec<Batch>, E>,
     ) -> Result<Arc<Vec<Batch>>, E> {
+        self.get_or_compute_keyed(node, time_ms, UNBOUND, watermark_ms, compute)
+    }
+
+    /// [`Self::get_or_compute`] under the binding key `binding`.
+    fn get_or_compute_keyed(
+        &self,
+        node: PhysicalASAPNodeId,
+        time_ms: i64,
+        binding: u64,
+        watermark_ms: Option<i64>,
+        compute: impl FnOnce() -> Result<Vec<Batch>, E>,
+    ) -> Result<Arc<Vec<Batch>>, E> {
         if watermark_ms.is_none_or(|watermark| time_ms > watermark) {
             self.computes.fetch_add(1, Ordering::Relaxed);
             return compute().map(Arc::new);
         }
         let (entry, computer) = {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            match entries.get(&(time_ms, node)) {
+            match entries.get(&(time_ms, node, binding)) {
                 Some(entry) => (entry.clone(), false),
                 None => {
                     let entry: QueryTimeEntry<E> =
                         Arc::new((Mutex::new(ResultState::Computing), Condvar::new()));
-                    entries.insert((time_ms, node), entry.clone());
+                    entries.insert((time_ms, node, binding), entry.clone());
                     (entry, true)
                 }
             }
@@ -1514,7 +1531,7 @@ impl<E: Clone> QueryTimeResults<E> {
         let result = compute().map(Arc::new);
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let held = entries
-            .get(&(time_ms, node))
+            .get(&(time_ms, node, binding))
             .is_some_and(|held| Arc::ptr_eq(held, &entry));
         {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1531,7 +1548,7 @@ impl<E: Clone> QueryTimeResults<E> {
             done.notify_all();
         }
         if result.is_err() && held {
-            entries.remove(&(time_ms, node));
+            entries.remove(&(time_ms, node, binding));
         }
         if let Some(watermark_ms) = watermark_ms {
             self.drop_old(&mut entries, watermark_ms);
@@ -1544,11 +1561,11 @@ impl<E: Clone> QueryTimeResults<E> {
     /// being computed (its computer finds it gone and does not count it).
     fn drop_old(
         &self,
-        entries: &mut BTreeMap<(i64, PhysicalASAPNodeId), QueryTimeEntry<E>>,
+        entries: &mut BTreeMap<(i64, PhysicalASAPNodeId, u64), QueryTimeEntry<E>>,
         watermark_ms: i64,
     ) {
         let oldest_kept_ms = watermark_ms.saturating_sub(self.retention_ms);
-        let keys: Vec<(i64, PhysicalASAPNodeId)> = entries.keys().copied().collect();
+        let keys: Vec<(i64, PhysicalASAPNodeId, u64)> = entries.keys().copied().collect();
         for key in keys {
             let expired = key.0 < oldest_kept_ms;
             let over = self.bytes.load(Ordering::Relaxed) as usize > self.max_bytes;
