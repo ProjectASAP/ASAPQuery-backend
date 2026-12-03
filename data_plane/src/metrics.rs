@@ -329,6 +329,9 @@ pub struct Metrics {
     pub query_raw_reads: std::sync::Arc<crate::store::RawReadCounts>,
     /// The same counts for the ingestion runs' raw reads.
     pub ingestion_raw_reads: std::sync::Arc<crate::store::RawReadCounts>,
+    /// Partition tasks the query runs ran on the worker threads
+    /// (`EngineOptions::query_parallelism`).
+    pub query_parallel_tasks: std::sync::Arc<AtomicU64>,
 }
 
 impl Metrics {
@@ -372,6 +375,7 @@ impl Metrics {
             view_tier: std::sync::OnceLock::new(),
             query_raw_reads: std::sync::Arc::default(),
             ingestion_raw_reads: std::sync::Arc::default(),
+            query_parallel_tasks: std::sync::Arc::default(),
         }
     }
 
@@ -607,6 +611,11 @@ pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
             );
         }
     }
+    let _ = writeln!(
+        out,
+        "# HELP asap_query_parallel_tasks_total Partition tasks the query runs ran on worker threads.\n# TYPE asap_query_parallel_tasks_total counter\nasap_query_parallel_tasks_total {}",
+        load(&*metrics.query_parallel_tasks)
+    );
     gauge(
         &mut out,
         "asap_view_bytes",

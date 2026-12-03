@@ -204,15 +204,29 @@ async fn install_with(
     tables: &BTreeMap<&str, Vec<Row>>,
     label_pushdown: bool,
 ) -> Arc<DataPlane> {
+    install_options(
+        plan,
+        tables,
+        EngineOptions {
+            no_forward: true,
+            label_pushdown,
+            ..EngineOptions::default()
+        },
+    )
+    .await
+}
+
+/// [`install`] with the engine's `options`.
+async fn install_options(
+    plan: &IntentPlan,
+    tables: &BTreeMap<&str, Vec<Row>>,
+    options: EngineOptions,
+) -> Arc<DataPlane> {
     let state = Arc::new(
         DataPlane::with_options(
             serde_json::to_string(&plan.plan).unwrap(),
             "http://127.0.0.1:1".into(),
-            EngineOptions {
-                no_forward: true,
-                label_pushdown,
-                ..EngineOptions::default()
-            },
+            options,
         )
         .unwrap(),
     );
@@ -475,6 +489,70 @@ async fn label_pushdown_reads_the_bound_series_only_and_answers_the_same() {
         assert_eq!(
             answers_by_pushdown[0], answers_by_pushdown[1],
             "{mode:?}: answers with and without pushdown"
+        );
+    }
+}
+
+/// Query runs split over worker threads answer exactly as runs on one
+/// thread: in each planning mode, every round's rows (in order, values to
+/// the bit) are equal with `query_parallelism` 1 and 4; with 4 the runs
+/// ran partition tasks, with 1 none.
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_query_runs_answer_like_sequential_runs() {
+    let tables = tables();
+    for mode in [
+        IntentPlanningMode::QueryAtATime,
+        IntentPlanningMode::IntentOnDemandHoles,
+        IntentPlanningMode::IntentFull,
+    ] {
+        let plan = planned(mode).await;
+        let schedule = IntentSchedule::per_clock_from_intent_plan(&plan, "triage")
+            .unwrap()
+            .remove(0);
+        let mut answers_by_parallelism = Vec::new();
+        for query_parallelism in [1, 4] {
+            let state = install_options(
+                &plan,
+                &tables,
+                EngineOptions {
+                    no_forward: true,
+                    query_parallelism,
+                    ..EngineOptions::default()
+                },
+            )
+            .await;
+            let intent = IntentLoop::new(
+                schedule.clone(),
+                BindMode::ParameterSlot,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            let mut answers = Vec::new();
+            for time_ms in [EVALUATION_MS - 10_000, EVALUATION_MS] {
+                let round = intent.run_round(&state.engine, 0, time_ms).await;
+                for id in ["q1", "q2", "q3"] {
+                    let rows = rows_of(&round, id)
+                        .into_iter()
+                        .map(|(labels, value)| format!("{labels:?} {:016x}", value.to_bits()))
+                        .collect::<Vec<_>>();
+                    answers.push((time_ms, id, rows));
+                }
+            }
+            let tasks = state
+                .engine
+                .metrics()
+                .query_parallel_tasks
+                .load(Ordering::SeqCst);
+            if query_parallelism == 1 {
+                assert_eq!(tasks, 0, "{mode:?}");
+            } else {
+                assert!(tasks > 0, "{mode:?}: no partition task ran");
+            }
+            answers_by_parallelism.push(answers);
+        }
+        assert_eq!(
+            answers_by_parallelism[0], answers_by_parallelism[1],
+            "{mode:?}"
         );
     }
 }
