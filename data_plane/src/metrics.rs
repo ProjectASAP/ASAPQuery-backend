@@ -327,6 +327,9 @@ pub struct Metrics {
     /// Rows of the query runs' raw reads: in their time ranges, and
     /// returned after label predicate pushdown.
     pub query_raw_reads: std::sync::Arc<crate::store::RawReadCounts>,
+    /// Partition tasks the query runs ran on the worker threads
+    /// (`EngineOptions::query_parallelism`).
+    pub query_parallel_tasks: std::sync::Arc<AtomicU64>,
 }
 
 impl Metrics {
@@ -369,6 +372,7 @@ impl Metrics {
             view_segments_marked_cold: AtomicU64::new(0),
             view_tier: std::sync::OnceLock::new(),
             query_raw_reads: std::sync::Arc::default(),
+            query_parallel_tasks: std::sync::Arc::default(),
         }
     }
 
@@ -597,6 +601,11 @@ pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
             "asap_query_raw_read_rows_returned_total",
             "Rows the query runs' raw reads returned, after label predicate pushdown.",
             &metrics.query_raw_reads.rows_returned,
+        ),
+        (
+            "asap_query_parallel_tasks_total",
+            "Partition tasks the query runs ran on worker threads.",
+            &*metrics.query_parallel_tasks,
         ),
     ] {
         let _ = writeln!(

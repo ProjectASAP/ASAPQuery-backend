@@ -1290,6 +1290,81 @@ mod tests {
         );
     }
 
+    /// Queries of a round with no dependency between them run at once; a
+    /// dependent starts when its upstream ends, not when the round's other
+    /// queries end. q1 100 ms and q2 300 ms (independent), q3 100 ms reads
+    /// q1: q3 ends at 200 ms, the round and the group at 300 ms (one at a
+    /// time: 500 ms).
+    #[tokio::test(start_paused = true)]
+    async fn independent_queries_in_a_round_run_concurrently() {
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 1.0)])
+            .delay("q1", 100)
+            .with("q2", &[(&[("host", "b")], 1.0)])
+            .delay("q2", 300)
+            .with("q3", &[(&[("host", "a")], 1.0)])
+            .delay("q3", 100);
+        let mut schedule = schedule(vec![
+            query("q1", &[], &[]),
+            query("q2", &[], &[]),
+            query("q3", &[("Y", "q1", "host")], &[("Y", "host")]),
+        ]);
+        schedule.group_latency_ms = vec![
+            GroupLatency {
+                query_ids: vec!["q1".into(), "q2".into(), "q3".into()],
+                max_latency_ms: 1000.0,
+            },
+            GroupLatency {
+                query_ids: vec!["q1".into(), "q3".into()],
+                max_latency_ms: 1000.0,
+            },
+        ];
+        let intent = IntentLoop::new(
+            schedule,
+            BindMode::FilterGroupedResult,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let round = intent.run_round(&runner, 0, 1_000).await;
+        assert_eq!(round.duration_ms, 300.0);
+        assert_eq!(record(&round, "q3").latency_ms, Some(100.0));
+        assert_eq!(label_values(record(&round, "q3"), "host"), vec!["a"]);
+        let latency: Vec<_> = round.groups.iter().map(|g| g.latency_ms).collect();
+        assert_eq!(latency, vec![Some(300.0), Some(200.0)]);
+        // Records stay in the order the round lists its queries.
+        let ids: Vec<_> = round.queries.iter().map(|q| q.query_id.as_str()).collect();
+        assert_eq!(ids, vec!["q1", "q2", "q3"]);
+    }
+
+    /// A dependent waits for every upstream it reads: q3 reads q1 (100 ms)
+    /// and q2 (300 ms), so it runs after 300 ms with both bindings.
+    #[tokio::test(start_paused = true)]
+    async fn a_dependent_waits_for_every_upstream() {
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 1.0)])
+            .delay("q1", 100)
+            .with("q2", &[(&[("user", "u")], 1.0)])
+            .delay("q2", 300)
+            .with("q3", &[(&[("host", "a"), ("user", "u")], 1.0)])
+            .delay("q3", 50);
+        let intent = intent(vec![
+            query("q1", &[], &[]),
+            query("q2", &[], &[]),
+            query(
+                "q3",
+                &[("Y", "q1", "host"), ("Z", "q2", "user")],
+                &[("Y", "host"), ("Z", "user")],
+            ),
+        ]);
+        let round = intent.run_round(&runner, 0, 1_000).await;
+        assert_eq!(round.duration_ms, 350.0);
+        let q3 = record(&round, "q3");
+        assert_eq!(q3.status, QueryStatus::Answered);
+        assert_eq!(q3.bindings["Y"], values(&["a"]));
+        assert_eq!(q3.bindings["Z"], values(&["u"]));
+        assert_eq!(q3.answer.len(), 1);
+    }
+
     /// The dependent query answers for the binding the approximate upstream
     /// issued ({a, c}), not the exact top hosts ({a, b}): it equals the
     /// exact grouped answer filtered by the issued binding.

@@ -128,6 +128,11 @@ pub struct EngineOptions {
     /// hold `run_memory_limit_bytes`, so queries may hold up to this many
     /// times that.
     pub query_threads: usize,
+    /// Worker threads one query run splits its grouped builds and merges
+    /// over (by group key; rayon's global pool, sized once per process),
+    /// and raw reads convert ingest shards on. 1: every run on its query
+    /// worker alone. The answers are the same for any value.
+    pub query_parallelism: usize,
     /// Compute each query-time `OneEvaluation` node several queries read
     /// once per evaluation time, as the plan says; `false` computes it in
     /// every query's run (for comparison).
@@ -222,6 +227,7 @@ impl Default for EngineOptions {
             no_forward: false,
             run_memory_limit_bytes: 4 << 30,
             query_threads: std::thread::available_parallelism().map_or(1, usize::from),
+            query_parallelism: std::thread::available_parallelism().map_or(1, usize::from),
             share_one_evaluation_results: true,
             label_pushdown: true,
             table_layouts: Default::default(),
