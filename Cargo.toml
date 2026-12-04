@@ -10,8 +10,8 @@ version = "0.1.0"
 # The backend depends on two Planner crates, at one immutable revision:
 # `asap-planner` to plan and `asap-executor` to execute. Planner IR types
 # are reached through `asap_executor::planner`.
-asap-planner = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "370422f24c5cb72192046b57cdf90f78dec17e1a" }
-asap-executor = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "370422f24c5cb72192046b57cdf90f78dec17e1a" }
+asap-planner = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "267413a1283f61e4427c5875f54616e43c37ca5a" }
+asap-executor = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "267413a1283f61e4427c5875f54616e43c37ca5a" }
 # The sketch library the Planner's executor pins, for the byte encodings of
 # the sketch states the data plane persists; keep it at the Planner's rev
 # (draft: ASAPPlanner#1553 head, for SIL intents).
