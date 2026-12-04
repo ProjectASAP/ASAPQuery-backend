@@ -51,19 +51,24 @@ pub fn bind(
     let mut json = dag.clone();
     let mut changed = BTreeSet::new();
     for slot in slots {
+        let prepared = PreparedSlot::new(slot)?;
         let nodes = json["nodes"]
             .as_array_mut()
             .ok_or("the plan has no node list")?;
         for node in nodes {
-            if bind_json(node, slot)? {
+            if prepared.rewrite(node)? {
                 let id = serde_json::from_value(node["id"].clone())
                     .map_err(|e| format!("a node id: {e}"))?;
                 changed.insert(id);
             }
         }
-        // The edges, and anything else the plan holds; this also checks
-        // that no placeholder is left anywhere.
-        bind_json(&mut json, slot)?;
+        // The edges, and anything else the plan holds beside its nodes
+        // (each node is checked above); this also checks that no
+        // placeholder is left anywhere.
+        let fields = json.as_object_mut().ok_or("the plan is not an object")?;
+        for (_, field) in fields.iter_mut().filter(|(name, _)| *name != "nodes") {
+            prepared.rewrite(field)?;
+        }
     }
     let bound = serde_json::from_value(json).map_err(|e| format!("the bound plan: {e}"))?;
     Ok((bound, changed))
@@ -72,48 +77,52 @@ pub fn bind(
 /// Rewrites `json` (any serialized part of a plan) for `slot`; whether it
 /// changed. Fails as [`bind`] does, a placeholder left over included.
 pub fn bind_json(json: &mut Json, slot: &SlotBinding) -> Result<bool, String> {
-    if slot.placeholders.is_empty() {
-        return Err("the slot has no placeholders".into());
-    }
-    let placeholders: Vec<Json> = slot
-        .placeholders
-        .iter()
-        .map(|p| serde_json::to_value(p).map_err(|e| e.to_string()))
-        .collect::<Result<_, _>>()?;
-    let values = bound_values(slot)?;
-    if slot.position == SlotPosition::Comparison && values.len() != 1 {
-        return Err(format!(
-            "a comparison hole takes exactly one value, not {} ({:?})",
-            values.len(),
-            slot.values
-        ));
-    }
-    let rewrite = Rewrite::new(&placeholders, &values, slot.position);
-    let changed = rewrite.apply(json);
-    if let Some(left) = rewrite.find(json) {
-        return Err(format!(
-            "placeholder {left} is left in a form the binding does not rewrite"
-        ));
-    }
-    Ok(changed)
+    PreparedSlot::new(slot)?.rewrite(json)
 }
 
 /// A slot ready to rewrite plan parts: its placeholders and bound values
-/// as JSON, checked once.
+/// as JSON, checked once (preparing a slot of thousands of placeholders
+/// costs milliseconds; [`bind`] prepares each slot once for every node).
 pub struct PreparedSlot {
-    slot: SlotBinding,
+    rewrite: Rewrite,
 }
 
 impl PreparedSlot {
     /// Fails as [`bind_json`] does for a slot with no placeholders, a value
     /// not of their type, or a comparison bound to other than one value.
     pub fn new(slot: &SlotBinding) -> Result<Self, String> {
-        Ok(Self { slot: slot.clone() })
+        if slot.placeholders.is_empty() {
+            return Err("the slot has no placeholders".into());
+        }
+        let placeholders: Vec<Json> = slot
+            .placeholders
+            .iter()
+            .map(|p| serde_json::to_value(p).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?;
+        let values = bound_values(slot)?;
+        if slot.position == SlotPosition::Comparison && values.len() != 1 {
+            return Err(format!(
+                "a comparison hole takes exactly one value, not {} ({:?})",
+                values.len(),
+                slot.values
+            ));
+        }
+        Ok(Self {
+            rewrite: Rewrite::new(&placeholders, values, slot.position),
+        })
     }
 
-    /// [`bind_json`] of `json` for this slot.
+    /// Rewrites `json` (any serialized part of a plan) for this slot;
+    /// whether it changed. Fails as [`bind`] does on a placeholder left
+    /// over.
     pub fn rewrite(&self, json: &mut Json) -> Result<bool, String> {
-        bind_json(json, &self.slot)
+        let changed = self.rewrite.apply(json);
+        if let Some(left) = self.rewrite.find(json) {
+            return Err(format!(
+                "placeholder {left} is left in a form the binding does not rewrite"
+            ));
+        }
+        Ok(changed)
     }
 }
 
@@ -150,24 +159,25 @@ fn parse_integer(text: &str) -> Option<i64> {
 }
 
 /// One slot's rewrite of serialized plan parts.
-struct Rewrite<'a> {
+struct Rewrite {
     /// The placeholders' JSON text: a plan part is looked up here, not
     /// compared with each placeholder (a slot may hold thousands, and a
     /// plan holds every query's).
     placeholders: HashSet<String>,
     /// The text of each `Utf8` placeholder.
-    placeholder_texts: HashSet<&'a str>,
-    values: &'a [Json],
+    placeholder_texts: HashSet<String>,
+    values: Vec<Json>,
     position: SlotPosition,
 }
 
-impl<'a> Rewrite<'a> {
-    fn new(placeholders: &'a [Json], values: &'a [Json], position: SlotPosition) -> Self {
+impl Rewrite {
+    fn new(placeholders: &[Json], values: Vec<Json>, position: SlotPosition) -> Self {
         Self {
             placeholders: placeholders.iter().map(Json::to_string).collect(),
             placeholder_texts: placeholders
                 .iter()
                 .filter_map(|p| p.get("Utf8").and_then(Json::as_str))
+                .map(str::to_string)
                 .collect(),
             values,
             position,
