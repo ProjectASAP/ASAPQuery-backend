@@ -90,8 +90,9 @@ struct Chunk {
     fields: Vec<(&'static str, TextColumn)>,
     /// Rows sorted by series, then time.
     sorted: bool,
-    /// The columns built from the series' labels (each a dictionary whose
-    /// keys are `codes`: one entry per series, no work per row), built by
+    /// The columns built from the series' labels (each a dictionary: a
+    /// label's over its distinct values, [`Self::label_column`]; the
+    /// series identity's keyed by `codes`, one entry per series), built by
     /// the first read that needs one and shared by every later read, for
     /// the chunk's life.
     built: Mutex<ahash::HashMap<ColumnKind, ArrayRef>>,
@@ -278,9 +279,18 @@ impl Chunk {
             .values()
             .map(
                 |column| match column.as_any().downcast_ref::<TextColumn>() {
-                    // The keys are `codes`, counted once.
-                    Some(dictionary) => dictionary.values().get_array_memory_size(),
-                    None => column.get_array_memory_size(),
+                    // The series identity column's keys are `codes`,
+                    // counted once; a label column has its own keys.
+                    Some(dictionary)
+                        if dictionary
+                            .keys()
+                            .values()
+                            .inner()
+                            .ptr_eq(self.codes.values().inner()) =>
+                    {
+                        dictionary.values().get_array_memory_size()
+                    }
+                    _ => column.get_array_memory_size(),
                 },
             )
             .sum();
@@ -434,6 +444,40 @@ impl Chunk {
         self.take(&rows).map(Arc::new)
     }
 
+    /// The label `name` of each row, as a dictionary over the label's
+    /// distinct values in this chunk (in order of first appearance; `''`
+    /// for a series without the label): one entry per value, not per
+    /// series, found through the series' value ids, so many series sharing
+    /// a value (a `service` over its nodes) cost one entry, and readers
+    /// grouping by the label look up each value once.
+    fn label_column(&self, name: &str) -> TextColumn {
+        const MISSING: u32 = u32::MAX;
+        let name = crate::series_ids::intern_name(name);
+        let mut entry_of_value: ahash::HashMap<u32, u32> = ahash::HashMap::default();
+        let mut texts: Vec<&str> = Vec::new();
+        let entry_of_code: Vec<u32> = self
+            .series
+            .iter()
+            .map(|series| {
+                let value = series.value_id(name).unwrap_or(MISSING);
+                *entry_of_value.entry(value).or_insert_with(|| {
+                    texts.push(series.get(name).map_or("", String::as_str));
+                    texts.len() as u32 - 1
+                })
+            })
+            .collect();
+        let keys: Vec<u32> = self
+            .codes
+            .values()
+            .iter()
+            .map(|&code| entry_of_code[code as usize])
+            .collect();
+        DictionaryArray::new(
+            UInt32Array::from(keys),
+            Arc::new(StringArray::from_iter_values(texts)),
+        )
+    }
+
     fn column(&self, kind: &ColumnKind) -> Result<ArrayRef, Error> {
         let label = match kind {
             ColumnKind::Time => return Ok(Arc::new(self.time.clone())),
@@ -448,19 +492,19 @@ impl Chunk {
         if let Some(column) = built.get(kind) {
             return Ok(column.clone());
         }
-        // One entry per series: series sharing a value repeat it.
-        let texts: StringArray = match label {
-            Some(name) => StringArray::from_iter_values(
-                self.series
-                    .iter()
-                    .map(|series| series.get(name).map_or("", String::as_str)),
-            ),
-            None => StringArray::from_iter_values(self.series.iter().map(|s| &*s.identity)),
-        };
-        let column: ArrayRef = Arc::new(
-            DictionaryArray::try_new(self.codes.clone(), Arc::new(texts))
+        let column: ArrayRef = match label {
+            Some(name) => Arc::new(self.label_column(name)),
+            // One entry per series.
+            None => Arc::new(
+                DictionaryArray::try_new(
+                    self.codes.clone(),
+                    Arc::new(StringArray::from_iter_values(
+                        self.series.iter().map(|s| &*s.identity),
+                    )),
+                )
                 .map_err(|e| Error::Invalid(e.to_string()))?,
-        );
+            ),
+        };
         built.insert(kind.clone(), column.clone());
         Ok(column)
     }
@@ -514,12 +558,26 @@ impl RawData {
     /// samples of a metric no `Scan` reads are not stored.
     pub fn append(&mut self, samples: &[RawSample]) {
         let mut by_pane: BTreeMap<(&str, i64), Vec<&RawSample>> = BTreeMap::new();
+        // A request's samples come in runs of one metric and pane: a run
+        // collects into one list, found in the map once per run.
+        let mut run: Option<((&str, i64), Vec<&RawSample>)> = None;
         for sample in samples {
-            let pane_end = window_end(sample.timestamp_ms, self.pane_width_ms);
-            by_pane
-                .entry((&sample.labels.metric, pane_end))
-                .or_default()
-                .push(sample);
+            let key = (
+                &*sample.labels.metric,
+                window_end(sample.timestamp_ms, self.pane_width_ms),
+            );
+            match &mut run {
+                Some((run_key, rows)) if *run_key == key => rows.push(sample),
+                _ => {
+                    if let Some((run_key, rows)) = run.take() {
+                        by_pane.entry(run_key).or_default().extend(rows);
+                    }
+                    run = Some((key, vec![sample]));
+                }
+            }
+        }
+        if let Some((run_key, rows)) = run {
+            by_pane.entry(run_key).or_default().extend(rows);
         }
         for ((metric, pane_end), rows) in by_pane {
             let Some(metric) = self.by_metric.get_mut(metric) else {
@@ -3219,5 +3277,28 @@ mod tests {
             assert_eq!(results.computes(), 1);
             assert_eq!(results.len(), usize::from(!fails));
         }
+    }
+
+    /// A label column holds one dictionary entry per distinct value of the
+    /// label in the chunk, not one per series, and a series without the
+    /// label reads `''`.
+    #[test]
+    fn a_label_column_has_one_entry_per_distinct_value() {
+        let series = [
+            intern_pairs(&[("__name__", "m_label_entries"), ("job", "a"), ("i", "1")]),
+            intern_pairs(&[("__name__", "m_label_entries"), ("job", "a"), ("i", "2")]),
+            intern_pairs(&[("__name__", "m_label_entries"), ("job", "b"), ("i", "3")]),
+            intern_pairs(&[("__name__", "m_label_entries"), ("i", "4")]),
+        ];
+        let chunk =
+            Chunk::new((0..12).map(|row| (series[row % 4], row as i64, row as f64))).unwrap();
+        let column = chunk.column(&ColumnKind::Label("job".into())).unwrap();
+        let dictionary = column.as_any().downcast_ref::<TextColumn>().unwrap();
+        assert_eq!(dictionary.values().len(), 3);
+        let texts: Vec<&str> = (0..12).map(|row| text_at(dictionary, row)).collect();
+        assert_eq!(
+            texts,
+            ["a", "a", "b", "", "a", "a", "b", "", "a", "a", "b", ""]
+        );
     }
 }

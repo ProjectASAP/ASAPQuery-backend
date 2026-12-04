@@ -30,9 +30,23 @@ pub struct Series {
     pub identity: Arc<str>,
     /// Shared with every query result row of this series.
     labels: Arc<BTreeMap<String, String>>,
+    /// Each label's name ([`intern_name`]) and its value's process-wide id
+    /// (equal texts share one id), sorted by name: a raw-data read builds a label
+    /// column over the label's distinct values with no text lookup or copy
+    /// per series.
+    value_ids: Box<[(&'static str, u32)]>,
 }
 
 impl Series {
+    /// The id of this series' value of the label `name`, an interned name
+    /// ([`intern_name`]; compared by address); `None` without the label.
+    pub fn value_id(&self, name: &'static str) -> Option<u32> {
+        self.value_ids
+            .iter()
+            .find(|(n, _)| std::ptr::eq(*n, name))
+            .map(|&(_, id)| id)
+    }
+
     /// The label set, shared: a query result row of this series holds it
     /// without copying.
     pub fn labels(&self) -> &Arc<BTreeMap<String, String>> {
@@ -86,6 +100,9 @@ struct Interner {
     /// back without parsing its JSON.
     by_identity: ahash::HashMap<Arc<str>, u32>,
     series: Vec<&'static Series>,
+    /// Label value ids by text, over every label name: equal texts share
+    /// one id. Never forgets a value.
+    value_ids: ahash::HashMap<Box<str>, u32>,
 }
 
 fn interner() -> &'static RwLock<Interner> {
@@ -151,6 +168,20 @@ pub fn intern_pairs<N: AsRef<str>, V: AsRef<str>>(pairs: &[(N, V)]) -> &'static 
         .map(|(n, v)| (n.to_string(), v.to_string()))
         .collect();
     let id = u32::try_from(interner.series.len()).expect("fewer than 2^32 series");
+    let value_ids: Box<[(&'static str, u32)]> = sorted
+        .iter()
+        .map(|(name, value)| {
+            let next = u32::try_from(interner.value_ids.len()).expect("fewer than 2^32 values");
+            let value_id = match interner.value_ids.get(*value) {
+                Some(&known) => known,
+                None => {
+                    interner.value_ids.insert((*value).into(), next);
+                    next
+                }
+            };
+            (intern_name(name), value_id)
+        })
+        .collect();
     // Never freed: the interner keeps every series.
     let series: &'static Series = Box::leak(Box::new(Series {
         id,
@@ -159,6 +190,7 @@ pub fn intern_pairs<N: AsRef<str>, V: AsRef<str>>(pairs: &[(N, V)]) -> &'static 
             .expect("labels serialize")
             .into(),
         labels: Arc::new(labels),
+        value_ids,
     }));
     interner.series.push(series);
     interner.by_hash.entry(hash).or_default().push(id);
