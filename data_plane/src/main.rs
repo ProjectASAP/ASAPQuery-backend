@@ -133,8 +133,9 @@ struct Args {
     /// of once per evaluation time (for comparison).
     #[arg(long)]
     no_shared_results: bool,
-    /// Read every series of a raw read's time range, whatever the `Scan`'s
-    /// label predicates (for comparison; the answers are the same).
+    /// Read every series of a raw read's time range (query and ingestion
+    /// runs), whatever the `Scan`'s label predicates (for comparison; the
+    /// answers are the same).
     #[arg(long)]
     no_label_pushdown: bool,
     /// A JSON file naming each SQL table's series key columns

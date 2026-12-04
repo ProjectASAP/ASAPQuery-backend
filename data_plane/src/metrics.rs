@@ -330,6 +330,8 @@ pub struct Metrics {
     /// Partition tasks the query runs ran on the worker threads
     /// (`EngineOptions::query_parallelism`).
     pub query_parallel_tasks: std::sync::Arc<AtomicU64>,
+    /// The same counts for the ingestion runs' raw reads.
+    pub ingestion_raw_reads: std::sync::Arc<crate::store::RawReadCounts>,
 }
 
 impl Metrics {
@@ -373,6 +375,7 @@ impl Metrics {
             view_tier: std::sync::OnceLock::new(),
             query_raw_reads: std::sync::Arc::default(),
             query_parallel_tasks: std::sync::Arc::default(),
+            ingestion_raw_reads: std::sync::Arc::default(),
         }
     }
 
@@ -586,34 +589,39 @@ pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
         "Raw-data panes held, over every metric.",
         load(&metrics.raw_data_panes),
     );
-    for (name, help, value) in [
-        (
-            "asap_query_raw_reads_total",
-            "Raw reads of the query runs.",
-            &metrics.query_raw_reads.reads,
-        ),
-        (
-            "asap_query_raw_read_rows_in_time_range_total",
-            "Rows of the series read in the query runs' raw reads' time ranges, before label predicate pushdown.",
-            &metrics.query_raw_reads.rows_in_time_range,
-        ),
-        (
-            "asap_query_raw_read_rows_returned_total",
-            "Rows the query runs' raw reads returned, after label predicate pushdown.",
-            &metrics.query_raw_reads.rows_returned,
-        ),
-        (
-            "asap_query_parallel_tasks_total",
-            "Partition tasks the query runs ran on worker threads.",
-            &*metrics.query_parallel_tasks,
-        ),
+    for (scope, counts) in [
+        ("query", &metrics.query_raw_reads),
+        ("ingestion", &metrics.ingestion_raw_reads),
     ] {
-        let _ = writeln!(
-            out,
-            "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}",
-            load(value)
-        );
+        for (name, help, value) in [
+            (
+                "raw_reads_total",
+                "Raw reads of the runs.",
+                &counts.reads,
+            ),
+            (
+                "raw_read_rows_in_time_range_total",
+                "Rows of the series read in the runs' raw reads' time ranges, before label predicate pushdown.",
+                &counts.rows_in_time_range,
+            ),
+            (
+                "raw_read_rows_returned_total",
+                "Rows the runs' raw reads returned, after label predicate pushdown.",
+                &counts.rows_returned,
+            ),
+        ] {
+            let _ = writeln!(
+                out,
+                "# HELP asap_{scope}_{name} {help}\n# TYPE asap_{scope}_{name} counter\nasap_{scope}_{name} {}",
+                load(value)
+            );
+        }
     }
+    let _ = writeln!(
+        out,
+        "# HELP asap_query_parallel_tasks_total Partition tasks the query runs ran on worker threads.\n# TYPE asap_query_parallel_tasks_total counter\nasap_query_parallel_tasks_total {}",
+        load(&metrics.query_parallel_tasks)
+    );
     gauge(
         &mut out,
         "asap_view_bytes",

@@ -137,9 +137,10 @@ pub struct EngineOptions {
     /// once per evaluation time, as the plan says; `false` computes it in
     /// every query's run (for comparison).
     pub share_one_evaluation_results: bool,
-    /// Raw reads return only the series a `Scan`'s label predicates
-    /// select ([`crate::label_selection`]); `false` reads every series in
-    /// the time range (for comparison). The answers are the same.
+    /// Raw reads (of query and ingestion runs) return only the series a
+    /// `Scan`'s label predicates select ([`crate::label_selection`]);
+    /// `false` reads every series in the time range (for comparison). The
+    /// answers are the same.
     pub label_pushdown: bool,
     /// The series key of each SQL table that declares one
     /// (`--table-layouts`, [`crate::table_layout`]); other tables and
@@ -419,7 +420,12 @@ impl EngineHandle {
     /// invalid or the data plane cannot execute it.
     pub fn spawn(plan_json: String, options: EngineOptions) -> anyhow::Result<(Self, Vec<String>)> {
         let (mut ingestion, precompute, query, query_texts) = install(&plan_json, &options)?;
-        let precompute = Arc::new(precompute);
+        // The ingestion runs' raw reads follow the same pushdown switch as
+        // the query runs', counted apart.
+        let ingestion_raw_reads = Arc::new(crate::store::RawReadCounts::default());
+        let precompute = Arc::new(
+            precompute.with_raw_reads(options.label_pushdown, ingestion_raw_reads.clone()),
+        );
         // Push mode: the groups the shards build by push.
         let push_groups: Vec<Option<PushGroup>> = match options.precompute_mode {
             PrecomputeMode::Window => vec![None; precompute.groups().len()],
@@ -494,6 +500,7 @@ impl EngineHandle {
                 .build_global();
         }
         let query = query.with_parallelism(query_parallelism, metrics.query_parallel_tasks.clone());
+        metrics.ingestion_raw_reads = ingestion_raw_reads;
         if let Some(tier) = &tier {
             let _ = metrics.view_tier.set(tier.clone());
         }
