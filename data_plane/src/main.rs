@@ -126,8 +126,10 @@ struct Args {
     query_threads: usize,
     /// Worker threads one query run splits its grouped builds and merges
     /// over (by group key) and reads ingest shards on; 1: one thread per
-    /// run. Answers are the same for any value. Default: the cores.
-    #[arg(long, default_value_t = EngineOptions::default().query_parallelism)]
+    /// run. Answers are the same for any value. Eval build default: 1
+    /// (query CPU of pool threads is not yet charged and the split path can
+    /// exceed the run memory limit; #905 review), pass N to split.
+    #[arg(long, default_value_t = 1)]
     query_parallelism: usize,
     /// Compute a query-time OneEvaluation node in every query's run instead
     /// of once per evaluation time (for comparison).
