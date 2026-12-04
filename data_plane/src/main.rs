@@ -131,9 +131,9 @@ struct Args {
     query_parallelism: usize,
     /// Parts each precompute window run's grouped summary builds split
     /// into on the query worker pool (the stored states are the same for
-    /// any value). Default: --query-parallelism.
-    #[arg(long)]
-    precompute_parallelism: Option<usize>,
+    /// any value): above 1, windows commit sooner for more CPU. Default 1.
+    #[arg(long, default_value_t = EngineOptions::default().precompute_parallelism)]
+    precompute_parallelism: usize,
     /// Threads of the query worker pool those parts run on. Ingest,
     /// precompute and persist threads share the cores. Default: the cores.
     #[arg(long, default_value_t = EngineOptions::default().query_pool_threads)]
