@@ -160,6 +160,9 @@ pub struct WindowLatency {
     pub ready_max_ms: AtomicU64,
     /// The runs a window is split into, by series (1: one run).
     pub parts: AtomicU64,
+    /// The independent runs a window computes its views in at once (views
+    /// sharing no node below them); 1 when it is one run.
+    pub view_parts: AtomicU64,
 }
 
 impl WindowLatency {
@@ -814,6 +817,19 @@ pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
             out,
             "asap_precompute_window_parts{{group=\"{group}\"}} {}",
             windows.parts.load(Ordering::Relaxed)
+        );
+    }
+    family(
+        &mut out,
+        "asap_precompute_window_view_parts",
+        "gauge",
+        "The independent runs (views sharing no node below them) a refresh group's window computes at once; 1 when it is one run.",
+    );
+    for (group, windows) in metrics.precompute_windows.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "asap_precompute_window_view_parts{{group=\"{group}\"}} {}",
+            windows.view_parts.load(Ordering::Relaxed)
         );
     }
     family(

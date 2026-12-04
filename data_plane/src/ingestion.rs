@@ -140,6 +140,11 @@ struct RefreshGroupRun {
     /// `view_retention_margin_ms`: how long the store keeps their rows.
     views: Vec<MaterializedView>,
     compiled: CompiledPhysicalDAG,
+    /// The group's run in independent parts, when its views fall into
+    /// several sets that share no node below them (views over different
+    /// tables, say): each part computes its set's views; empty when there
+    /// is one set.
+    parts: Vec<CompiledPhysicalDAG>,
     width_ms: i64,
     /// The views of other groups its runs read.
     reads: Vec<PhysicalASAPNodeId>,
@@ -281,6 +286,20 @@ impl Ingestion {
                     views: ids.clone(),
                     error,
                 })?;
+            let view_sets = independent_view_sets(&index, &ids, &stop);
+            let parts = match view_sets.len() {
+                0 | 1 => Vec::new(),
+                _ => view_sets
+                    .iter()
+                    .map(|set| {
+                        let roots: Vec<u64> = set.iter().map(|&id| id as u64).collect();
+                        compile(dag, &read_views, &roots).map_err(|error| IngestionError::Compile {
+                            views: set.clone(),
+                            error,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            };
             let metrics = index.metrics_below(&ids, &read);
             let started_by = index.metrics_below(&ids, &BTreeSet::new());
             let margin_ms = options.view_retention_margin_ms;
@@ -297,6 +316,7 @@ impl Ingestion {
             runs.push(RefreshGroupRun {
                 views,
                 compiled,
+                parts,
                 width_ms: millis(window.width_ms),
                 reads: read.iter().copied().collect(),
                 readers: Vec::new(),
@@ -370,6 +390,7 @@ impl Ingestion {
                 label_pushdown: true,
                 raw_read_counts: None,
                 parallelism: 1,
+                split_views: true,
             },
         ))
     }
@@ -890,6 +911,44 @@ pub struct RefreshTaskGraph {
     pub split_by_series: Vec<bool>,
 }
 
+/// `views` (of one refresh group) in sets that share no node below them,
+/// not reading through `stop` (the other groups' views it reads): each set
+/// can run apart from the others. In `views`' order, each set and the sets
+/// by their first view.
+fn independent_view_sets(
+    index: &DagIndex,
+    views: &[PhysicalASAPNodeId],
+    stop: &HashSet<PhysicalASAPNodeId>,
+) -> Vec<Vec<PhysicalASAPNodeId>> {
+    // Each set's views and the nodes below them.
+    let mut sets: Vec<(Vec<PhysicalASAPNodeId>, BTreeSet<PhysicalASAPNodeId>)> = Vec::new();
+    for &view in views {
+        let mut nodes = index.below(&[view], stop);
+        let mut members = vec![view];
+        // Merge every set sharing a node with this view's.
+        let mut index_of_set = 0;
+        while index_of_set < sets.len() {
+            if sets[index_of_set].1.is_disjoint(&nodes) {
+                index_of_set += 1;
+                continue;
+            }
+            let (more, below) = sets.remove(index_of_set);
+            members.splice(0..0, more);
+            nodes.extend(below);
+        }
+        sets.push((members, nodes));
+    }
+    let mut sets: Vec<Vec<PhysicalASAPNodeId>> = sets
+        .into_iter()
+        .map(|(mut members, _)| {
+            members.sort_by_key(|id| views.iter().position(|v| v == id));
+            members
+        })
+        .collect();
+    sets.sort_by_key(|set| views.iter().position(|v| *v == set[0]));
+    sets
+}
+
 /// Whether `operator` computes each series' rows from that series' input
 /// rows alone, so a run over a subset of the series yields exactly those
 /// series' rows. Conservative: a raw `Scan` that keeps the series
@@ -952,6 +1011,10 @@ pub struct Precompute {
     /// worker pool ([`RunContext::with_parallelism`]: the same states for
     /// any value); 1 (the default) runs each window on its own thread.
     parallelism: usize,
+    /// Whether a window of a group with independent parts
+    /// ([`RefreshGroupRun::parts`]) runs them at once, one thread each;
+    /// default true.
+    split_views: bool,
 }
 
 impl Precompute {
@@ -961,6 +1024,26 @@ impl Precompute {
     pub fn with_parallelism(mut self, parallelism: usize) -> Self {
         self.parallelism = parallelism.max(1);
         self
+    }
+
+    /// Runs the independent parts of a group's window (views sharing no
+    /// node below them) at once, one thread each, when `split`; else as
+    /// one run. The stored rows are the same either way.
+    pub fn with_split_views(mut self, split: bool) -> Self {
+        self.split_views = split;
+        self
+    }
+
+    /// For each refresh group, the runs a window is computed in: its
+    /// independent parts when they run apart, else 1.
+    pub fn view_parts(&self) -> Vec<usize> {
+        self.runs
+            .iter()
+            .map(|run| match self.split_views {
+                true => run.parts.len().max(1),
+                false => 1,
+            })
+            .collect()
     }
 
     /// The runs' raw reads select series by the `Scan`'s label predicates
@@ -1016,8 +1099,10 @@ impl Precompute {
         if missing.is_empty() {
             return Ok(Computed::AlreadyStored);
         }
-        let outputs = {
-            let mut store = RunStore::for_partition(raw_data, views, partition);
+        // One run of `compiled` over the window: its roots' rows, and the
+        // worker pool's CPU it used.
+        let run = |compiled: &CompiledPhysicalDAG| -> Result<(Vec<(u64, Vec<Batch>)>, u64), asap_executor::Error> {
+            let mut store = RunStore::for_partition(raw_data.clone(), views.clone(), partition);
             if !self.label_pushdown {
                 store = store.without_label_pushdown();
             }
@@ -1025,7 +1110,7 @@ impl Precompute {
                 store = store.with_raw_read_counts(counts.clone());
             }
             let store = Arc::new(store);
-            let instance = group.compiled.instantiate(store)?;
+            let instance = compiled.instantiate(store)?;
             let context = RunContext::new(
                 Scope::Ingestion {
                     window_start_ms: start,
@@ -1034,38 +1119,81 @@ impl Precompute {
                 self.limits.clone(),
             )?
             .with_parallelism(self.parallelism);
-            let outputs =
-                block_on(instance.execute_ingestion(group.compiled.roots(), context.clone())?);
+            let outputs = block_on(instance.execute_ingestion(compiled.roots(), context.clone())?)?;
+            let rows = compiled
+                .roots()
+                .iter()
+                .copied()
+                .zip(outputs)
+                .map(|(root, batches)| (root, batches.iter().map(|batch| (**batch).clone()).collect()))
+                .collect();
+            Ok((rows, context.parallel_cpu_ns()))
+        };
+        let outputs = if self.split_views && group.parts.len() > 1 {
+            // The parts at once: all but the first on threads of their own,
+            // whose CPU (and their pool's) counts as this thread's.
+            std::thread::scope(|scope| {
+                let others: Vec<_> = group.parts[1..]
+                    .iter()
+                    .map(|part| {
+                        let run = &run;
+                        scope.spawn(move || {
+                            let started = crate::metrics::thread_cpu_ns();
+                            run(part).map(|(rows, pool_ns)| {
+                                (
+                                    rows,
+                                    pool_ns
+                                        + crate::metrics::thread_cpu_ns().saturating_sub(started),
+                                )
+                            })
+                        })
+                    })
+                    .collect();
+                let mut rows = Vec::new();
+                let mut first = run(&group.parts[0]);
+                for other in others {
+                    let other = other
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    match (&mut first, other) {
+                        (Ok((first_rows, cpu_ns)), Ok((more, more_ns))) => {
+                            first_rows.extend(more);
+                            *cpu_ns += more_ns;
+                        }
+                        (Ok(_), Err(error)) => first = Err(error),
+                        (Err(_), _) => {}
+                    }
+                }
+                let (part_rows, offloaded_ns) = first?;
+                rows.extend(part_rows);
+                crate::metrics::add_offloaded_cpu_ns(offloaded_ns);
+                Ok::<_, asap_executor::Error>(rows)
+            })?
+        } else {
+            let (rows, pool_ns) = run(&group.compiled)?;
             // The pool's work on this run counts as this thread's phase CPU.
-            crate::metrics::add_offloaded_cpu_ns(context.parallel_cpu_ns());
-            outputs?
+            crate::metrics::add_offloaded_cpu_ns(pool_ns);
+            rows
         };
         Ok(self.computed(window.group, missing, outputs))
     }
 
     /// The rows of views `missing` (by index in the group) from a run's
     /// outputs, one per root.
-    fn computed<B: std::ops::Deref<Target = Batch>>(
+    fn computed(
         &self,
         group: usize,
         missing: Vec<usize>,
-        outputs: impl IntoIterator<Item = Vec<B>>,
+        outputs: impl IntoIterator<Item = (u64, Vec<Batch>)>,
     ) -> Computed {
         let group = &self.runs[group];
-        let mut by_root: BTreeMap<u64, Vec<B>> = group
-            .compiled
-            .roots()
-            .iter()
-            .copied()
-            .zip(outputs)
-            .collect();
+        let mut by_root: BTreeMap<u64, Vec<Batch>> = outputs.into_iter().collect();
         Computed::Ran(
             missing
                 .into_iter()
                 .map(|index| {
                     let batches = by_root
                         .remove(&(group.views[index].node_id as u64))
-                        .map(|batches| batches.iter().map(|batch| (**batch).clone()).collect())
                         .unwrap_or_default();
                     (index, batches)
                 })
@@ -1090,6 +1218,18 @@ impl Precompute {
             let outputs = instance
                 .execute_ingestion(run.compiled.roots(), context)?
                 .await?;
+            let outputs =
+                run.compiled
+                    .roots()
+                    .iter()
+                    .copied()
+                    .zip(outputs)
+                    .map(|(root, batches)| {
+                        (
+                            root,
+                            batches.iter().map(|batch| (**batch).clone()).collect(),
+                        )
+                    });
             Ok(this.computed(group, (0..run.views.len()).collect(), outputs))
         }
     }

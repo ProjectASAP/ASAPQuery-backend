@@ -449,7 +449,8 @@ impl EngineHandle {
         let precompute = Arc::new(
             precompute
                 .with_raw_reads(options.label_pushdown, ingestion_raw_reads.clone())
-                .with_parallelism(options.precompute_parallelism),
+                .with_parallelism(options.precompute_parallelism)
+                .with_split_views(options.precompute_split_views),
         );
         // Push mode: the groups the shards build by push.
         let push_groups: Vec<Option<PushGroup>> = match options.precompute_mode {
@@ -1639,11 +1640,15 @@ fn spawn_precompute(
         .metrics
         .precompute_threads
         .store(options.threads as u64, Ordering::Relaxed);
+    let view_parts = precompute.view_parts();
     for (group, &split) in precompute.tasks().split_by_series.iter().enumerate() {
         let parts = if split { options.threads } else { 1 };
         shared.metrics.precompute_windows[group]
             .parts
             .store(parts as u64, Ordering::Relaxed);
+        shared.metrics.precompute_windows[group]
+            .view_parts
+            .store(view_parts[group] as u64, Ordering::Relaxed);
     }
     // Windows taken from the backlog and not yet committed: one at a time
     // when the committer computes them itself; with workers, two per
