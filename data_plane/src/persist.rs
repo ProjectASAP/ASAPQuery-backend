@@ -51,9 +51,8 @@ use asap_executor::summary_kernels::{
 };
 use asap_executor::values::{Batch, SchemaRef, Value};
 use asap_executor::AggregateCore;
-use asap_sketchlib::sketches::hll::HyperLogLogImpl;
 use asap_sketchlib::{
-    Classic, CountMinF64, CountMinSketch, CountMinSketchWithHeap, CountSketch, CountSketchWithHeap,
+    CountMinF64, CountMinSketch, CountMinSketchWithHeap, CountSketch, CountSketchWithHeap,
     DdSketch, Hydra, Kll, Kmv, UnivMon,
 };
 use serde::{Deserialize, Serialize};
@@ -692,47 +691,16 @@ pub(crate) fn decode_stored_state(
     })
 }
 
-/// Each HyperLogLog precision's sketch type, from the executor's
-/// `HllRegisters`.
-macro_rules! hll_precisions {
-    ($($variant:ident($storage:ident, $precision:literal)),* $(,)?) => {
-        /// The precision and ASAPv1 bytes of an HLL state.
-        fn encode_hll(registers: &HllRegisters) -> Option<(u8, Vec<u8>)> {
-            match registers {
-                $(HllRegisters::$variant(hll) => Some(($precision, hll.to_asapv1().ok()?)),)*
-            }
-        }
-
-        /// The HLL state of `precision` the bytes encode.
-        fn decode_hll(precision: u8, asapv1: &[u8]) -> Option<HllRegisters> {
-            use asap_executor::summary_kernels::hll_sketch::hll_registers::*;
-            match precision {
-                $($precision => Some(HllRegisters::$variant(
-                    HyperLogLogImpl::<Classic, $storage>::from_asapv1(asapv1).ok()?,
-                )),)*
-                _ => None,
-            }
-        }
-    };
+/// The precision and ASAPv1 bytes of an HLL state (the executor's
+/// `HllRegisters`, an `asap_sketchlib` `HyperLogLogSparse` per precision).
+fn encode_hll(registers: &HllRegisters) -> Option<(u8, Vec<u8>)> {
+    Some((registers.precision(), registers.to_asapv1().ok()?))
 }
 
-hll_precisions!(
-    P4(HllRegistersP4, 4),
-    P5(HllRegistersP5, 5),
-    P6(HllRegistersP6, 6),
-    P7(HllRegistersP7, 7),
-    P8(HllRegistersP8, 8),
-    P9(HllRegistersP9, 9),
-    P10(HllRegistersP10, 10),
-    P11(HllRegistersP11, 11),
-    P12(HllRegistersP12, 12),
-    P13(HllRegistersP13, 13),
-    P14(HllRegistersP14, 14),
-    P15(HllRegistersP15, 15),
-    P16(HllRegistersP16, 16),
-    P17(HllRegistersP17, 17),
-    P18(HllRegistersP18, 18),
-);
+/// The HLL state of `precision` the bytes encode.
+fn decode_hll(precision: u8, asapv1: &[u8]) -> Option<HllRegisters> {
+    HllRegisters::from_asapv1(precision, asapv1).ok()
+}
 
 /// The Hydra-Count-Min grids of one record, each stored once.
 #[derive(Default)]
