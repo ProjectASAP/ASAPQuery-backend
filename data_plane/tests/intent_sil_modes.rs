@@ -239,6 +239,15 @@ async fn install_options(
         .unwrap(),
     );
     let app = router(state.clone());
+    write_rows(&state, &app, tables).await;
+    common::barrier(&app, EVALUATION_MS).await;
+    state
+}
+
+/// Writes `tables`' rows by Remote Write (each row a sample of the series
+/// `{__name__=table, host, user}`), in time order, and waits until the
+/// ingest shards have taken them.
+async fn write_rows(state: &DataPlane, app: &axum::Router, tables: &BTreeMap<&str, Vec<Row>>) {
     let mut by_time: BTreeMap<i64, Vec<TimeSeries>> = BTreeMap::new();
     for (table, rows) in tables {
         for row in rows {
@@ -263,7 +272,7 @@ async fn install_options(
         }
     }
     for timeseries in by_time.into_values() {
-        common::remote_write(&app, timeseries).await;
+        common::remote_write(app, timeseries).await;
     }
     for _ in 0..1000 {
         if state.engine.queued_samples() == 0 {
@@ -271,8 +280,6 @@ async fn install_options(
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    common::barrier(&app, EVALUATION_MS).await;
-    state
 }
 
 /// In each planning mode: two rounds, each query's answer exact, q2's and
@@ -673,5 +680,143 @@ async fn parallel_query_runs_answer_like_sequential_runs() {
             answers_by_parallelism[0], answers_by_parallelism[1],
             "{mode:?}"
         );
+    }
+}
+
+/// A data plane installing `plan` with nothing written yet.
+fn empty_install(plan: &IntentPlan) -> (Arc<DataPlane>, axum::Router) {
+    let state = Arc::new(
+        DataPlane::with_options(
+            serde_json::to_string(&plan.plan).unwrap(),
+            "http://127.0.0.1:1".into(),
+            EngineOptions {
+                no_forward: true,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+    let app = router(state.clone());
+    (state, app)
+}
+
+/// Late data: a round at T whose last 30 s of rows arrive after the round
+/// started. Without waiting, q1 answers from the rows delivered so far
+/// (a partial window: not the exact answer); with a data wait, the round
+/// waits until the watermark passes T and the windows ending by then are
+/// refreshed, then answers exactly (and records the wait).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_waits_for_its_late_data_and_answers_exactly() {
+    let all = tables();
+    let exact = exact_q1(&all, EVALUATION_MS);
+    let (early, late): (Vec<Row>, Vec<Row>) = all["flows"]
+        .iter()
+        .cloned()
+        .partition(|r| r.ts <= EVALUATION_MS - 30_000);
+    let q1_of = |round: &RoundRecord| -> BTreeMap<String, f64> {
+        rows_of(round, "q1")
+            .into_iter()
+            .map(|(labels, value)| (labels["host"].clone(), value))
+            .collect()
+    };
+    for mode in [
+        IntentPlanningMode::QueryAtATime,
+        IntentPlanningMode::IntentFull,
+    ] {
+        let plan = planned(mode).await;
+        let schedule = IntentSchedule::per_clock_from_intent_plan(&plan, "triage")
+            .unwrap()
+            .remove(0);
+        for wait in [false, true] {
+            let what = format!("{mode:?}, wait {wait}");
+            let (state, app) = empty_install(&plan);
+            write_rows(&state, &app, &BTreeMap::from([("flows", early.clone())])).await;
+            let intent = IntentLoop::new(
+                schedule.clone(),
+                BindMode::ParameterSlot,
+                Duration::from_secs(30),
+            )
+            .unwrap()
+            .with_data_wait(Duration::from_secs(if wait { 20 } else { 0 }));
+            let engine = state.clone();
+            let round =
+                tokio::spawn(
+                    async move { intent.run_round(&engine.engine, 0, EVALUATION_MS).await },
+                );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            write_rows(&state, &app, &BTreeMap::from([("flows", late.clone())])).await;
+            common::barrier(&app, EVALUATION_MS).await;
+            let round = round.await.unwrap();
+            if wait {
+                assert_eq!(q1_of(&round), exact, "{what}");
+                assert!(
+                    round.data_wait_ms >= 250.0,
+                    "{what}: waited {}",
+                    round.data_wait_ms
+                );
+            } else {
+                let answered = round.queries[0].status == QueryStatus::Answered;
+                assert!(
+                    !answered || q1_of(&round) != exact,
+                    "{what}: answered exactly from data not yet delivered?"
+                );
+            }
+            state.engine.stop();
+        }
+    }
+}
+
+/// A round's queries read the store pinned when the round started: after
+/// ingestion moved three hours ahead (evicting the raw samples and
+/// windows of T's window), q1 at T no longer answers from the newest store,
+/// but does, exactly, from the snapshot pinned before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_reads_the_store_pinned_when_it_started() {
+    let all = tables();
+    let exact = exact_q1(&all, EVALUATION_MS);
+    for mode in [
+        IntentPlanningMode::QueryAtATime,
+        IntentPlanningMode::IntentFull,
+    ] {
+        let what = format!("{mode:?}");
+        let plan = planned(mode).await;
+        let schedule = IntentSchedule::per_clock_from_intent_plan(&plan, "triage")
+            .unwrap()
+            .remove(0);
+        let q1_text = schedule.queries[0].query.clone();
+        let state = install(&plan, &all).await;
+        let app = router(state.clone());
+        let (pinned, _) = state
+            .engine
+            .pin_round_snapshot(EVALUATION_MS, Duration::ZERO)
+            .await;
+        // Three hours later: rows of one host, then the barrier.
+        let later = EVALUATION_MS + 3 * 3_600_000;
+        let ahead: Vec<Row> = (0..30)
+            .map(|i| Row {
+                host: "h0".into(),
+                user: "u0".into(),
+                ts: later - 290_000 + i * 10_000,
+                value: 1.0,
+            })
+            .collect();
+        write_rows(&state, &app, &BTreeMap::from([("flows", ahead)])).await;
+        common::barrier(&app, later).await;
+        let newest = state.engine.evaluate(q1_text.clone(), EVALUATION_MS).await;
+        assert!(
+            newest.is_err(),
+            "{what}: the newest store still holds T's window: {newest:?}"
+        );
+        let answer = state
+            .engine
+            .evaluate_in(q1_text, EVALUATION_MS, pinned, None)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let got: BTreeMap<String, f64> = answer
+            .iter()
+            .map(|s| (s.labels["host"].clone(), s.value))
+            .collect();
+        assert_eq!(got, exact, "{what}");
+        state.engine.stop();
     }
 }

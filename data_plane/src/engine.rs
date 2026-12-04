@@ -744,7 +744,7 @@ impl EngineHandle {
     pub async fn evaluate(&self, query: String, time_ms: i64) -> Result<Answer, Unanswered> {
         let started = std::time::Instant::now();
         let metrics = self.shared.metrics.query(&query);
-        let answer = self.run_on_worker(query, time_ms, None, None).await;
+        let answer = self.run_on_worker(query, time_ms, None, false, None).await;
         if let Some(metrics) = metrics {
             metrics.latency.observe(started.elapsed().as_secs_f64());
         }
@@ -760,7 +760,55 @@ impl EngineHandle {
         time_ms: i64,
         slots: Vec<SlotBinding>,
     ) -> Result<Answer, Unanswered> {
-        self.run_on_worker(query, time_ms, None, Some(slots)).await
+        self.run_on_worker(query, time_ms, None, false, Some(slots))
+            .await
+    }
+
+    /// [`Self::evaluate`] (with `slots`: [`Self::evaluate_bound`]) over
+    /// `snapshot`, which every query of an intent round reads.
+    pub async fn evaluate_in(
+        &self,
+        query: String,
+        time_ms: i64,
+        snapshot: Arc<Snapshot>,
+        slots: Option<Vec<SlotBinding>>,
+    ) -> Result<Answer, Unanswered> {
+        self.run_on_worker(query, time_ms, Some(snapshot), false, slots)
+            .await
+    }
+
+    /// The store an intent round at `time_ms` reads, pinned once for all
+    /// its queries: a query that runs late in a slow round reads the
+    /// samples and windows that were kept when the round started, not a
+    /// store already evicted past its window's start. With `max_wait`,
+    /// first waits (at most that long) until every sample at or before
+    /// `time_ms` has arrived (the watermark has passed it) and every window
+    /// ending by then is refreshed, so a round never answers from data its
+    /// producer has not delivered yet. Returns the snapshot and how long it
+    /// waited.
+    pub async fn pin_round_snapshot(
+        &self,
+        time_ms: i64,
+        max_wait: std::time::Duration,
+    ) -> (Arc<Snapshot>, std::time::Duration) {
+        let started = std::time::Instant::now();
+        if !max_wait.is_zero() {
+            let deadline = tokio::time::Instant::now() + max_wait;
+            let mut arrived = false;
+            while tokio::time::Instant::now() < deadline {
+                if self.shared.published.watermark_ms() >= Some(time_ms) {
+                    arrived = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // The watermark has closed every window ending by `time_ms`;
+            // the barrier only waits for their refreshes to commit.
+            if arrived {
+                let _ = tokio::time::timeout_at(deadline, self.advance_watermark(time_ms)).await;
+            }
+        }
+        (self.snapshot(), started.elapsed())
     }
 
     /// Evaluates one step of a range query over `snapshot`, which every
@@ -774,7 +822,7 @@ impl EngineHandle {
         time_ms: i64,
         snapshot: Arc<Snapshot>,
     ) -> Result<Answer, Unanswered> {
-        self.run_on_worker(query, time_ms, Some(snapshot), None)
+        self.run_on_worker(query, time_ms, Some(snapshot), true, None)
             .await
     }
 
@@ -793,7 +841,8 @@ impl EngineHandle {
         &self,
         query: String,
         time_ms: i64,
-        range_step: Option<Arc<Snapshot>>,
+        snapshot: Option<Arc<Snapshot>>,
+        range_step: bool,
         bound: Option<Vec<SlotBinding>>,
     ) -> Result<Answer, Unanswered> {
         let stopped = || Unanswered::Execution("the query workers have stopped".into());
@@ -802,6 +851,7 @@ impl EngineHandle {
             .send(QueryJob {
                 query,
                 time_ms,
+                snapshot,
                 range_step,
                 bound,
                 reply,
@@ -958,8 +1008,11 @@ fn admit(queued: u64, count: u64, max_queued: u64) -> Result<u64, IngestError> {
 struct QueryJob {
     query: String,
     time_ms: i64,
-    /// One step of a range query, and the snapshot every step reads.
-    range_step: Option<Arc<Snapshot>>,
+    /// The snapshot the run reads (every step of a range query, every
+    /// query of an intent round); `None`: the newest when the run starts.
+    snapshot: Option<Arc<Snapshot>>,
+    /// One step of a range query (for the metrics).
+    range_step: bool,
     /// An intent query's holes bound to these values
     /// ([`QueryEngine::evaluate_bound`]); `None`: as planned.
     bound: Option<Vec<SlotBinding>>,
@@ -1009,7 +1062,7 @@ fn spawn_query_workers(
                 // A bug in one run must not take the worker down: it
                 // answers that run with the error and keeps serving.
                 let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let snapshot = match &job.range_step {
+                    let snapshot = match &job.snapshot {
                         Some(snapshot) => snapshot.clone(),
                         None => Arc::new(query.snapshot(&shared.published)),
                     };
@@ -1031,8 +1084,8 @@ fn spawn_query_workers(
                 });
                 if let Some(metrics) = shared.metrics.query(&job.query) {
                     match job.range_step {
-                        None => metrics.run.record(timer),
-                        Some(_) => metrics.range_step_run.record(timer),
+                        false => metrics.run.record(timer),
+                        true => metrics.range_step_run.record(timer),
                     };
                 }
                 let _ = job.reply.send(answer);

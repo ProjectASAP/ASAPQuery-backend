@@ -218,6 +218,11 @@ struct Args {
     /// The longest one intent query may run before it fails as timed out.
     #[arg(long, default_value_t = 30_000)]
     intent_query_timeout_ms: u64,
+    /// The longest a round waits, before its queries run, for every sample
+    /// at or before its evaluation time to arrive (the watermark to pass
+    /// it) and the windows ending by then to be refreshed; 0: no wait.
+    #[arg(long, default_value_t = 30_000)]
+    intent_data_wait_ms: u64,
     /// How bound values reach a downstream query: `parameter-slot` (the
     /// planner's placeholders replaced in the plan) or the fallback
     /// `filter-grouped-result` (a grouped answer filtered by the values).
@@ -311,6 +316,9 @@ async fn main() -> anyhow::Result<()> {
                     args.intent_bind_mode,
                     Duration::from_millis(args.intent_query_timeout_ms),
                 )
+                .map(|intent| {
+                    intent.with_data_wait(Duration::from_millis(args.intent_data_wait_ms))
+                })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let first_evaluation_ms = args
