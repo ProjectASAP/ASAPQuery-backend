@@ -41,6 +41,10 @@ pub enum CompactKind {
     Counter,
     /// Exact last two samples: two of (`present`, `timestamp`, `value`).
     LastTwoSamples,
+    /// Exact sum of squared deviations (a standard deviation's or
+    /// variance's state): `count` (u64), `mean`, `sum_squared_deviations`
+    /// (f64); an empty one is all zero.
+    SumOfSquaredDeviations,
 }
 
 impl CompactKind {
@@ -53,6 +57,7 @@ impl CompactKind {
             Self::MinMax => 4,
             Self::Counter => 5,
             Self::LastTwoSamples => 6,
+            Self::SumOfSquaredDeviations => 7,
         }
     }
 
@@ -64,6 +69,7 @@ impl CompactKind {
             4 => Self::MinMax,
             5 => Self::Counter,
             6 => Self::LastTwoSamples,
+            7 => Self::SumOfSquaredDeviations,
             _ => return None,
         })
     }
@@ -77,6 +83,7 @@ impl CompactKind {
             Self::MinMax => 16,
             Self::Counter => 56,
             Self::LastTwoSamples => 48,
+            Self::SumOfSquaredDeviations => 24,
         })
     }
 }
@@ -695,6 +702,13 @@ fn put_record(
                 }
             }
         }
+        (CompactKind::SumOfSquaredDeviations, [0, 0, 0]) => out.ints.push(0),
+        (CompactKind::SumOfSquaredDeviations, [count, mean, squared_deviations]) if *count > 0 => {
+            out.ints.push(1);
+            put_uvarint(&mut out.ints, *count);
+            out.floats[0].push(*mean);
+            out.floats[1].push(*squared_deviations);
+        }
         _ => return false,
     }
     true
@@ -817,6 +831,13 @@ fn record(
                 }
             }
             &words[..6]
+        }
+        (CompactKind::SumOfSquaredDeviations, 0) => &words[..3],
+        (CompactKind::SumOfSquaredDeviations, 1) => {
+            words[0] = reader.uvarint()?;
+            words[1] = reader.float(0)?;
+            words[2] = reader.float(1)?;
+            &words[..3]
         }
         _ => return None,
     };
@@ -981,6 +1002,31 @@ mod tests {
 
     fn words(words: &[u64]) -> Vec<u8> {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// A sum-of-squared-deviations column (count, mean, sum of squared
+    /// deviations) decodes to the bytes it was encoded from: an empty
+    /// record (all zero, one tag byte), records of a large mean and a
+    /// NaN, and one the executor never writes (count 0, mean non-zero,
+    /// kept whole).
+    #[test]
+    fn compact_sum_of_squared_deviations_columns_rebuild_the_records() {
+        let f = f64::to_bits;
+        let states = vec![
+            words(&[0, 0, 0]),
+            words(&[3, f(7.0 / 3.0), f(14.0 / 3.0)]),
+            words(&[10_000, f(1e9 + 0.25), f(3_367.5)]),
+            words(&[2, f(f64::NAN), f(f64::NAN)]),
+            words(&[0, f(1.0), 0]),
+        ];
+        assert_eq!(
+            round_trip(CompactKind::SumOfSquaredDeviations, &states),
+            states
+        );
+        assert_eq!(
+            CompactKind::from_code(CompactKind::SumOfSquaredDeviations.code()),
+            Some(CompactKind::SumOfSquaredDeviations)
+        );
     }
 
     /// Every exact record kind decodes to the bytes it was encoded from,
