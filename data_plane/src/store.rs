@@ -712,6 +712,9 @@ pub struct RunStore {
     label_pushdown: bool,
     /// Where the run counts its raw reads' rows.
     raw_read_counts: Option<Arc<RawReadCounts>>,
+    /// Whether a raw read reads the ingest shards on rayon's worker
+    /// threads (the batches keep the shard order).
+    parallel_shard_reads: bool,
 }
 
 impl RunStore {
@@ -736,6 +739,7 @@ impl RunStore {
             missing_rows: Mutex::new(None),
             label_pushdown: true,
             raw_read_counts: None,
+            parallel_shard_reads: false,
         }
     }
 
@@ -743,6 +747,13 @@ impl RunStore {
     /// (for comparison).
     pub fn without_label_pushdown(mut self) -> Self {
         self.label_pushdown = false;
+        self
+    }
+
+    /// Raw reads read the ingest shards in parallel (`true`) or one after
+    /// another; the batches and their order are the same.
+    pub fn with_parallel_shard_reads(mut self, parallel: bool) -> Self {
+        self.parallel_shard_reads = parallel;
         self
     }
 
@@ -799,17 +810,31 @@ impl DataStore for RunStore {
         } else {
             &unselected
         };
-        let mut batches = Vec::new();
-        let mut rows_in_time_range = 0;
-        for shard in self.raw_data.iter() {
-            let read = shard
+        let read_shard = |shard: &Arc<RawData>| {
+            shard
                 .read(
                     metric,
                     request,
                     self.raw_reads.as_deref(),
                     self.partition.as_ref(),
                 )
-                .inspect_err(|error| self.record_missing(error))?;
+                .inspect_err(|error| self.record_missing(error))
+        };
+        let reads: Vec<RawRead> = if self.parallel_shard_reads && self.raw_data.len() > 1 {
+            use rayon::prelude::*;
+            self.raw_data
+                .par_iter()
+                .map(read_shard)
+                .collect::<Result<_, _>>()?
+        } else {
+            self.raw_data
+                .iter()
+                .map(read_shard)
+                .collect::<Result<_, _>>()?
+        };
+        let mut batches = Vec::new();
+        let mut rows_in_time_range = 0;
+        for read in reads {
             rows_in_time_range += read.rows_in_time_range;
             batches.extend(read.batches);
         }
