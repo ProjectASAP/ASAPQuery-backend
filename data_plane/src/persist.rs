@@ -977,7 +977,12 @@ mod tests {
             }
             SketchKernel::Hll(_) => {
                 let hll = any.downcast_ref::<HllSketchAccumulator>().unwrap();
-                hll.registers().iter().map(|&r| f64::from(r)).collect()
+                // The state's estimate and its ASAPv1 bytes (sparse or
+                // dense), so a round trip must keep the exact state.
+                let sketch = hll.sketch();
+                let mut out = vec![sketch.estimate() as f64];
+                out.extend(sketch.to_asapv1().unwrap().iter().map(|&b| f64::from(b)));
+                out
             }
             SketchKernel::WeightedFrequency(_) => {
                 let frequency = any.downcast_ref::<WeightedFrequency>().unwrap();
