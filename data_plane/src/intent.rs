@@ -693,7 +693,14 @@ impl IntentLoop {
                         let started = Instant::now();
                         let result = tokio::time::timeout(
                             self.query_timeout,
-                            bind_and_run(self.mode, runner, pinned, query, &record.bindings, time_ms),
+                            bind_and_run(
+                                self.mode,
+                                runner,
+                                pinned,
+                                query,
+                                &record.bindings,
+                                time_ms,
+                            ),
                         )
                         .await;
                         (i, record, started, Instant::now(), result)
