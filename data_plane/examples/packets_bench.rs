@@ -34,9 +34,10 @@ use data_plane::remote_write::{encode, Label, Sample, TimeSeries, WriteRequest};
 use data_plane::{router, DataPlane};
 use tower::ServiceExt;
 
-/// Event time of the stream's epoch: 2023-11-14, a multiple of 10 s, in
+/// Event time of the stream's epoch: 2023-11-14, a whole hour (windows of
+/// every width up to an hour end on it), in
 /// the past (the data plane drops samples from the future).
-const EPOCH_MS: i64 = 1_700_000_000_000;
+const EPOCH_MS: i64 = 1_699_999_200_000;
 const REQUEST_MS: i64 = 250;
 const ROUND_MS: i64 = 10_000;
 
@@ -154,6 +155,8 @@ async fn main() {
         no_forward: true,
         ..EngineOptions::default()
     };
+    // Every row from the epoch on is fed: the first windows are complete.
+    options.ingestion.stream_start_ms = Some(EPOCH_MS);
     if let Some(threads) = env_usize("INGEST_THREADS") {
         options.ingest_threads = threads;
     }
@@ -261,60 +264,105 @@ async fn main() {
         (rows.len() * std::mem::size_of::<Packet>()) as f64 / 1048576.0,
     );
 
-    // Rounds, 10 s apart, the last at the barrier.
-    let schedule = IntentSchedule::per_clock_from_intent_plan(&plan, intent_name)
-        .unwrap()
-        .remove(0);
-    let intent =
-        IntentLoop::new(schedule, BindMode::ParameterSlot, Duration::from_secs(600)).unwrap();
+    // Rounds `ROUND_STEP_MS` apart (10 s by default), the last at the
+    // barrier; the first clock's queries, or every clock's (`ALL_CLOCKS=1`).
+    let step_ms = std::env::var("ROUND_STEP_MS").map_or(ROUND_MS, |v| v.parse().unwrap());
+    let mut schedules = IntentSchedule::per_clock_from_intent_plan(&plan, intent_name).unwrap();
+    if std::env::var("ALL_CLOCKS").is_err() {
+        schedules.truncate(1);
+    }
+    let intents: Vec<IntentLoop> = schedules
+        .into_iter()
+        .map(|s| IntentLoop::new(s, BindMode::ParameterSlot, Duration::from_secs(600)).unwrap())
+        .collect();
     let mut answers = std::env::var("ANSWERS_OUT")
         .ok()
         .map(|path| std::fs::File::create(path).unwrap());
+    let mut exact_failures = 0;
     for round in 0..rounds {
-        let time_ms = EPOCH_MS + feed_ms - (rounds - 1 - round) * ROUND_MS;
-        let cpu_before = thread_cpu_seconds();
-        let record = intent.run_round(&state.engine, round as u64, time_ms).await;
-        let cpu_after = thread_cpu_seconds();
-        let cpu: f64 = cpu_after
-            .iter()
-            .map(|(name, after)| after - cpu_before.get(name).copied().unwrap_or(0.0))
-            .sum();
-        let latencies: Vec<String> = record
-            .queries
-            .iter()
-            .map(|q| {
-                format!(
-                    "{} {:?} {} rows {}",
-                    q.query_id,
-                    q.status,
-                    q.latency_ms.map_or("-".into(), |l| format!("{l:.1} ms")),
-                    q.answer.len()
-                )
-            })
-            .collect();
-        println!(
-            "round {round} at +{} s: {:.1} ms, cpu {cpu:.2} s; {}",
-            (time_ms - EPOCH_MS) / 1000,
-            record.duration_ms,
-            latencies.join("; ")
-        );
-        if let Some(file) = answers.as_mut() {
-            for q in &record.queries {
-                let mut rows: Vec<String> = q
+        let time_ms = EPOCH_MS + feed_ms - (rounds - 1 - round) * step_ms;
+        for intent in &intents {
+            let cpu_before = thread_cpu_seconds();
+            let record = intent.run_round(&state.engine, round as u64, time_ms).await;
+            let cpu_after = thread_cpu_seconds();
+            let cpu: f64 = cpu_after
+                .iter()
+                .map(|(name, after)| after - cpu_before.get(name).copied().unwrap_or(0.0))
+                .sum();
+            let latencies: Vec<String> = record
+                .queries
+                .iter()
+                .map(|q| {
+                    format!(
+                        "{} {:?} {} rows {}{}",
+                        q.query_id,
+                        q.status,
+                        q.latency_ms.map_or("-".into(), |l| format!("{l:.1} ms")),
+                        q.answer.len(),
+                        q.error
+                            .as_deref()
+                            .map_or(String::new(), |e| format!(" ERROR {e}"))
+                    )
+                })
+                .collect();
+            println!(
+                "round {round} at +{} s: {:.1} ms, cpu {cpu:.2} s; {}",
+                (time_ms - EPOCH_MS) / 1000,
+                record.duration_ms,
+                latencies.join("; ")
+            );
+            // Exact check of the per-proto byte sums (`proto_<window>`).
+            for q in record
+                .queries
+                .iter()
+                .filter(|q| q.query_id.starts_with("proto_"))
+            {
+                let window_ms = match q.query_id.rsplit('_').next() {
+                    Some("1m") => 60_000,
+                    Some("5m") => 300_000,
+                    Some("1h") => 3_600_000,
+                    _ => continue,
+                };
+                let (start, end) = (time_ms - EPOCH_MS - window_ms, time_ms - EPOCH_MS);
+                let mut exact: std::collections::BTreeMap<String, f64> = Default::default();
+                for p in rows.iter().filter(|p| start < p.ts_ms && p.ts_ms <= end) {
+                    *exact.entry(p.proto.to_string()).or_default() += p.bytes as f64;
+                }
+                let got: std::collections::BTreeMap<String, f64> = q
                     .answer
                     .iter()
-                    .map(|r| format!("{:?} {:?}", r.labels, r.value))
+                    .map(|r| (r.labels.get("proto").cloned().unwrap_or_default(), r.value))
                     .collect();
-                rows.sort();
-                let line = serde_json::json!({
-                    "round": round, "time_ms": time_ms, "query": q.query_id,
-                    "status": format!("{:?}", q.status), "bindings": format!("{:?}", q.bindings),
-                    "rows": rows,
-                });
-                writeln!(file, "{line}").unwrap();
+                if got != exact {
+                    exact_failures += 1;
+                    println!(
+                        "  EXACT MISMATCH {} at +{} s: got {got:?} exact {exact:?}",
+                        q.query_id,
+                        end / 1000
+                    );
+                } else {
+                    println!("  exact ok {} at +{} s", q.query_id, end / 1000);
+                }
+            }
+            if let Some(file) = answers.as_mut() {
+                for q in &record.queries {
+                    let mut rows: Vec<String> = q
+                        .answer
+                        .iter()
+                        .map(|r| format!("{:?} {:?}", r.labels, r.value))
+                        .collect();
+                    rows.sort();
+                    let line = serde_json::json!({
+                        "round": round, "time_ms": time_ms, "query": q.query_id,
+                        "status": format!("{:?}", q.status), "bindings": format!("{:?}", q.bindings),
+                        "rows": rows,
+                    });
+                    writeln!(file, "{line}").unwrap();
+                }
             }
         }
     }
+    println!("exact mismatches: {exact_failures}");
     let (peak_mib, _) = rss_mib();
     println!("RSS peak after rounds {peak_mib:.0} MiB");
     state.engine.stop();
