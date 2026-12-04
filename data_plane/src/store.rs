@@ -599,16 +599,20 @@ impl RawData {
     /// Compacts each pane ending at or before `watermark_ms` into one chunk:
     /// no more samples are expected for it (a late one adds a chunk, which
     /// the next call compacts).
-    pub fn seal_through(&mut self, watermark_ms: i64) {
+    /// Whether it compacted any pane.
+    pub fn seal_through(&mut self, watermark_ms: i64) -> bool {
+        let mut compacted_any = false;
         for metric in self.by_metric.values_mut() {
             for (_, pane) in metric.panes.range_mut(..=watermark_ms) {
                 let unsorted = |chunk: &Arc<Chunk>| !chunk.fields.is_empty() && !chunk.sorted;
                 if pane.len() > 1 || pane.iter().any(unsorted) {
                     let compacted = Chunk::compacted(pane);
                     *pane = compacted.map(Arc::new).into_iter().collect();
+                    compacted_any = true;
                 }
             }
         }
+        compacted_any
     }
 
     /// Evicts `metric`'s samples at or before `oldest_kept_ms`: no read

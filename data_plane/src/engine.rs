@@ -1238,10 +1238,13 @@ fn serve_shard(
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
+                // Compacting is append work; a flush with nothing to compact
+                // is not counted as a run.
                 if let Some(through) = routing.flush_seal_through(newest_ms) {
                     let timer = Timer::start();
-                    Arc::make_mut(&mut raw_data).seal_through(through);
-                    shared.metrics.append.record(timer);
+                    if Arc::make_mut(&mut raw_data).seal_through(through) {
+                        shared.metrics.append.record(timer);
+                    }
                 }
                 // The raw data travels only with a flush, which a window
                 // closing reads; the coordinator lets it go after its pass,
