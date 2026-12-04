@@ -500,6 +500,7 @@ impl Ingestion {
         Routing {
             scanned_metrics: self.scanned_metrics.clone(),
             max_future_ms: millis(self.options.max_future_ms),
+            allowed_lateness_ms: millis(self.options.allowed_lateness_ms),
             cutoffs,
             late_through,
             groups_waiting: self.groups.iter().any(|g| g.refreshed_through.is_none()),
@@ -720,6 +721,10 @@ pub struct Routing {
     /// Each scanned metric's samples at or before this are in a window
     /// every group scanning it has closed (`None`: no group closed one).
     views_closed_through: HashMap<String, Option<i64>>,
+    /// The allowed lateness: a shard whose newest sample is at `t`
+    /// compacts the panes ending at or before `t` minus it when it flushes
+    /// ([`Self::flush_seal_through`]).
+    allowed_lateness_ms: i64,
 }
 
 /// One batch of samples routed by a shard.
@@ -803,6 +808,16 @@ impl Routing {
             routed.stats.samples_accepted += 1;
         }
         routed
+    }
+
+    /// Where a shard whose newest sample is at `newest_ms` compacts its
+    /// panes when it flushes: through the watermark its own samples allow
+    /// (at most the watermark the flush's pass sets, which takes the
+    /// newest sample over every shard). The windows that pass closes then
+    /// read one chunk per pane instead of one per request; a sample that
+    /// arrives later for a compacted pane adds a chunk, as after any seal.
+    pub fn flush_seal_through(&self, newest_ms: Option<i64>) -> Option<i64> {
+        newest_ms.map(|newest| newest.saturating_sub(self.allowed_lateness_ms))
     }
 
     /// Seals and evicts `raw_data` as the ingestion stands: compacts the

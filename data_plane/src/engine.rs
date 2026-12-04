@@ -1222,6 +1222,16 @@ fn serve_shard(
                 continue;
             }
             ShardMessage::Flush => {
+                let routing = shared
+                    .routing
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(through) = routing.flush_seal_through(newest_ms) {
+                    let timer = Timer::start();
+                    Arc::make_mut(&mut raw_data).seal_through(through);
+                    shared.metrics.append.record(timer);
+                }
                 // The raw data travels only with a flush, which a window
                 // closing reads; the coordinator lets it go after its pass,
                 // so appending rarely copies the pane lists it shares.
