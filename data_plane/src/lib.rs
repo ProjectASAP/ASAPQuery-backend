@@ -17,6 +17,7 @@
 pub mod engine;
 pub mod ingestion;
 pub mod intent;
+pub mod label_selection;
 pub mod memory_budget;
 pub mod metrics;
 pub mod persist;

@@ -324,6 +324,11 @@ pub struct Metrics {
     pub view_segments_marked_cold: AtomicU64,
     /// The views' cold tier, when they are persisted.
     pub view_tier: std::sync::OnceLock<std::sync::Arc<crate::store::ViewTier>>,
+    /// Rows of the query runs' raw reads: in their time ranges, and
+    /// returned after label predicate pushdown.
+    pub query_raw_reads: std::sync::Arc<crate::store::RawReadCounts>,
+    /// The same counts for the ingestion runs' raw reads.
+    pub ingestion_raw_reads: std::sync::Arc<crate::store::RawReadCounts>,
 }
 
 impl Metrics {
@@ -365,6 +370,8 @@ impl Metrics {
             view_file_bytes: AtomicU64::new(0),
             view_segments_marked_cold: AtomicU64::new(0),
             view_tier: std::sync::OnceLock::new(),
+            query_raw_reads: std::sync::Arc::default(),
+            ingestion_raw_reads: std::sync::Arc::default(),
         }
     }
 
@@ -572,6 +579,34 @@ pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
         "Raw-data panes held, over every metric.",
         load(&metrics.raw_data_panes),
     );
+    for (scope, counts) in [
+        ("query", &metrics.query_raw_reads),
+        ("ingestion", &metrics.ingestion_raw_reads),
+    ] {
+        for (name, help, value) in [
+            (
+                "raw_reads_total",
+                "Raw reads of the runs.",
+                &counts.reads,
+            ),
+            (
+                "raw_read_rows_in_time_range_total",
+                "Rows of the series read in the runs' raw reads' time ranges, before label predicate pushdown.",
+                &counts.rows_in_time_range,
+            ),
+            (
+                "raw_read_rows_returned_total",
+                "Rows the runs' raw reads returned, after label predicate pushdown.",
+                &counts.rows_returned,
+            ),
+        ] {
+            let _ = writeln!(
+                out,
+                "# HELP asap_{scope}_{name} {help}\n# TYPE asap_{scope}_{name} counter\nasap_{scope}_{name} {}",
+                load(value)
+            );
+        }
+    }
     gauge(
         &mut out,
         "asap_view_bytes",

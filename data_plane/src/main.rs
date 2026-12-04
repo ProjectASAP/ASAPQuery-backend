@@ -128,6 +128,11 @@ struct Args {
     /// of once per evaluation time (for comparison).
     #[arg(long)]
     no_shared_results: bool,
+    /// Read every series of a raw read's time range (query and ingestion
+    /// runs), whatever the `Scan`'s label predicates (for comparison; the
+    /// answers are the same).
+    #[arg(long)]
+    no_label_pushdown: bool,
     /// How long a query-time result is kept behind the watermark.
     #[arg(long, default_value_t = EngineOptions::default().query_time_results_retention_ms)]
     query_time_results_retention_ms: u64,
@@ -236,6 +241,7 @@ async fn main() -> anyhow::Result<()> {
                 run_memory_limit_bytes: args.run_memory_limit_bytes,
                 query_threads: args.query_threads,
                 share_one_evaluation_results: !args.no_shared_results,
+                label_pushdown: !args.no_label_pushdown,
                 query_time_results_retention_ms: args.query_time_results_retention_ms,
                 query_time_results_max_bytes: args.query_time_results_max_bytes,
                 result_cache: !args.no_result_cache,
