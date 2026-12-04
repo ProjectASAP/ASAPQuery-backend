@@ -39,7 +39,7 @@ form_urlencoded = "1"
 
 [dev-dependencies]
 # Parses SIL intents for the intent round loop's end-to-end test.
-asap-frontend-sil = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "3f95d9eebbb43c4e0205af4b5b5e8af9d4f517e2" }
+asap-frontend-sil = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "709f1ef5d07494f0db7ff70a63e3792d2b0193e8" }
 # Paused time for the intent loop's latency and overrun tests.
 tokio = { workspace = true, features = ["test-util"] }
 control_plane.workspace = true
