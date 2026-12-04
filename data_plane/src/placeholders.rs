@@ -12,7 +12,7 @@
 //! without naming each operator; a placeholder left in a form it does not
 //! know is an error rather than a silently empty answer.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use asap_executor::planner::ir::scalar::expr_ir::ScalarValue;
 use asap_executor::planner::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
@@ -88,11 +88,7 @@ pub fn bind_json(json: &mut Json, slot: &SlotBinding) -> Result<bool, String> {
             slot.values
         ));
     }
-    let rewrite = Rewrite {
-        placeholders: &placeholders,
-        values: &values,
-        position: slot.position,
-    };
+    let rewrite = Rewrite::new(&placeholders, &values, slot.position);
     let changed = rewrite.apply(json);
     if let Some(left) = rewrite.find(json) {
         return Err(format!(
@@ -136,20 +132,54 @@ fn parse_integer(text: &str) -> Option<i64> {
 
 /// One slot's rewrite of serialized plan parts.
 struct Rewrite<'a> {
-    placeholders: &'a [Json],
+    /// The placeholders' JSON text: a plan part is looked up here, not
+    /// compared with each placeholder (a slot may hold thousands, and a
+    /// plan holds every query's).
+    placeholders: HashSet<String>,
+    /// The text of each `Utf8` placeholder.
+    placeholder_texts: HashSet<&'a str>,
     values: &'a [Json],
     position: SlotPosition,
 }
 
-impl Rewrite<'_> {
+impl<'a> Rewrite<'a> {
+    fn new(placeholders: &'a [Json], values: &'a [Json], position: SlotPosition) -> Self {
+        Self {
+            placeholders: placeholders.iter().map(Json::to_string).collect(),
+            placeholder_texts: placeholders
+                .iter()
+                .filter_map(|p| p.get("Utf8").and_then(Json::as_str))
+                .collect(),
+            values,
+            position,
+        }
+    }
+
+    /// Whether `json` is one of the placeholders. A serialized scalar is a
+    /// bare JSON scalar or a one-field object holding one (`{"Utf8": ..}`),
+    /// so anything deeper is not looked up.
+    fn is_placeholder(&self, json: &Json) -> bool {
+        let shallow = match json {
+            Json::Object(fields) => {
+                fields.len() == 1
+                    && fields
+                        .values()
+                        .all(|value| !value.is_object() && !value.is_array())
+            }
+            Json::Array(_) => false,
+            _ => true,
+        };
+        shallow && self.placeholders.contains(&json.to_string())
+    }
+
     /// Whether `json` is one of the placeholders, bare (`Some(false)`) or as
     /// a literal expression (`Some(true)`).
     fn placeholder(&self, json: &Json) -> Option<bool> {
-        if self.placeholders.contains(json) {
+        if self.is_placeholder(json) {
             return Some(false);
         }
         let literal = json.as_object().filter(|o| o.len() == 1)?.get("Literal")?;
-        self.placeholders.contains(literal).then_some(true)
+        self.is_placeholder(literal).then_some(true)
     }
 
     /// The values, bare or as literal expressions.
@@ -225,12 +255,11 @@ impl Rewrite<'_> {
 
     /// A placeholder still in `json`, as text.
     fn find(&self, json: &Json) -> Option<String> {
-        if self.placeholders.contains(json) {
+        if self.is_placeholder(json) {
             return Some(json.to_string());
         }
         if let Json::String(text) = json {
-            let as_text = |p: &Json| p.get("Utf8").and_then(Json::as_str) == Some(text.as_str());
-            if self.placeholders.iter().any(as_text) {
+            if self.placeholder_texts.contains(text.as_str()) {
                 return Some(json.to_string());
             }
         }
