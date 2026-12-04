@@ -386,6 +386,68 @@ mod tests {
         assert!(error.contains("__sil_Y_0"), "{error}");
     }
 
+    /// Binding one slot of a plan that holds many large IN-list holes (an
+    /// intent with a dozen dependent queries, 2000 planned values each)
+    /// costs time linear in the plan's size, not in the plan's size times
+    /// the slot's placeholder count: each value is looked up, not compared
+    /// with every placeholder. (At the x10 scale a quadratic binding took
+    /// ~30 s per bound query.)
+    #[test]
+    fn binding_a_large_plan_is_linear_in_its_size() {
+        let holes = 30;
+        let planned = 2000;
+        let slots: Vec<Vec<ScalarValue>> = (0..holes)
+            .map(|h| {
+                (0..planned)
+                    .map(|i| utf8(&format!("__sil_Y{h}_{i}")))
+                    .collect()
+            })
+            .collect();
+        let eq = |value: &ScalarValue| {
+            json!({"Compare": {"left": column(), "op": "Eq", "right": literal(value),
+                "semantics": "Sql"}})
+        };
+        let nodes: Vec<Json> = slots
+            .iter()
+            .enumerate()
+            .map(|(h, p)| match h % 2 {
+                0 => json!({"id": h, "Filter": {"pred": {"BoolOr": p.iter().map(eq).collect::<Vec<_>>()}}}),
+                _ => json!({"id": h, "Scan": {"predicates": [{"InList": {"expr": column(),
+                    "list": p.iter().map(literal).collect::<Vec<_>>(), "negated": false}}]}}),
+            })
+            .collect();
+        let mut dag = json!({ "nodes": nodes });
+        let values: Vec<String> = (0..1500).map(|i| format!("svc{i}")).collect();
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        let started = std::time::Instant::now();
+        assert!(bind_json(&mut dag, &slot(SlotPosition::InList, &slots[0], &values)).unwrap());
+        assert!(bind_json(&mut dag, &slot(SlotPosition::InList, &slots[1], &values)).unwrap());
+        let elapsed = started.elapsed();
+        assert_eq!(
+            dag["nodes"][0]["Filter"]["pred"]["InList"]["list"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1500
+        );
+        assert_eq!(
+            dag["nodes"][1]["Scan"]["predicates"][0]["InList"]["list"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1500
+        );
+        // The other holes keep their placeholders.
+        assert_eq!(
+            dag["nodes"][2]["Filter"]["pred"],
+            json!({"BoolOr": slots[2].iter().map(eq).collect::<Vec<_>>()})
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "binding took {elapsed:?}"
+        );
+    }
+
     /// An expression without the slot's placeholders is left as it is.
     #[test]
     fn other_expressions_are_unchanged() {
