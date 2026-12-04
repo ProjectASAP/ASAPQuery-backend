@@ -138,6 +138,11 @@ pub struct EngineOptions {
     /// default 1: each window runs on its precompute thread. Above 1 a
     /// window commits sooner for more CPU (the pool's split overhead).
     pub precompute_parallelism: usize,
+    /// Whether a refresh group's views that share no node below them run
+    /// as separate runs of a window, at once, each on its own thread
+    /// (default true): the window commits after its slowest part. The
+    /// stored rows are the same either way.
+    pub precompute_split_views: bool,
     /// Threads of the query worker pool (rayon's global pool, sized once per
     /// process) that runs those parts. Ingest, precompute and persist
     /// threads share the same cores; leave them room on a busy server.
@@ -244,6 +249,7 @@ impl Default for EngineOptions {
             query_threads: std::thread::available_parallelism().map_or(1, usize::from),
             query_parallelism: std::thread::available_parallelism().map_or(1, usize::from),
             precompute_parallelism: 1,
+            precompute_split_views: true,
             query_pool_threads: std::thread::available_parallelism().map_or(1, usize::from),
             query_min_split_rows: None,
             share_one_evaluation_results: true,

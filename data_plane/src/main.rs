@@ -134,6 +134,11 @@ struct Args {
     /// any value): above 1, windows commit sooner for more CPU. Default 1.
     #[arg(long, default_value_t = EngineOptions::default().precompute_parallelism)]
     precompute_parallelism: usize,
+    /// Whether a refresh group's views that share no node below them run
+    /// as separate runs of a window at once, each on its own thread (the
+    /// stored rows are the same either way). Default true.
+    #[arg(long, action = clap::ArgAction::Set, default_value_t = EngineOptions::default().precompute_split_views)]
+    precompute_split_views: bool,
     /// Threads of the query worker pool those parts run on. Ingest,
     /// precompute and persist threads share the cores. Default: the cores.
     #[arg(long, default_value_t = EngineOptions::default().query_pool_threads)]
@@ -266,6 +271,7 @@ async fn main() -> anyhow::Result<()> {
                 query_threads: args.query_threads,
                 query_parallelism: args.query_parallelism,
                 precompute_parallelism: args.precompute_parallelism,
+                precompute_split_views: args.precompute_split_views,
                 query_pool_threads: args.query_pool_threads,
                 share_one_evaluation_results: !args.no_shared_results,
                 label_pushdown: !args.no_label_pushdown,

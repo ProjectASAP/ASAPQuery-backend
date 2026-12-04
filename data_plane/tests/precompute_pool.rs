@@ -518,3 +518,91 @@ async fn a_big_window_split_by_series_is_ready_within_its_deadline() {
         "{label}: the window was ready after {ready:?}"
     );
 }
+
+/// [`view_files`] with a window's independent views (no node in common
+/// below them) run as one run (`split` false) or as one run each on its own
+/// thread; returns the files and whether some group ran in several parts.
+async fn view_files_split(
+    plan: &InstallablePlan,
+    split: bool,
+) -> (BTreeMap<String, Vec<u8>>, u64, bool) {
+    let dir = std::env::temp_dir().join(format!(
+        "precompute-split-{}-{split}-{}",
+        std::process::id(),
+        rand_suffix()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (app, state) = data_plane(
+        plan,
+        EngineOptions {
+            precompute_split_views: split,
+            ..options(1, Some(dir.clone()))
+        },
+    );
+    for (minute, body) in requests(plan, SERIES, START_MS, END_MS)
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(write(&app, body).await, StatusCode::NO_CONTENT);
+        common::barrier(&app, START_MS + (minute as i64 + 1) * 60_000).await;
+    }
+    common::barrier(&app, END_MS).await;
+    let failed = state.engine.stats().windows_failed;
+    let parted = state.engine.render_metrics().lines().any(|line| {
+        line.starts_with("asap_precompute_window_view_parts{")
+            && line.rsplit(' ').next().is_some_and(|parts| parts != "1")
+    });
+    let mut files = BTreeMap::new();
+    let mut directories = vec![dir.clone()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            files.insert(
+                path.strip_prefix(&dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string(),
+                std::fs::read(&path).unwrap(),
+            );
+        }
+    }
+    state.engine.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+    (files, failed, parted)
+}
+
+/// A refresh group's views that share no node below them (views over
+/// different tables, say) are computed as separate runs at once, so a
+/// window commits after its slowest part rather than after all of them.
+/// Every public workload plan without a KLL sketch stores byte-identical
+/// view files either way, no window fails, and some plans have a group run
+/// in several parts.
+#[tokio::test(flavor = "multi_thread")]
+async fn independent_views_of_a_window_run_apart_with_identical_views() {
+    let mut compared = 0;
+    let mut parted = 0;
+    let mut mismatches = Vec::new();
+    for (label, plan) in plans() {
+        if has_kll(&plan) {
+            continue;
+        }
+        let (whole, failed, _) = view_files_split(&plan, false).await;
+        assert_eq!(failed, 0, "{label}: windows failed as one run");
+        let (apart, failed, was_parted) = view_files_split(&plan, true).await;
+        if failed > 0 || apart != whole {
+            mismatches.push(format!(
+                "{label}: {failed} windows failed in parts, files equal: {}",
+                apart == whole
+            ));
+        }
+        compared += 1;
+        parted += usize::from(was_parted);
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    assert!(compared >= 10, "only {compared} plans compared");
+    assert!(parted >= 3, "only {parted} plans had a group run in parts");
+}
