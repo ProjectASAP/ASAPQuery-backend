@@ -28,6 +28,23 @@ pub fn thread_cpu_ns() -> u64 {
     time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
+std::thread_local! {
+    /// CPU time worker threads used for this thread's runs, in ns.
+    static OFFLOADED_CPU_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Charges `ns` of CPU time that worker threads (the query runs' rayon
+/// pool) spent for work this thread waited on, so phases measured on
+/// this thread ([`Timer`], [`PhaseStats::record`]) count it.
+pub fn add_offloaded_cpu_ns(ns: u64) {
+    OFFLOADED_CPU_NS.with(|offloaded| offloaded.set(offloaded.get() + ns));
+}
+
+/// This thread's CPU time plus the worker-thread CPU charged to it.
+fn charged_cpu_ns() -> u64 {
+    thread_cpu_ns() + OFFLOADED_CPU_NS.with(std::cell::Cell::get)
+}
+
 /// The start of one measured phase on the current thread.
 pub struct Timer {
     cpu_ns: u64,
@@ -37,7 +54,7 @@ pub struct Timer {
 impl Timer {
     pub fn start() -> Self {
         Self {
-            cpu_ns: thread_cpu_ns(),
+            cpu_ns: charged_cpu_ns(),
             wall: Instant::now(),
         }
     }
@@ -53,12 +70,13 @@ pub struct PhaseStats {
 
 impl PhaseStats {
     /// Records one run started at `timer`, ending now on the same thread;
-    /// returns its wall time in seconds.
+    /// returns its wall time in seconds. Its CPU time is the thread's plus
+    /// what worker threads spent for it ([`add_offloaded_cpu_ns`]).
     pub fn record(&self, timer: Timer) -> f64 {
         let wall = timer.wall.elapsed();
         self.runs.fetch_add(1, Ordering::Relaxed);
         self.cpu_ns.fetch_add(
-            thread_cpu_ns().saturating_sub(timer.cpu_ns),
+            charged_cpu_ns().saturating_sub(timer.cpu_ns),
             Ordering::Relaxed,
         );
         self.wall_ns
@@ -329,6 +347,14 @@ pub struct Metrics {
     pub query_raw_reads: std::sync::Arc<crate::store::RawReadCounts>,
     /// The same counts for the ingestion runs' raw reads.
     pub ingestion_raw_reads: std::sync::Arc<crate::store::RawReadCounts>,
+    /// Partition tasks the query runs ran on the worker threads
+    /// (`EngineOptions::query_parallelism`).
+    pub query_parallel_tasks: std::sync::Arc<AtomicU64>,
+    /// CPU time those tasks and parallel raw shard reads used on the
+    /// worker threads, in ns; included in the query phases' CPU.
+    pub query_parallel_cpu_ns: std::sync::Arc<AtomicU64>,
+    /// Threads of the query runs' worker pool (0: none).
+    pub query_pool_threads: AtomicU64,
 }
 
 impl Metrics {
@@ -372,6 +398,9 @@ impl Metrics {
             view_tier: std::sync::OnceLock::new(),
             query_raw_reads: std::sync::Arc::default(),
             ingestion_raw_reads: std::sync::Arc::default(),
+            query_parallel_tasks: std::sync::Arc::default(),
+            query_parallel_cpu_ns: std::sync::Arc::default(),
+            query_pool_threads: AtomicU64::new(0),
         }
     }
 
@@ -607,6 +636,22 @@ pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
             );
         }
     }
+    let _ = writeln!(
+        out,
+        "# HELP asap_query_parallel_tasks_total Partition tasks the query runs ran on worker threads.\n# TYPE asap_query_parallel_tasks_total counter\nasap_query_parallel_tasks_total {}",
+        load(&*metrics.query_parallel_tasks)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP asap_query_parallel_cpu_seconds_total CPU time the query runs' worker-thread tasks used (included in phase=\"query\").\n# TYPE asap_query_parallel_cpu_seconds_total counter\nasap_query_parallel_cpu_seconds_total {}",
+        load(&*metrics.query_parallel_cpu_ns) / 1e9
+    );
+    gauge(
+        &mut out,
+        "asap_query_pool_threads",
+        "Threads of the query runs' worker pool.",
+        load(&metrics.query_pool_threads),
+    );
     gauge(
         &mut out,
         "asap_view_bytes",
@@ -923,6 +968,20 @@ pub fn thread_cpu_seconds() -> BTreeMap<String, f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Worker-thread CPU charged to this thread while a phase runs counts
+    /// in that phase (a query run's partition tasks on the pool); charged
+    /// before the phase started, it does not.
+    #[test]
+    fn worker_cpu_charged_to_the_thread_counts_in_its_phase() {
+        let stats = PhaseStats::default();
+        add_offloaded_cpu_ns(7_000_000_000);
+        let timer = Timer::start();
+        add_offloaded_cpu_ns(3_000_000_000);
+        stats.record(timer);
+        let cpu = stats.cpu_ns.load(Ordering::Relaxed);
+        assert!((3_000_000_000..4_000_000_000).contains(&cpu), "{cpu} ns");
+    }
 
     /// A phase records the thread CPU it burns, and the text format names
     /// each phase and query.

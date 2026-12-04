@@ -112,6 +112,16 @@ pub struct QueryEngine {
     label_pushdown: bool,
     /// Where the runs count their raw reads' rows.
     raw_read_counts: Option<Arc<RawReadCounts>>,
+    /// Parts each run splits its grouped builds and merges into
+    /// (`RunContext::with_parallelism`), and where the runs count their
+    /// partition tasks.
+    parallelism: usize,
+    /// `RunContext::with_min_split_rows` for the runs; `None`: default.
+    min_split_rows: Option<usize>,
+    parallel_tasks: Option<(
+        Arc<std::sync::atomic::AtomicU64>,
+        Arc<std::sync::atomic::AtomicU64>,
+    )>,
 }
 
 impl QueryEngine {
@@ -200,6 +210,9 @@ impl QueryEngine {
             result_cache,
             label_pushdown: true,
             raw_read_counts: None,
+            parallelism: 1,
+            min_split_rows: None,
+            parallel_tasks: None,
         })
     }
 
@@ -213,6 +226,23 @@ impl QueryEngine {
 
     /// Raw reads select series by the `Scan`'s label predicates when
     /// `label_pushdown`, and count their rows in `counts`.
+    /// Runs split their grouped builds and merges by group key into
+    /// `parallelism` parts on the worker threads, counting the partition
+    /// tasks in `tasks` and their worker-thread CPU (ns) in `cpu_ns`; raw
+    /// reads then convert ingest shards in parallel.
+    pub fn with_parallelism(
+        mut self,
+        parallelism: usize,
+        min_split_rows: Option<usize>,
+        tasks: Arc<std::sync::atomic::AtomicU64>,
+        cpu_ns: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        self.parallelism = parallelism.max(1);
+        self.min_split_rows = min_split_rows;
+        self.parallel_tasks = Some((tasks, cpu_ns));
+        self
+    }
+
     pub fn with_raw_reads(mut self, label_pushdown: bool, counts: Arc<RawReadCounts>) -> Self {
         self.label_pushdown = label_pushdown;
         self.raw_read_counts = Some(counts);
@@ -234,6 +264,7 @@ impl QueryEngine {
         if !self.label_pushdown {
             store = store.without_label_pushdown();
         }
+        store = store.with_parallel_shard_reads(self.parallelism > 1);
         match &self.raw_read_counts {
             Some(counts) => store.with_raw_read_counts(counts.clone()),
             None => store,
@@ -410,12 +441,11 @@ impl QueryEngine {
             shared.insert(read, self.output_bound(read, time_ms, snapshot, bound)?);
         }
         let run_store = Arc::new(self.run_store(snapshot, shared));
-        run_compiled(&compiled, run_store.clone(), time_ms, &self.limits).map_err(|error| {
-            match run_store.missing_rows() {
+        self.run_compiled(&compiled, run_store.clone(), time_ms)
+            .map_err(|error| match run_store.missing_rows() {
                 Some(missing) => Unanswered::MissingRows(missing),
                 None => Unanswered::Execution(error.to_string()),
-            }
-        })
+            })
     }
 
     /// `node`'s output at `time_ms`: from the query-time partition when it
@@ -451,12 +481,11 @@ impl QueryEngine {
             shared.insert(read, self.output(read, time_ms, snapshot)?);
         }
         let run_store = Arc::new(self.run_store(snapshot, shared));
-        run_compiled(&run.compiled, run_store.clone(), time_ms, &self.limits).map_err(|error| {
-            match run_store.missing_rows() {
+        self.run_compiled(&run.compiled, run_store.clone(), time_ms)
+            .map_err(|error| match run_store.missing_rows() {
                 Some(missing) => Unanswered::MissingRows(missing),
                 None => Unanswered::Execution(error.to_string()),
-            }
-        })
+            })
     }
 }
 
@@ -615,20 +644,49 @@ fn query_time_slot(plan_id: &str, node: PhysicalASAPNodeId) -> anyhow::Result<Ma
     }))?)
 }
 
-/// The batches of `compiled`'s one root in a query run at `time_ms`.
+impl QueryEngine {
+    /// The batches of `compiled`'s one root in a query run at `time_ms`.
+    fn run_compiled(
+        &self,
+        compiled: &CompiledPhysicalDAG,
+        store: std::sync::Arc<crate::store::RunStore>,
+        time_ms: i64,
+    ) -> Result<Vec<Batch>, asap_executor::Error> {
+        let context = RunContext::new(
+            Scope::Query {
+                evaluation_time_ms: time_ms,
+            },
+            self.limits.clone(),
+        )?
+        .with_parallelism(self.parallelism);
+        let context = match self.min_split_rows {
+            Some(rows) => context.with_min_split_rows(rows),
+            None => context,
+        };
+        let batches = run_compiled(compiled, store, context.clone());
+        // The run's work on the worker threads counts as this query's CPU.
+        crate::metrics::add_offloaded_cpu_ns(context.parallel_cpu_ns());
+        if let Some((tasks, cpu_ns)) = &self.parallel_tasks {
+            tasks.fetch_add(
+                context.parallel_tasks() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            cpu_ns.fetch_add(
+                context.parallel_cpu_ns(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        batches
+    }
+}
+
+/// The batches of `compiled`'s one root in a query run in `context`.
 fn run_compiled(
     compiled: &CompiledPhysicalDAG,
     store: std::sync::Arc<crate::store::RunStore>,
-    time_ms: i64,
-    limits: &Limits,
+    context: RunContext,
 ) -> Result<Vec<Batch>, asap_executor::Error> {
     let instance = compiled.instantiate(store)?;
-    let context = RunContext::new(
-        Scope::Query {
-            evaluation_time_ms: time_ms,
-        },
-        limits.clone(),
-    )?;
     block_on(async {
         let mut output = instance.execute(compiled.roots(), context)?.remove(0);
         let mut batches = Vec::new();

@@ -29,6 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::time::Duration;
 
+use futures::StreamExt;
+
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
@@ -570,77 +572,105 @@ impl IntentLoop {
         let mut answers: Vec<Option<Vec<ResultSample>>> = vec![None; queries.len()];
         let mut ends: Vec<Option<Instant>> = vec![None; queries.len()];
         let mut records: Vec<Option<QueryRecord>> = vec![None; queries.len()];
-        for &i in &self.order {
-            let query = &queries[i];
-            let mut record = QueryRecord {
-                query_id: query.query_id.clone(),
-                status: QueryStatus::Answered,
-                latency_ms: None,
-                bindings: Bindings::new(),
-                answer: vec![],
-                error: None,
-            };
-            let mut upstream_missing = false;
-            let mut upstream_not_triggered = false;
-            for dependency in &query.depends_on {
-                let upstream = queries
-                    .iter()
-                    .position(|q| q.query_id == dependency.upstream_query_id)
-                    .expect("checked in new");
-                match &answers[upstream] {
-                    Some(answer) => {
-                        record.bindings.insert(
-                            dependency.variable.clone(),
-                            binding_values(answer, &dependency.output_column),
-                        );
+        // Dataflow: a query starts as soon as every upstream it reads has
+        // finished (the roots at once); queries with no dependency between
+        // them run concurrently, on the runner's query workers.
+        let mut started = vec![false; queries.len()];
+        let mut running = futures::stream::FuturesUnordered::new();
+        loop {
+            let mut progressed = false;
+            for &i in &self.order {
+                let query = &queries[i];
+                let upstreams = || {
+                    query.depends_on.iter().map(|dependency| {
+                        queries
+                            .iter()
+                            .position(|q| q.query_id == dependency.upstream_query_id)
+                            .expect("checked in new")
+                    })
+                };
+                if started[i] || upstreams().any(|upstream| records[upstream].is_none()) {
+                    continue;
+                }
+                started[i] = true;
+                progressed = true;
+                let mut record = QueryRecord {
+                    query_id: query.query_id.clone(),
+                    status: QueryStatus::Answered,
+                    latency_ms: None,
+                    bindings: Bindings::new(),
+                    answer: vec![],
+                    error: None,
+                };
+                let mut upstream_missing = false;
+                let mut upstream_not_triggered = false;
+                for (dependency, upstream) in query.depends_on.iter().zip(upstreams()) {
+                    match &answers[upstream] {
+                        Some(answer) => {
+                            record.bindings.insert(
+                                dependency.variable.clone(),
+                                binding_values(answer, &dependency.output_column),
+                            );
+                        }
+                        None if records[upstream]
+                            .as_ref()
+                            .is_some_and(|r| r.status == QueryStatus::NotTriggered) =>
+                        {
+                            upstream_not_triggered = true
+                        }
+                        None => upstream_missing = true,
                     }
-                    None if records[upstream]
-                        .as_ref()
-                        .is_some_and(|r| r.status == QueryStatus::NotTriggered) =>
-                    {
-                        upstream_not_triggered = true
-                    }
-                    None => upstream_missing = true,
+                }
+                if upstream_missing {
+                    record.status = QueryStatus::SkippedUpstream;
+                    records[i] = Some(record);
+                } else if upstream_not_triggered
+                    || (query.skip_if_empty && record.bindings.values().any(BTreeSet::is_empty))
+                {
+                    record.status = QueryStatus::NotTriggered;
+                    records[i] = Some(record);
+                } else {
+                    running.push(async move {
+                        let started = Instant::now();
+                        let result = tokio::time::timeout(
+                            self.query_timeout,
+                            bind_and_run(self.mode, runner, query, &record.bindings, time_ms),
+                        )
+                        .await;
+                        (i, record, started, Instant::now(), result)
+                    });
                 }
             }
-            if upstream_missing {
-                record.status = QueryStatus::SkippedUpstream;
-            } else if upstream_not_triggered
-                || (query.skip_if_empty && record.bindings.values().any(BTreeSet::is_empty))
-            {
-                record.status = QueryStatus::NotTriggered;
-            } else {
-                let started = Instant::now();
-                let result = tokio::time::timeout(
-                    self.query_timeout,
-                    bind_and_run(self.mode, runner, query, &record.bindings, time_ms),
-                )
-                .await;
-                let ended = Instant::now();
-                ends[i] = Some(ended);
-                record.latency_ms = Some(millis(ended - started));
-                match result {
-                    Ok(Ok(answer)) => {
-                        record.answer = answer
-                            .iter()
-                            .map(|sample| AnswerRow {
-                                labels: (*sample.labels).clone(),
-                                value: sample.value,
-                            })
-                            .collect();
-                        answers[i] = Some(answer);
-                    }
-                    Ok(Err(error)) => {
-                        record.status = QueryStatus::Failed;
-                        record.error = Some(error);
-                    }
-                    Err(_) => {
-                        record.status = QueryStatus::Failed;
-                        record.error = Some(format!(
-                            "timed out after {} ms",
-                            self.query_timeout.as_millis()
-                        ));
-                    }
+            if progressed {
+                // Skipped queries may have made their dependents ready.
+                continue;
+            }
+            let Some((i, mut record, started, ended, result)) = running.next().await else {
+                break;
+            };
+            ends[i] = Some(ended);
+            record.latency_ms = Some(millis(ended - started));
+            match result {
+                Ok(Ok(answer)) => {
+                    record.answer = answer
+                        .iter()
+                        .map(|sample| AnswerRow {
+                            labels: (*sample.labels).clone(),
+                            value: sample.value,
+                        })
+                        .collect();
+                    answers[i] = Some(answer);
+                }
+                Ok(Err(error)) => {
+                    record.status = QueryStatus::Failed;
+                    record.error = Some(error);
+                }
+                Err(_) => {
+                    record.status = QueryStatus::Failed;
+                    record.error = Some(format!(
+                        "timed out after {} ms",
+                        self.query_timeout.as_millis()
+                    ));
                 }
             }
             records[i] = Some(record);
@@ -1288,6 +1318,81 @@ mod tests {
                 (Some(500.0), true, true),
             ]
         );
+    }
+
+    /// Queries of a round with no dependency between them run at once; a
+    /// dependent starts when its upstream ends, not when the round's other
+    /// queries end. q1 100 ms and q2 300 ms (independent), q3 100 ms reads
+    /// q1: q3 ends at 200 ms, the round and the group at 300 ms (one at a
+    /// time: 500 ms).
+    #[tokio::test(start_paused = true)]
+    async fn independent_queries_in_a_round_run_concurrently() {
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 1.0)])
+            .delay("q1", 100)
+            .with("q2", &[(&[("host", "b")], 1.0)])
+            .delay("q2", 300)
+            .with("q3", &[(&[("host", "a")], 1.0)])
+            .delay("q3", 100);
+        let mut schedule = schedule(vec![
+            query("q1", &[], &[]),
+            query("q2", &[], &[]),
+            query("q3", &[("Y", "q1", "host")], &[("Y", "host")]),
+        ]);
+        schedule.group_latency_ms = vec![
+            GroupLatency {
+                query_ids: vec!["q1".into(), "q2".into(), "q3".into()],
+                max_latency_ms: 1000.0,
+            },
+            GroupLatency {
+                query_ids: vec!["q1".into(), "q3".into()],
+                max_latency_ms: 1000.0,
+            },
+        ];
+        let intent = IntentLoop::new(
+            schedule,
+            BindMode::FilterGroupedResult,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let round = intent.run_round(&runner, 0, 1_000).await;
+        assert_eq!(round.duration_ms, 300.0);
+        assert_eq!(record(&round, "q3").latency_ms, Some(100.0));
+        assert_eq!(label_values(record(&round, "q3"), "host"), vec!["a"]);
+        let latency: Vec<_> = round.groups.iter().map(|g| g.latency_ms).collect();
+        assert_eq!(latency, vec![Some(300.0), Some(200.0)]);
+        // Records stay in the order the round lists its queries.
+        let ids: Vec<_> = round.queries.iter().map(|q| q.query_id.as_str()).collect();
+        assert_eq!(ids, vec!["q1", "q2", "q3"]);
+    }
+
+    /// A dependent waits for every upstream it reads: q3 reads q1 (100 ms)
+    /// and q2 (300 ms), so it runs after 300 ms with both bindings.
+    #[tokio::test(start_paused = true)]
+    async fn a_dependent_waits_for_every_upstream() {
+        let runner = FakeRunner::default()
+            .with("q1", &[(&[("host", "a")], 1.0)])
+            .delay("q1", 100)
+            .with("q2", &[(&[("user", "u")], 1.0)])
+            .delay("q2", 300)
+            .with("q3", &[(&[("host", "a"), ("user", "u")], 1.0)])
+            .delay("q3", 50);
+        let intent = intent(vec![
+            query("q1", &[], &[]),
+            query("q2", &[], &[]),
+            query(
+                "q3",
+                &[("Y", "q1", "host"), ("Z", "q2", "user")],
+                &[("Y", "host"), ("Z", "user")],
+            ),
+        ]);
+        let round = intent.run_round(&runner, 0, 1_000).await;
+        assert_eq!(round.duration_ms, 350.0);
+        let q3 = record(&round, "q3");
+        assert_eq!(q3.status, QueryStatus::Answered);
+        assert_eq!(q3.bindings["Y"], values(&["a"]));
+        assert_eq!(q3.bindings["Z"], values(&["u"]));
+        assert_eq!(q3.answer.len(), 1);
     }
 
     /// The dependent query answers for the binding the approximate upstream
