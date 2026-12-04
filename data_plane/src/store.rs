@@ -822,10 +822,18 @@ impl DataStore for RunStore {
         };
         let reads: Vec<RawRead> = if self.parallel_shard_reads && self.raw_data.len() > 1 {
             use rayon::prelude::*;
-            self.raw_data
+            let reads = self
+                .raw_data
                 .par_iter()
-                .map(read_shard)
-                .collect::<Result<_, _>>()?
+                .map(|shard| {
+                    let start = crate::metrics::thread_cpu_ns();
+                    read_shard(shard).map(|read| (read, crate::metrics::thread_cpu_ns() - start))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            // The shards' conversion on the worker threads counts as this
+            // run's CPU, on the thread that waited for it.
+            crate::metrics::add_offloaded_cpu_ns(reads.iter().map(|(_, ns)| ns).sum());
+            reads.into_iter().map(|(read, _)| read).collect()
         } else {
             self.raw_data
                 .iter()

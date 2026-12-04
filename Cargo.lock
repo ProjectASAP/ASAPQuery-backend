@@ -333,7 +333,7 @@ dependencies = [
 [[package]]
 name = "asap-accuracy"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap-types",
  "asap_sketchlib",
@@ -344,7 +344,7 @@ dependencies = [
 [[package]]
 name = "asap-cost"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap-types",
  "asap_sketchlib",
@@ -356,7 +356,7 @@ dependencies = [
 [[package]]
 name = "asap-executor"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "ahash",
  "arrow",
@@ -364,6 +364,8 @@ dependencies = [
  "asap_sketchlib",
  "chrono",
  "futures",
+ "libc",
+ "rayon",
  "regex",
  "serde",
  "serde_json",
@@ -374,7 +376,7 @@ dependencies = [
 [[package]]
 name = "asap-frontend-common"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap-types",
  "serde",
@@ -384,7 +386,7 @@ dependencies = [
 [[package]]
 name = "asap-frontend-metricsql"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap-frontend-common",
  "asap-types",
@@ -395,7 +397,7 @@ dependencies = [
 [[package]]
 name = "asap-frontend-promql"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap-frontend-common",
  "asap-types",
@@ -405,7 +407,7 @@ dependencies = [
 [[package]]
 name = "asap-frontend-sil"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap-types",
  "serde",
@@ -415,7 +417,7 @@ dependencies = [
 [[package]]
 name = "asap-frontend-sql"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap-frontend-common",
  "asap-sql-function-catalog",
@@ -427,7 +429,7 @@ dependencies = [
 [[package]]
 name = "asap-planner"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap-accuracy",
  "asap-cost",
@@ -450,12 +452,12 @@ dependencies = [
 [[package]]
 name = "asap-sql-function-catalog"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 
 [[package]]
 name = "asap-stage0-memo"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap-types",
 ]
@@ -463,7 +465,7 @@ dependencies = [
 [[package]]
 name = "asap-stage1-pass1-per-computation-candidates"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap-types",
  "thiserror 2.0.20",
@@ -472,7 +474,7 @@ dependencies = [
 [[package]]
 name = "asap-stage1-pass2-reuse-candidates"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap-accuracy",
  "asap-types",
@@ -482,7 +484,7 @@ dependencies = [
 [[package]]
 name = "asap-stage2-physical-optimization"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap-types",
 ]
@@ -490,7 +492,7 @@ dependencies = [
 [[package]]
 name = "asap-stage3-plan-selection"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap-accuracy",
  "asap-cost",
@@ -505,7 +507,7 @@ dependencies = [
 [[package]]
 name = "asap-types"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "asap_sketchlib",
  "serde",
@@ -912,6 +914,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -977,6 +998,7 @@ dependencies = [
  "http-body-util",
  "libc",
  "prost",
+ "rayon",
  "reqwest",
  "rmp-serde",
  "ryu",
@@ -1647,7 +1669,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2489,7 +2511,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "metricsql_common"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "chrono",
 ]
@@ -2497,7 +2519,7 @@ dependencies = [
 [[package]]
 name = "metricsql_parser"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b9c7fdfa09f8854d4ae201183637038ee0f6bd36#b9c7fdfa09f8854d4ae201183637038ee0f6bd36"
+source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=74621ba2afb820f576a26c37c067e93b057e3716#74621ba2afb820f576a26c37c067e93b057e3716"
 dependencies = [
  "ahash",
  "chrono",
@@ -2944,7 +2966,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3036,6 +3058,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
 ]
 
 [[package]]
@@ -3192,7 +3234,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3549,7 +3591,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4107,7 +4149,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

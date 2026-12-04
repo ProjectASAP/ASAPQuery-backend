@@ -116,7 +116,12 @@ pub struct QueryEngine {
     /// (`RunContext::with_parallelism`), and where the runs count their
     /// partition tasks.
     parallelism: usize,
-    parallel_tasks: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// `RunContext::with_min_split_rows` for the runs; `None`: default.
+    min_split_rows: Option<usize>,
+    parallel_tasks: Option<(
+        Arc<std::sync::atomic::AtomicU64>,
+        Arc<std::sync::atomic::AtomicU64>,
+    )>,
 }
 
 impl QueryEngine {
@@ -206,6 +211,7 @@ impl QueryEngine {
             label_pushdown: true,
             raw_read_counts: None,
             parallelism: 1,
+            min_split_rows: None,
             parallel_tasks: None,
         })
     }
@@ -222,14 +228,18 @@ impl QueryEngine {
     /// `label_pushdown`, and count their rows in `counts`.
     /// Runs split their grouped builds and merges by group key into
     /// `parallelism` parts on the worker threads, counting the partition
-    /// tasks in `tasks`; raw reads then convert ingest shards in parallel.
+    /// tasks in `tasks` and their worker-thread CPU (ns) in `cpu_ns`; raw
+    /// reads then convert ingest shards in parallel.
     pub fn with_parallelism(
         mut self,
         parallelism: usize,
+        min_split_rows: Option<usize>,
         tasks: Arc<std::sync::atomic::AtomicU64>,
+        cpu_ns: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
         self.parallelism = parallelism.max(1);
-        self.parallel_tasks = Some(tasks);
+        self.min_split_rows = min_split_rows;
+        self.parallel_tasks = Some((tasks, cpu_ns));
         self
     }
 
@@ -649,10 +659,20 @@ impl QueryEngine {
             self.limits.clone(),
         )?
         .with_parallelism(self.parallelism);
+        let context = match self.min_split_rows {
+            Some(rows) => context.with_min_split_rows(rows),
+            None => context,
+        };
         let batches = run_compiled(compiled, store, context.clone());
-        if let Some(tasks) = &self.parallel_tasks {
+        // The run's work on the worker threads counts as this query's CPU.
+        crate::metrics::add_offloaded_cpu_ns(context.parallel_cpu_ns());
+        if let Some((tasks, cpu_ns)) = &self.parallel_tasks {
             tasks.fetch_add(
                 context.parallel_tasks() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            cpu_ns.fetch_add(
+                context.parallel_cpu_ns(),
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
