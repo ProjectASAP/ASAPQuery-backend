@@ -103,6 +103,10 @@ struct Interner {
     /// Label value ids by text, over every label name: equal texts share
     /// one id. Never forgets a value.
     value_ids: ahash::HashMap<Box<str>, u32>,
+    /// One shared `metric` text per metric name, so the series of one
+    /// metric hold the same `Arc` and per-sample code compares it by
+    /// address.
+    metrics: ahash::HashMap<Box<str>, Arc<str>>,
 }
 
 fn interner() -> &'static RwLock<Interner> {
@@ -182,10 +186,19 @@ pub fn intern_pairs<N: AsRef<str>, V: AsRef<str>>(pairs: &[(N, V)]) -> &'static 
             (intern_name(name), value_id)
         })
         .collect();
+    let name = labels.get("__name__").map_or("", String::as_str);
+    let metric = match interner.metrics.get(name) {
+        Some(shared) => shared.clone(),
+        None => {
+            let shared: Arc<str> = name.into();
+            interner.metrics.insert(name.into(), shared.clone());
+            shared
+        }
+    };
     // Never freed: the interner keeps every series.
     let series: &'static Series = Box::leak(Box::new(Series {
         id,
-        metric: labels.get("__name__").map_or("", String::as_str).into(),
+        metric,
         identity: serde_json::to_string(&labels)
             .expect("labels serialize")
             .into(),

@@ -567,7 +567,11 @@ impl RawData {
                 window_end(sample.timestamp_ms, self.pane_width_ms),
             );
             match &mut run {
-                Some((run_key, rows)) if *run_key == key => rows.push(sample),
+                Some((run_key, rows))
+                    if std::ptr::eq(run_key.0, key.0) && run_key.1 == key.1 || *run_key == key =>
+                {
+                    rows.push(sample)
+                }
                 _ => {
                     if let Some((run_key, rows)) = run.take() {
                         by_pane.entry(run_key).or_default().extend(rows);
