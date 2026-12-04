@@ -1137,18 +1137,26 @@ impl Precompute {
                     .iter()
                     .map(|part| {
                         let run = &run;
-                        scope.spawn(move || {
-                            let started = crate::metrics::thread_cpu_ns();
-                            run(part).map(|(rows, pool_ns)| {
-                                (
-                                    rows,
-                                    pool_ns
-                                        + crate::metrics::thread_cpu_ns().saturating_sub(started),
-                                )
+                        std::thread::Builder::new()
+                            .name("precompute-part".into())
+                            .spawn_scoped(scope, move || {
+                                let started = crate::metrics::thread_cpu_ns();
+                                run(part).map(|(rows, pool_ns)| {
+                                    (
+                                        rows,
+                                        pool_ns
+                                            + crate::metrics::thread_cpu_ns()
+                                                .saturating_sub(started),
+                                    )
+                                })
                             })
-                        })
                     })
-                    .collect();
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .map_err(|error| {
+                        asap_executor::Error::Invalid(format!(
+                            "starting a precompute part: {error}"
+                        ))
+                    })?;
                 let mut rows = Vec::new();
                 let mut first = run(&group.parts[0]);
                 for other in others {
