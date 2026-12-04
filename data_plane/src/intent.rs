@@ -152,7 +152,42 @@ pub trait QueryRunner: Sync {
         time_ms: i64,
         slots: &[SlotBinding],
     ) -> impl Future<Output = Result<Answer, Unanswered>> + Send;
+
+    /// The store every query of a round at `time_ms` reads, pinned when the
+    /// round starts (after waiting at most `max_wait` for its data), and how
+    /// long it waited; `None`: each query reads the newest store.
+    fn pin_round(
+        &self,
+        _time_ms: i64,
+        _max_wait: Duration,
+    ) -> impl Future<Output = (Option<RoundSnapshot>, Duration)> + Send {
+        async { (None, Duration::ZERO) }
+    }
+
+    /// [`Self::answer`] over the round's pinned store.
+    fn answer_in(
+        &self,
+        _pinned: Option<&RoundSnapshot>,
+        query: &str,
+        time_ms: i64,
+    ) -> impl Future<Output = Result<Answer, Unanswered>> + Send {
+        self.answer(query, time_ms)
+    }
+
+    /// [`Self::answer_bound`] over the round's pinned store.
+    fn answer_bound_in(
+        &self,
+        _pinned: Option<&RoundSnapshot>,
+        query: &str,
+        time_ms: i64,
+        slots: &[SlotBinding],
+    ) -> impl Future<Output = Result<Answer, Unanswered>> + Send {
+        self.answer_bound(query, time_ms, slots)
+    }
 }
+
+/// The store snapshot every query of one round reads.
+pub type RoundSnapshot = std::sync::Arc<crate::query::Snapshot>;
 
 /// A variable's values in one round, deduplicated and sorted.
 pub type Bindings = BTreeMap<String, BTreeSet<String>>;
@@ -165,6 +200,9 @@ pub struct IntentLoop {
     order: Vec<usize>,
     mode: BindMode,
     query_timeout: Duration,
+    /// How long a round waits for its data before its queries run
+    /// ([`QueryRunner::pin_round`]).
+    data_wait: Duration,
 }
 
 /// What happened to one query in one round.
@@ -237,6 +275,10 @@ pub struct RoundRecord {
     /// How long after its scheduled start it started.
     pub start_lag_ms: f64,
     pub duration_ms: f64,
+    /// How long the round waited for its data before its queries ran
+    /// (included in `duration_ms`).
+    #[serde(default)]
+    pub data_wait_ms: f64,
     /// It ended after the next round's scheduled start.
     pub overrun: bool,
     pub queries: Vec<QueryRecord>,
@@ -545,6 +587,7 @@ impl IntentLoop {
             order,
             mode,
             query_timeout,
+            data_wait: Duration::ZERO,
         })
     }
 
@@ -556,7 +599,21 @@ impl IntentLoop {
             .collect()
     }
 
-    /// Runs round `round` at evaluation time `time_ms`.
+    /// A round first waits at most `data_wait` until every sample at or
+    /// before its evaluation time has arrived and the windows ending by
+    /// then are refreshed (0: it does not wait).
+    pub fn with_data_wait(mut self, data_wait: Duration) -> Self {
+        self.data_wait = data_wait;
+        self
+    }
+
+    /// The round interval of this loop's clock.
+    pub fn round_interval_ms(&self) -> u64 {
+        self.schedule.round_interval_ms
+    }
+
+    /// Runs round `round` at evaluation time `time_ms`: every query reads
+    /// one store pinned when the round starts.
     pub async fn run_round<R: QueryRunner>(
         &self,
         runner: &R,
@@ -564,6 +621,7 @@ impl IntentLoop {
         time_ms: i64,
     ) -> RoundRecord {
         let round_start = Instant::now();
+        let (pinned, waited) = runner.pin_round(time_ms, self.data_wait).await;
         let queries = &self.schedule.queries;
         // Per query: its answer when it was answered, and when its run
         // ended (group latency runs from the round's start to it).
@@ -613,7 +671,14 @@ impl IntentLoop {
                 let started = Instant::now();
                 let result = tokio::time::timeout(
                     self.query_timeout,
-                    bind_and_run(self.mode, runner, query, &record.bindings, time_ms),
+                    bind_and_run(
+                        self.mode,
+                        runner,
+                        pinned.as_ref(),
+                        query,
+                        &record.bindings,
+                        time_ms,
+                    ),
                 )
                 .await;
                 let ended = Instant::now();
@@ -688,6 +753,7 @@ impl IntentLoop {
             status: RoundStatus::Ran,
             start_lag_ms: 0.0,
             duration_ms: millis(round_start.elapsed()),
+            data_wait_ms: millis(waited),
             overrun: false,
             queries: records.into_iter().flatten().collect(),
             groups,
@@ -707,6 +773,13 @@ impl IntentLoop {
         mut emit: impl FnMut(RoundRecord),
     ) {
         let interval_ms = self.schedule.round_interval_ms;
+        // Each clock evaluates on multiples of its interval, as the plan's
+        // windows are cut (a 5-minute clock's 1-minute chain windows tile
+        // only ranges ending on a minute): the first such time at or after
+        // `first_evaluation_ms`, started that much later.
+        let aligned_ms = aligned_evaluation_ms(first_evaluation_ms, interval_ms);
+        let start = start + Duration::from_millis((aligned_ms - first_evaluation_ms) as u64);
+        let first_evaluation_ms = aligned_ms;
         let scheduled = |round: u64| start + Duration::from_millis(interval_ms * round);
         let mut round = 0;
         while round < rounds {
@@ -728,6 +801,7 @@ impl IntentLoop {
                     status: RoundStatus::Missed,
                     start_lag_ms: 0.0,
                     duration_ms: 0.0,
+                    data_wait_ms: 0.0,
                     overrun: false,
                     queries: vec![],
                     groups: vec![],
@@ -739,23 +813,35 @@ impl IntentLoop {
     }
 }
 
+/// The first multiple of `interval_ms` at or after `time_ms`.
+pub fn aligned_evaluation_ms(time_ms: i64, interval_ms: u64) -> i64 {
+    let interval = interval_ms.max(1) as i64;
+    time_ms.div_euclid(interval) * interval
+        + if time_ms.rem_euclid(interval) == 0 {
+            0
+        } else {
+            interval
+        }
+}
+
 /// The binding step: `query`'s answer at `time_ms` for `bindings`, in
 /// `mode`. A query that reads no variable runs as planned in either mode.
 async fn bind_and_run<R: QueryRunner>(
     mode: BindMode,
     runner: &R,
+    pinned: Option<&RoundSnapshot>,
     query: &IntentQuery,
     bindings: &Bindings,
     time_ms: i64,
 ) -> Result<Vec<ResultSample>, String> {
     if query.bind_slots.is_empty() {
-        let answer = runner.answer(&query.query, time_ms).await;
+        let answer = runner.answer_in(pinned, &query.query, time_ms).await;
         return answer.map(|a| a.to_vec()).map_err(|e| e.to_string());
     }
     match mode {
         BindMode::FilterGroupedResult => {
             let grouped = runner
-                .answer(&query.query, time_ms)
+                .answer_in(pinned, &query.query, time_ms)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(filter_by_bindings(&grouped, &query.bind_slots, bindings))
@@ -778,7 +864,9 @@ async fn bind_and_run<R: QueryRunner>(
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            let answer = runner.answer_bound(&query.query, time_ms, &slots).await;
+            let answer = runner
+                .answer_bound_in(pinned, &query.query, time_ms, &slots)
+                .await;
             answer.map(|a| a.to_vec()).map_err(|e| e.to_string())
         }
     }
@@ -804,6 +892,57 @@ impl QueryRunner for crate::engine::EngineHandle {
     ) -> Result<Answer, Unanswered> {
         self.evaluate_bound(query.to_string(), time_ms, slots.to_vec())
             .await
+    }
+
+    async fn pin_round(
+        &self,
+        time_ms: i64,
+        max_wait: Duration,
+    ) -> (Option<RoundSnapshot>, Duration) {
+        let (snapshot, waited) = self.pin_round_snapshot(time_ms, max_wait).await;
+        (Some(snapshot), waited)
+    }
+
+    async fn answer_in(
+        &self,
+        pinned: Option<&RoundSnapshot>,
+        query: &str,
+        time_ms: i64,
+    ) -> Result<Answer, Unanswered> {
+        if let Some(answer) = self.cached(query, time_ms) {
+            return Ok(answer);
+        }
+        match pinned {
+            Some(snapshot) => {
+                self.evaluate_in(query.to_string(), time_ms, snapshot.clone(), None)
+                    .await
+            }
+            None => self.evaluate(query.to_string(), time_ms).await,
+        }
+    }
+
+    async fn answer_bound_in(
+        &self,
+        pinned: Option<&RoundSnapshot>,
+        query: &str,
+        time_ms: i64,
+        slots: &[SlotBinding],
+    ) -> Result<Answer, Unanswered> {
+        match pinned {
+            Some(snapshot) => {
+                self.evaluate_in(
+                    query.to_string(),
+                    time_ms,
+                    snapshot.clone(),
+                    Some(slots.to_vec()),
+                )
+                .await
+            }
+            None => {
+                self.evaluate_bound(query.to_string(), time_ms, slots.to_vec())
+                    .await
+            }
+        }
     }
 }
 
@@ -1538,6 +1677,45 @@ mod tests {
         assert_eq!(round.round_interval_ms, 1_000);
     }
 
+    /// A clock evaluates on multiples of its interval (the plan's windows
+    /// are cut on them): the first at or after the first evaluation time,
+    /// started that much later; an aligned first time is kept.
+    #[tokio::test(start_paused = true)]
+    async fn each_clock_evaluates_on_multiples_of_its_interval() {
+        assert_eq!(
+            aligned_evaluation_ms(1_796_337_270_000, 300_000),
+            1_796_337_300_000
+        );
+        assert_eq!(
+            aligned_evaluation_ms(1_796_337_300_000, 300_000),
+            1_796_337_300_000
+        );
+        assert_eq!(aligned_evaluation_ms(-5, 10), 0);
+        let runner = FakeRunner::default().with("q1", &[(&[("host", "a")], 1.0)]);
+        let mut five_minutes = schedule(vec![query("q1", &[], &[])]);
+        five_minutes.round_interval_ms = 300_000;
+        let intent = IntentLoop::new(
+            five_minutes,
+            BindMode::FilterGroupedResult,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let mut rounds = Vec::new();
+        intent
+            .run_rounds(&runner, 3_670_000, 2, start, |r| {
+                rounds.push((r.evaluation_ms, Instant::now() - start))
+            })
+            .await;
+        assert_eq!(
+            rounds,
+            vec![
+                (3_900_000, Duration::from_secs(230)),
+                (4_200_000, Duration::from_secs(530)),
+            ]
+        );
+    }
+
     /// B7: every clock covers the span of the fastest clock's rounds.
     #[test]
     fn rounds_per_clock_cover_the_same_span() {
@@ -1578,8 +1756,9 @@ mod tests {
         let mut expected: Vec<(u64, u64, i64, String)> = (0..6)
             .map(|r| (1_000, r, 10_000 + 1_000 * r as i64, "q1".to_string()))
             .collect();
-        expected.push((3_000, 0, 10_000, "q3".into()));
-        expected.push((3_000, 1, 13_000, "q3".into()));
+        // The 3 s clock evaluates on multiples of 3 s.
+        expected.push((3_000, 0, 12_000, "q3".into()));
+        expected.push((3_000, 1, 15_000, "q3".into()));
         expected.sort();
         assert_eq!(seen, expected);
     }
