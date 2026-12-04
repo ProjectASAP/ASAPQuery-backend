@@ -129,6 +129,11 @@ struct Args {
     /// per run. Answers are the same for any value. Default: the cores.
     #[arg(long, default_value_t = EngineOptions::default().query_parallelism)]
     query_parallelism: usize,
+    /// Parts each precompute window run's grouped summary builds split
+    /// into on the query worker pool (the stored states are the same for
+    /// any value). Default: --query-parallelism.
+    #[arg(long)]
+    precompute_parallelism: Option<usize>,
     /// Threads of the query worker pool those parts run on. Ingest,
     /// precompute and persist threads share the cores. Default: the cores.
     #[arg(long, default_value_t = EngineOptions::default().query_pool_threads)]
@@ -260,6 +265,7 @@ async fn main() -> anyhow::Result<()> {
                 run_memory_limit_bytes: args.run_memory_limit_bytes,
                 query_threads: args.query_threads,
                 query_parallelism: args.query_parallelism,
+                precompute_parallelism: args.precompute_parallelism,
                 query_pool_threads: args.query_pool_threads,
                 share_one_evaluation_results: !args.no_shared_results,
                 label_pushdown: !args.no_label_pushdown,

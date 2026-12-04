@@ -369,6 +369,7 @@ impl Ingestion {
                 limits,
                 label_pushdown: true,
                 raw_read_counts: None,
+                parallelism: 1,
             },
         ))
     }
@@ -947,9 +948,21 @@ pub struct Precompute {
     label_pushdown: bool,
     /// Where the runs count their raw reads' rows; `None`: not counted.
     raw_read_counts: Option<Arc<RawReadCounts>>,
+    /// Parts a run's grouped summary builds split into on the query
+    /// worker pool ([`RunContext::with_parallelism`]: the same states for
+    /// any value); 1 (the default) runs each window on its own thread.
+    parallelism: usize,
 }
 
 impl Precompute {
+    /// Splits each window run's grouped builds into `parallelism` parts on
+    /// the worker pool (which must exist when it is above 1), so a large
+    /// window commits sooner; the pool's CPU counts as the run's.
+    pub fn with_parallelism(mut self, parallelism: usize) -> Self {
+        self.parallelism = parallelism.max(1);
+        self
+    }
+
     /// The runs' raw reads select series by the `Scan`'s label predicates
     /// when `label_pushdown`, and count their rows in `counts`.
     pub fn with_raw_reads(mut self, label_pushdown: bool, counts: Arc<RawReadCounts>) -> Self {
@@ -1019,9 +1032,13 @@ impl Precompute {
                     window_end_ms: end,
                 },
                 self.limits.clone(),
-            )?;
-            let outputs = block_on(instance.execute_ingestion(group.compiled.roots(), context)?)?;
-            outputs
+            )?
+            .with_parallelism(self.parallelism);
+            let outputs =
+                block_on(instance.execute_ingestion(group.compiled.roots(), context.clone())?);
+            // The pool's work on this run counts as this thread's phase CPU.
+            crate::metrics::add_offloaded_cpu_ns(context.parallel_cpu_ns());
+            outputs?
         };
         Ok(self.computed(window.group, missing, outputs))
     }

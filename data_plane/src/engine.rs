@@ -133,6 +133,10 @@ pub struct EngineOptions {
     /// reads too; 1: every run on its query worker alone. The answers are
     /// the same for any value.
     pub query_parallelism: usize,
+    /// Parts each precompute window run's grouped builds split into on the
+    /// query worker pool; `None`: `query_parallelism` (the pool exists
+    /// only when that is above 1).
+    pub precompute_parallelism: Option<usize>,
     /// Threads of the query worker pool (rayon's global pool, sized once per
     /// process) that runs those parts. Ingest, precompute and persist
     /// threads share the same cores; leave them room on a busy server.
@@ -238,6 +242,7 @@ impl Default for EngineOptions {
             run_memory_limit_bytes: 4 << 30,
             query_threads: std::thread::available_parallelism().map_or(1, usize::from),
             query_parallelism: std::thread::available_parallelism().map_or(1, usize::from),
+            precompute_parallelism: None,
             query_pool_threads: std::thread::available_parallelism().map_or(1, usize::from),
             query_min_split_rows: None,
             share_one_evaluation_results: true,
@@ -435,7 +440,13 @@ impl EngineHandle {
         // the query runs', counted apart.
         let ingestion_raw_reads = Arc::new(crate::store::RawReadCounts::default());
         let precompute = Arc::new(
-            precompute.with_raw_reads(options.label_pushdown, ingestion_raw_reads.clone()),
+            precompute
+                .with_raw_reads(options.label_pushdown, ingestion_raw_reads.clone())
+                .with_parallelism(
+                    options
+                        .precompute_parallelism
+                        .unwrap_or(options.query_parallelism),
+                ),
         );
         // Push mode: the groups the shards build by push.
         let push_groups: Vec<Option<PushGroup>> = match options.precompute_mode {
