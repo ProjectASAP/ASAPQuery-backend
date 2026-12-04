@@ -128,11 +128,20 @@ pub struct EngineOptions {
     /// hold `run_memory_limit_bytes`, so queries may hold up to this many
     /// times that.
     pub query_threads: usize,
-    /// Worker threads one query run splits its grouped builds and merges
-    /// over (by group key; rayon's global pool, sized once per process),
-    /// and raw reads convert ingest shards on. 1: every run on its query
-    /// worker alone. The answers are the same for any value.
+    /// Parts one query run splits each grouped build and merge into (by
+    /// group key, on the query worker pool), turning on parallel raw shard
+    /// reads too; 1: every run on its query worker alone. The answers are
+    /// the same for any value.
     pub query_parallelism: usize,
+    /// Threads of the query worker pool (rayon's global pool, sized once per
+    /// process) that runs those parts. Ingest, precompute and persist
+    /// threads share the same cores; leave them room on a busy server.
+    pub query_pool_threads: usize,
+    /// For tests: split query runs' grouped builds and merges over inputs
+    /// this small (`RunContext::with_min_split_rows`); `None`: the
+    /// executor's default.
+    #[doc(hidden)]
+    pub query_min_split_rows: Option<usize>,
     /// Compute each query-time `OneEvaluation` node several queries read
     /// once per evaluation time, as the plan says; `false` computes it in
     /// every query's run (for comparison).
@@ -229,6 +238,8 @@ impl Default for EngineOptions {
             run_memory_limit_bytes: 4 << 30,
             query_threads: std::thread::available_parallelism().map_or(1, usize::from),
             query_parallelism: std::thread::available_parallelism().map_or(1, usize::from),
+            query_pool_threads: std::thread::available_parallelism().map_or(1, usize::from),
+            query_min_split_rows: None,
             share_one_evaluation_results: true,
             label_pushdown: true,
             table_layouts: Default::default(),
@@ -492,14 +503,27 @@ impl EngineHandle {
         let query = query.with_raw_reads(options.label_pushdown, metrics.query_raw_reads.clone());
         let query_parallelism = options.query_parallelism.max(1);
         if query_parallelism > 1 {
-            // Sized once per process: the first engine's setting holds (an
-            // error means the pool already exists).
-            let _ = rayon::ThreadPoolBuilder::new()
-                .num_threads(query_parallelism)
+            let threads = options.query_pool_threads.max(1);
+            // Sized once per process: a second engine in the process (tests)
+            // keeps the first one's pool.
+            if let Err(error) = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
                 .thread_name(|index| format!("query-part-{index}"))
-                .build_global();
+                .build_global()
+            {
+                tracing::warn!(%error, threads, pool = rayon::current_num_threads(),
+                    "the query worker pool already exists; keeping its size");
+            }
+            metrics
+                .query_pool_threads
+                .store(rayon::current_num_threads() as u64, Ordering::Relaxed);
         }
-        let query = query.with_parallelism(query_parallelism, metrics.query_parallel_tasks.clone());
+        let query = query.with_parallelism(
+            query_parallelism,
+            options.query_min_split_rows,
+            metrics.query_parallel_tasks.clone(),
+            metrics.query_parallel_cpu_ns.clone(),
+        );
         metrics.ingestion_raw_reads = ingestion_raw_reads;
         if let Some(tier) = &tier {
             let _ = metrics.view_tier.set(tier.clone());

@@ -643,6 +643,8 @@ async fn parallel_query_runs_answer_like_sequential_runs() {
                 EngineOptions {
                     no_forward: true,
                     query_parallelism,
+                    // The test's tables are small: split them anyway.
+                    query_min_split_rows: Some(0),
                     ..EngineOptions::default()
                 },
             )
@@ -669,10 +671,28 @@ async fn parallel_query_runs_answer_like_sequential_runs() {
                 .metrics()
                 .query_parallel_tasks
                 .load(Ordering::SeqCst);
+            let parallel_cpu_ns = state
+                .engine
+                .metrics()
+                .query_parallel_cpu_ns
+                .load(Ordering::SeqCst);
+            // The query phases' CPU includes the worker threads' share.
+            let text = state.engine.render_metrics();
+            let query_cpu_s: f64 = text
+                .lines()
+                .filter(|l| l.starts_with("asap_phase_cpu_seconds_total{phase=\"query\""))
+                .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+                .sum();
             if query_parallelism == 1 {
                 assert_eq!(tasks, 0, "{mode:?}");
+                assert_eq!(parallel_cpu_ns, 0, "{mode:?}");
             } else {
                 assert!(tasks > 0, "{mode:?}: no partition task ran");
+                assert!(parallel_cpu_ns > 0, "{mode:?}: worker CPU not counted");
+                assert!(
+                    query_cpu_s >= parallel_cpu_ns as f64 / 1e9,
+                    "{mode:?}: query CPU {query_cpu_s} s < worker CPU {parallel_cpu_ns} ns"
+                );
             }
             answers_by_parallelism.push(answers);
         }

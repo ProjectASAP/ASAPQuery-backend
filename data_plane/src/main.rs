@@ -124,13 +124,15 @@ struct Args {
     /// core). Queries may hold up to this many times the run memory limit.
     #[arg(long, default_value_t = EngineOptions::default().query_threads)]
     query_threads: usize,
-    /// Worker threads one query run splits its grouped builds and merges
-    /// over (by group key) and reads ingest shards on; 1: one thread per
-    /// run. Answers are the same for any value. Eval build default: 1
-    /// (query CPU of pool threads is not yet charged and the split path can
-    /// exceed the run memory limit; #905 review), pass N to split.
-    #[arg(long, default_value_t = 1)]
+    /// Parts one query run splits its grouped builds and merges into (by
+    /// group key; also turns on parallel raw shard reads); 1: one thread
+    /// per run. Answers are the same for any value. Default: the cores.
+    #[arg(long, default_value_t = EngineOptions::default().query_parallelism)]
     query_parallelism: usize,
+    /// Threads of the query worker pool those parts run on. Ingest,
+    /// precompute and persist threads share the cores. Default: the cores.
+    #[arg(long, default_value_t = EngineOptions::default().query_pool_threads)]
+    query_pool_threads: usize,
     /// Compute a query-time OneEvaluation node in every query's run instead
     /// of once per evaluation time (for comparison).
     #[arg(long)]
@@ -258,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
                 run_memory_limit_bytes: args.run_memory_limit_bytes,
                 query_threads: args.query_threads,
                 query_parallelism: args.query_parallelism,
+                query_pool_threads: args.query_pool_threads,
                 share_one_evaluation_results: !args.no_shared_results,
                 label_pushdown: !args.no_label_pushdown,
                 table_layouts: match &args.table_layouts {
