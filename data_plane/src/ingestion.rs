@@ -43,7 +43,9 @@ use asap_executor::values::{Batch, SchemaRef};
 use futures::executor::block_on;
 
 use crate::prometheus::MAX_TIME_MS;
-use crate::store::{RawData, RawSample, RawShards, RunStore, SeriesPartition, ViewStore};
+use crate::store::{
+    RawData, RawReadCounts, RawSample, RawShards, RunStore, SeriesPartition, ViewStore,
+};
 
 /// How ingestion treats sample times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,6 +367,8 @@ impl Ingestion {
                 runs,
                 tasks,
                 limits,
+                label_pushdown: true,
+                raw_read_counts: None,
             },
         ))
     }
@@ -923,9 +927,22 @@ pub struct Precompute {
     runs: Vec<RefreshGroupRun>,
     tasks: RefreshTaskGraph,
     limits: Limits,
+    /// Whether the runs' raw reads select series by the `Scan`'s label
+    /// predicates ([`crate::label_selection`]); default true.
+    label_pushdown: bool,
+    /// Where the runs count their raw reads' rows; `None`: not counted.
+    raw_read_counts: Option<Arc<RawReadCounts>>,
 }
 
 impl Precompute {
+    /// The runs' raw reads select series by the `Scan`'s label predicates
+    /// when `label_pushdown`, and count their rows in `counts`.
+    pub fn with_raw_reads(mut self, label_pushdown: bool, counts: Arc<RawReadCounts>) -> Self {
+        self.label_pushdown = label_pushdown;
+        self.raw_read_counts = Some(counts);
+        self
+    }
+
     /// Runs `window`'s group's views in one ingestion run over
     /// `(end - W, end]`, reading `raw_data` (as it was when the window
     /// closed) and `views`, and appends each view's rows to `views`. A view
@@ -972,7 +989,14 @@ impl Precompute {
             return Ok(Computed::AlreadyStored);
         }
         let outputs = {
-            let store = Arc::new(RunStore::for_partition(raw_data, views, partition));
+            let mut store = RunStore::for_partition(raw_data, views, partition);
+            if !self.label_pushdown {
+                store = store.without_label_pushdown();
+            }
+            if let Some(counts) = &self.raw_read_counts {
+                store = store.with_raw_read_counts(counts.clone());
+            }
+            let store = Arc::new(store);
             let instance = group.compiled.instantiate(store)?;
             let context = RunContext::new(
                 Scope::Ingestion {
