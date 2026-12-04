@@ -33,11 +33,13 @@ prost = "0.13"
 rmp-serde = "1"
 snap = "1.1"
 futures = "0.3"
+# Query runs split over worker threads (`--query-parallelism`).
+rayon = "1.10"
 form_urlencoded = "1"
 
 [dev-dependencies]
 # Parses SIL intents for the intent round loop's end-to-end test.
-asap-frontend-sil = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "6764ece0a270aae82ca16e1fbf501d4620a56f05" }
+asap-frontend-sil = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "d965c1b79fae66d5612adc5f66f7ce45a20abe52" }
 # Paused time for the intent loop's latency and overrun tests.
 tokio = { workspace = true, features = ["test-util"] }
 control_plane.workspace = true

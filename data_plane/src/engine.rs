@@ -484,6 +484,16 @@ impl EngineHandle {
             .collect();
         let mut metrics = Metrics::new(&groups, &query_texts);
         let query = query.with_raw_reads(options.label_pushdown, metrics.query_raw_reads.clone());
+        let query_parallelism = options.query_parallelism.max(1);
+        if query_parallelism > 1 {
+            // Sized once per process: the first engine's setting holds (an
+            // error means the pool already exists).
+            let _ = rayon::ThreadPoolBuilder::new()
+                .num_threads(query_parallelism)
+                .thread_name(|index| format!("query-part-{index}"))
+                .build_global();
+        }
+        let query = query.with_parallelism(query_parallelism, metrics.query_parallel_tasks.clone());
         if let Some(tier) = &tier {
             let _ = metrics.view_tier.set(tier.clone());
         }

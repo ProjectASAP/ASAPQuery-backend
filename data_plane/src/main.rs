@@ -124,6 +124,11 @@ struct Args {
     /// core). Queries may hold up to this many times the run memory limit.
     #[arg(long, default_value_t = EngineOptions::default().query_threads)]
     query_threads: usize,
+    /// Worker threads one query run splits its grouped builds and merges
+    /// over (by group key) and reads ingest shards on; 1: one thread per
+    /// run. Answers are the same for any value. Default: the cores.
+    #[arg(long, default_value_t = EngineOptions::default().query_parallelism)]
+    query_parallelism: usize,
     /// Compute a query-time OneEvaluation node in every query's run instead
     /// of once per evaluation time (for comparison).
     #[arg(long)]
@@ -244,6 +249,7 @@ async fn main() -> anyhow::Result<()> {
                 no_forward: args.no_forward,
                 run_memory_limit_bytes: args.run_memory_limit_bytes,
                 query_threads: args.query_threads,
+                query_parallelism: args.query_parallelism,
                 share_one_evaluation_results: !args.no_shared_results,
                 label_pushdown: !args.no_label_pushdown,
                 table_layouts: match &args.table_layouts {
