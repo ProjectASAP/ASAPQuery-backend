@@ -401,11 +401,11 @@ impl Chunk {
             }
             allowed_entries.push((index, allowed));
         }
-        let is_field = |label: &str| self.field(label).is_some();
+        let fields = verdicts.field_mask(|label| self.field(label).is_some());
         let kept: Vec<bool> = self
             .series
             .iter()
-            .map(|series| verdicts.keeps(series, is_field))
+            .map(|series| verdicts.keeps(series, fields))
             .collect();
         self.cut(&kept, &allowed_entries)
     }
@@ -751,8 +751,12 @@ impl RawData {
 /// a series is judged once per read, however many chunks hold it.
 struct SeriesVerdicts {
     selection: Arc<LabelSelection>,
-    /// By series id: 0 not judged yet, 1 selected, 2 not.
+    /// By series id: 0 not judged yet, 1 selected, 2 not, 3 selected if
+    /// the chunk holds as fields the restricted labels the series lacks.
     by_id: std::cell::RefCell<Vec<u8>>,
+    /// By series id, for verdict 3: the restricted labels it lacks, one bit
+    /// per label in the selection's order.
+    lacks_by_id: std::cell::RefCell<Vec<u64>>,
 }
 
 impl SeriesVerdicts {
@@ -760,41 +764,70 @@ impl SeriesVerdicts {
         Self {
             selection,
             by_id: Default::default(),
+            lacks_by_id: Default::default(),
         }
     }
 
+    /// The restricted labels (one bit each, in the selection's order) that
+    /// `is_field` says a chunk holds as fields; judged once per chunk.
+    fn field_mask(&self, is_field: impl Fn(&str) -> bool) -> u64 {
+        // Bit 63 stands for every label from the 64th on: set only when
+        // the chunk holds all of them.
+        let mut tail_fields = true;
+        let mut mask = 0;
+        for (index, label) in self.selection.restrictions().keys().enumerate() {
+            let field = is_field(label);
+            if index >= 63 {
+                tail_fields &= field;
+            } else if field {
+                mask |= 1 << index;
+            }
+        }
+        if tail_fields {
+            mask |= 1 << 63;
+        }
+        mask
+    }
+
     /// Whether `series` holds one of the allowed values of every
-    /// restricted label, a label it lacks passing when `is_field` says the
-    /// chunk holds it as a field (its rows are then judged by value).
-    fn keeps(&self, series: &Series, is_field: impl Fn(&str) -> bool) -> bool {
+    /// restricted label, a label it lacks passing when the chunk holds it
+    /// as a field (`fields`: [`Self::field_mask`]; its rows are then judged
+    /// by value). A series is judged once per read; per chunk only its
+    /// lacking labels are checked against `fields`.
+    fn keeps(&self, series: &Series, fields: u64) -> bool {
         let mut by_id = self.by_id.borrow_mut();
         let id = series.id as usize;
         if by_id.len() <= id {
             by_id.resize(id + 1, 0);
         }
         if by_id[id] == 0 {
-            let mut lacks = false;
+            let mut lacks: u64 = 0;
             let mut holds = true;
-            for (label, values) in self.selection.restrictions() {
+            for (index, (label, values)) in self.selection.restrictions().iter().enumerate() {
                 match series.get(label) {
                     Some(value) => holds &= values.contains(value),
-                    None => lacks = true,
+                    // Beyond 64 labels every one counts as lacking: such a
+                    // series is kept only when its chunk holds them all.
+                    None => lacks |= 1 << index.min(63),
                 }
             }
-            by_id[id] = match (holds, lacks) {
+            by_id[id] = match (holds, lacks != 0) {
                 (false, _) => 2,
                 (true, false) => 1,
-                (true, true) => 3,
+                (true, true) => {
+                    let mut lacks_by_id = self.lacks_by_id.borrow_mut();
+                    if lacks_by_id.len() <= id {
+                        lacks_by_id.resize(id + 1, 0);
+                    }
+                    lacks_by_id[id] = lacks;
+                    3
+                }
             };
         }
         match by_id[id] {
             1 => true,
             2 => false,
-            _ => self
-                .selection
-                .restrictions()
-                .keys()
-                .all(|label| series.get(label).is_some() || is_field(label)),
+            _ => self.lacks_by_id.borrow()[id] & !fields == 0,
         }
     }
 }
