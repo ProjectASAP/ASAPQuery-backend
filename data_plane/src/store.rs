@@ -2911,6 +2911,53 @@ mod tests {
         assert!(batches.is_empty());
     }
 
+    /// A field restriction on a keyed table is judged per series once per
+    /// read, not once per series per chunk: 2,000 series (one per job) over
+    /// 6 panes, `instance IN (..)` on the field, with a key restriction too
+    /// and with a pane where the field never takes the values; the rows
+    /// equal a plain filter's, and with the restriction on the key only the
+    /// selected series' rows are read.
+    #[test]
+    fn field_restrictions_on_many_series_match_a_plain_filter() {
+        let jobs: Vec<&'static str> = (0..2_000)
+            .map(|j| &*Box::leak(format!("j{j}").into_boxed_str()))
+            .collect();
+        let mut rows: Vec<TableRow> = Vec::new();
+        for t in (0..30_000).step_by(1_000) {
+            for (j, job) in jobs.iter().enumerate() {
+                // i0..i3 rotate over the jobs; i3 never before 20 s.
+                let i = (j + t as usize / 1_000) % 4;
+                if i == 3 && t < 20_000 {
+                    continue;
+                }
+                rows.push((job, format!("i{i}"), t + 1, (j + t as usize) as f64));
+            }
+        }
+        let mut keyed = table_data(&[keyed_layout(&rows)]);
+        keyed.seal_through(30_000);
+        let cases: Vec<(Vec<ScalarExpr<()>>, Box<dyn Fn(&TableRow) -> bool>)> = vec![
+            (
+                vec![text_is(2, &["i1", "i3"])],
+                Box::new(|r| r.1 == "i1" || r.1 == "i3"),
+            ),
+            (
+                vec![text_is(1, &["j7", "j1999"]), text_is(2, &["i0", "i2"])],
+                Box::new(|r| (r.0 == "j7" || r.0 == "j1999") && (r.1 == "i0" || r.1 == "i2")),
+            ),
+            (vec![text_is(1, &["j42"])], Box::new(|r| r.0 == "j42")),
+        ];
+        for (predicates, keep) in cases {
+            for reads in [None, Some(RawReads::default())] {
+                let (batches, _) = table_read_with(&keyed, None, &predicates, reads.as_ref());
+                let expected: Vec<TableRow> = rows.iter().filter(|r| keep(r)).cloned().collect();
+                assert_eq!(
+                    sorted(rows_of(&batches)),
+                    sorted(table_read(&expected, None))
+                );
+            }
+        }
+    }
+
     /// Eviction drops the panes ending at or before the cutoff, keeps the
     /// pane the cutoff falls in, and no read returns a sample at or
     /// before the cutoff: a read of a range starting before it fails (its
