@@ -661,6 +661,21 @@ impl RawData {
         reads: Option<&RawReads>,
         partition: Option<&PartitionReads>,
     ) -> Result<RawRead, Error> {
+        self.read_with(metric, request, reads, partition, 1)
+    }
+
+    /// [`Self::read`] with its chunks converted on up to `parallelism`
+    /// worker-pool threads: the same batches in the same order (spec
+    /// `parallel-query-exec`, I6): the chunks split into runs of
+    /// consecutive chunks, each judging its series once.
+    pub(crate) fn read_with(
+        &self,
+        metric: &str,
+        request: &RawDataRequest,
+        reads: Option<&RawReads>,
+        partition: Option<&PartitionReads>,
+        parallelism: usize,
+    ) -> Result<RawRead, Error> {
         let columns = column_kinds(metric, request)?;
         let Some(metric_data) = self.by_metric.get(metric) else {
             return Ok(RawRead::default());
@@ -684,10 +699,10 @@ impl RawData {
             Bound::Excluded(start),
             Bound::Excluded(end.saturating_add(self.pane_width_ms)),
         ));
-        // The series the `Scan`'s label predicates select, each judged once
-        // per read; `None`: every series.
-        let selection = LabelSelection::from_predicates(request.schema, request.predicates)
-            .map(|selection| SeriesVerdicts::new(Arc::new(selection)));
+        // The series the `Scan`'s label predicates select; `None`: every
+        // series.
+        let selection =
+            LabelSelection::from_predicates(request.schema, request.predicates).map(Arc::new);
         let convert = |chunk: &Chunk| -> Result<Batch, Error> {
             if let Some(reads) = reads {
                 reads.conversions.fetch_add(1, Ordering::Relaxed);
@@ -703,22 +718,24 @@ impl RawData {
             Some(reads) => reads.get_or_convert(stored, request.schema, || convert(stored)),
             None => convert(stored),
         };
-        let mut batches = Vec::new();
-        let mut rows_in_time_range = 0;
-        for stored in panes.flat_map(|(_, pane)| pane) {
+        // One stored chunk's rows in the range (and partition) and its
+        // batch of the selected rows, judging series with `verdicts`.
+        let read_chunk = |stored: &Arc<Chunk>,
+                          verdicts: Option<&SeriesVerdicts>|
+         -> Result<(u64, Option<Batch>), Error> {
             let Some(chunk) = stored.in_range((start, end)) else {
-                continue;
+                return Ok((0, None));
             };
             let Some(chunk) = (match partition {
                 Some(partition) if Arc::ptr_eq(stored, &chunk) => partition.chunk(stored),
                 Some(partition) => chunk.in_partition(partition.partition),
                 None => Some(chunk),
             }) else {
-                continue;
+                return Ok((0, None));
             };
-            rows_in_time_range += chunk.len() as u64;
+            let rows = chunk.len() as u64;
             let is_whole = Arc::ptr_eq(stored, &chunk);
-            let batch = match (&selection, reads) {
+            let batch = match (verdicts, reads) {
                 (None, _) if is_whole => Some(whole(stored)?),
                 (None, _) => Some(convert(&chunk)?),
                 // A stored chunk's selected rows, cut and converted once per
@@ -738,11 +755,54 @@ impl RawData {
                     Some(cut) => Some(convert(&cut)?),
                 },
             };
-            batches.extend(batch);
-        }
+            Ok((rows, batch))
+        };
+        // A run of consecutive chunks, its series judged once per run.
+        let read_run = |run: &[&Arc<Chunk>]| -> Result<(u64, Vec<Batch>), Error> {
+            let verdicts = selection.clone().map(SeriesVerdicts::new);
+            let mut rows_in_time_range = 0;
+            let mut batches = Vec::with_capacity(run.len());
+            for stored in run {
+                let (rows, batch) = read_chunk(stored, verdicts.as_ref())?;
+                rows_in_time_range += rows;
+                batches.extend(batch);
+            }
+            Ok((rows_in_time_range, batches))
+        };
+        let stored: Vec<&Arc<Chunk>> = panes.flat_map(|(_, pane)| pane).collect();
+        // With a parallelism above 1, the chunks split into that many runs
+        // of consecutive chunks, read on the worker pool and joined in
+        // order: the batches are the one-thread read's, in its order.
+        let runs = parallelism.clamp(1, stored.len().max(1));
+        let (batches, rows_in_time_range, chunk_tasks) = if runs > 1 {
+            use rayon::prelude::*;
+            let per_run = stored.len().div_ceil(runs);
+            let read = stored
+                .par_chunks(per_run)
+                .map(|run| {
+                    let started = crate::metrics::thread_cpu_ns();
+                    read_run(run).map(|read| (read, crate::metrics::thread_cpu_ns() - started))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            // The runs' conversion on the worker threads counts as this
+            // read's CPU, on the thread that waited for it.
+            crate::metrics::add_offloaded_cpu_ns(read.iter().map(|(_, ns)| ns).sum());
+            let tasks = read.len();
+            let mut batches = Vec::new();
+            let mut rows_in_time_range = 0;
+            for ((rows, run_batches), _) in read {
+                rows_in_time_range += rows;
+                batches.extend(run_batches);
+            }
+            (batches, rows_in_time_range, tasks)
+        } else {
+            let (rows_in_time_range, batches) = read_run(&stored)?;
+            (batches, rows_in_time_range, 0)
+        };
         Ok(RawRead {
             batches,
             rows_in_time_range,
+            chunk_tasks,
         })
     }
 }
@@ -840,6 +900,9 @@ impl SeriesVerdicts {
 pub(crate) struct RawRead {
     pub batches: Vec<Batch>,
     pub rows_in_time_range: u64,
+    /// Chunks the read converted on the worker pool (0: read on the
+    /// calling thread).
+    pub chunk_tasks: usize,
 }
 
 /// Rows of the raw reads of some runs (the query runs: `/metrics`):
@@ -1059,9 +1122,11 @@ pub struct RunStore {
     label_pushdown: bool,
     /// Where the run counts its raw reads' rows.
     raw_read_counts: Option<Arc<RawReadCounts>>,
-    /// Whether a raw read reads the ingest shards on rayon's worker
-    /// threads (the batches keep the shard order).
-    parallel_shard_reads: bool,
+    /// Worker-pool threads a raw read may use: its ingest shards are read
+    /// on the pool, and each shard's chunks in runs, `parallelism / shards`
+    /// per shard (the batches keep the shard and chunk order); 1 reads on
+    /// the calling thread.
+    read_parallelism: usize,
 }
 
 impl RunStore {
@@ -1086,7 +1151,7 @@ impl RunStore {
             missing_rows: Mutex::new(None),
             label_pushdown: true,
             raw_read_counts: None,
-            parallel_shard_reads: false,
+            read_parallelism: 1,
         }
     }
 
@@ -1097,10 +1162,11 @@ impl RunStore {
         self
     }
 
-    /// Raw reads read the ingest shards in parallel (`true`) or one after
-    /// another; the batches and their order are the same.
-    pub fn with_parallel_shard_reads(mut self, parallel: bool) -> Self {
-        self.parallel_shard_reads = parallel;
+    /// Raw reads use up to `parallelism` worker-pool threads, over the
+    /// ingest shards and their chunks; the batches and their order are the
+    /// same for any value.
+    pub fn with_read_parallelism(mut self, parallelism: usize) -> Self {
+        self.read_parallelism = parallelism.max(1);
         self
     }
 
@@ -1157,17 +1223,20 @@ impl DataStore for RunStore {
         } else {
             &unselected
         };
+        // Each shard's share of the read's threads, for its chunks.
+        let per_shard = (self.read_parallelism / self.raw_data.len().max(1)).max(1);
         let read_shard = |shard: &Arc<RawData>| {
             shard
-                .read(
+                .read_with(
                     metric,
                     request,
                     self.raw_reads.as_deref(),
                     self.partition.as_ref(),
+                    per_shard,
                 )
                 .inspect_err(|error| self.record_missing(error))
         };
-        let reads: Vec<RawRead> = if self.parallel_shard_reads && self.raw_data.len() > 1 {
+        let reads: Vec<RawRead> = if self.read_parallelism > 1 && self.raw_data.len() > 1 {
             use rayon::prelude::*;
             let reads = self
                 .raw_data
@@ -2987,6 +3056,86 @@ mod tests {
                     sorted(rows_of(&batches)),
                     sorted(table_read(&expected, None))
                 );
+            }
+        }
+    }
+
+    /// D1 (spec `parallel-query-exec`, I6): a read whose chunks are
+    /// converted on the worker pool returns the sequential read's batches,
+    /// cell for cell and in order, and its rows in the time range: a metric
+    /// and a keyed table, with key and field predicates, with and without
+    /// the read cache, and with a series partition; at parallelism 4 the
+    /// chunks ran as pool tasks.
+    #[test]
+    fn a_chunk_parallel_read_equals_the_sequential_read() {
+        let schema = schema();
+        let all: Vec<RawSample> = samples().into_iter().flatten().collect();
+        let mut metric = RawData::for_metrics(&["m_store_test".to_string()], 5_000);
+        metric.append(&all);
+        metric.seal_through(20_000);
+        let requests = table_rows();
+        let mut keyed = table_data(&requests.iter().map(|r| keyed_layout(r)).collect::<Vec<_>>());
+        keyed.seal_through(20_000);
+        let table = table_schema();
+        let field_and_key = [text_is(1, &["a"]), text_is(2, &["i1", "i4"])];
+        let field = [text_is(2, &["i5", "i2"])];
+        let cases: Vec<(
+            &RawData,
+            &str,
+            &Arc<Schema>,
+            &[ScalarExpr<()>],
+            Option<(i64, i64)>,
+        )> = vec![
+            (&metric, "m_store_test", &schema, &[], None),
+            (
+                &metric,
+                "m_store_test",
+                &schema,
+                &[],
+                Some((12_000, 27_000)),
+            ),
+            (&keyed, TABLE, &table, &[], None),
+            (&keyed, TABLE, &table, &field_and_key, None),
+            (&keyed, TABLE, &table, &field, Some((2_100, 27_001))),
+        ];
+        let partition = PartitionReads::new(SeriesPartition { index: 1, count: 3 });
+        for (raw, name, schema, predicates, range) in cases {
+            let request = RawDataRequest {
+                time_range_ms: range,
+                schema,
+                predicates,
+            };
+            for (shared, part) in [(false, None), (true, None), (false, Some(&partition))] {
+                let cache = RawReads::default();
+                let reads = shared.then_some(&cache);
+                let sequential = raw.read_with(name, &request, reads, part, 1).unwrap();
+                assert_eq!(sequential.chunk_tasks, 0);
+                let cache = RawReads::default();
+                let reads = shared.then_some(&cache);
+                let parallel = raw.read_with(name, &request, reads, part, 4).unwrap();
+                let label = format!(
+                    "{name} {range:?} {} predicates, shared {shared}, partition {}",
+                    predicates.len(),
+                    part.is_some()
+                );
+                assert_eq!(
+                    parallel.rows_in_time_range, sequential.rows_in_time_range,
+                    "{label}"
+                );
+                assert_eq!(parallel.batches.len(), sequential.batches.len(), "{label}");
+                for (a, b) in parallel.batches.iter().zip(&sequential.batches) {
+                    assert_eq!(
+                        format!("{:?}", a.to_rows()),
+                        format!("{:?}", b.to_rows()),
+                        "{label}"
+                    );
+                }
+                if sequential.batches.len() > 1 {
+                    assert!(
+                        parallel.chunk_tasks > 0,
+                        "{label}: chunks not read on the pool"
+                    );
+                }
             }
         }
     }
