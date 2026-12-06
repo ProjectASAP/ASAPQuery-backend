@@ -264,7 +264,7 @@ impl QueryEngine {
         if !self.label_pushdown {
             store = store.without_label_pushdown();
         }
-        store = store.with_parallel_shard_reads(self.parallelism > 1);
+        store = store.with_read_parallelism(self.parallelism);
         match &self.raw_read_counts {
             Some(counts) => store.with_raw_read_counts(counts.clone()),
             None => store,
