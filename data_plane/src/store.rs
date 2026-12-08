@@ -3140,6 +3140,184 @@ mod tests {
         }
     }
 
+    /// A read with random label predicates returns exactly the rows that
+    /// the recognized ones keep, judged here row by row on the rows'
+    /// texts, whatever holds the labels (a series per label set, a series
+    /// key with the other label as a field, or both in one table), read on
+    /// one thread and on the pool, with and without the read cache, before
+    /// and after compaction. Rows may lack a label; the predicates are
+    /// equalities, `IN`, `OR`s of equalities, `NOT IN`, `<>`, regular
+    /// expressions, lists with `''` and values no row has. The same
+    /// predicates then read rows that arrive late: of series, and of label
+    /// values, first seen after the first read.
+    #[test]
+    fn a_filtered_read_returns_exactly_the_matching_rows() {
+        let compare = |column: usize, op: CompareOpKind, value: &str| ScalarExpr::Compare {
+            left: Box::new(ScalarExpr::Column(column)),
+            op,
+            right: Box::new(ScalarExpr::Literal(ScalarValue::Utf8(value.into()))),
+            semantics: ExprSemantics::Sql,
+        };
+        let mut state = 0x5eed_u64;
+        let mut random = move |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % below
+        };
+        type Row = (String, String, i64, f64);
+        let sample = |(job, instance, t, v): &Row, layout: usize| {
+            let key_only = layout == 1 || layout == 2 && (*v as i64) % 2 == 0;
+            let mut pairs = vec![("__name__", "t_filtered_reads")];
+            if !key_only && !instance.is_empty() {
+                pairs.push(("instance", instance));
+            }
+            if !job.is_empty() {
+                pairs.push(("job", job));
+            }
+            RawSample {
+                labels: intern_pairs(&pairs),
+                timestamp_ms: *t,
+                value: *v,
+                fields: match key_only && !instance.is_empty() {
+                    true => Box::new([("instance", instance.as_str().into())]),
+                    false => Box::default(),
+                },
+            }
+        };
+        let schema = table_schema();
+        let (mut kept_some, mut kept_none) = (0, 0);
+        for case in 0..400 {
+            // Texts of this case alone: the others' are not its rows'.
+            let text = |kind: &str, i: usize| match i {
+                0 => String::new(),
+                i => format!("{kind}{case}_{i}"),
+            };
+            let mut row = |t: i64, new: usize| -> Row {
+                let job = new + random(4);
+                let instance = new + random(6);
+                (text("j", job), text("i", instance), t, t as f64)
+            };
+            let early: Vec<Row> = (1..120).map(|t| row(t * 200, 0)).collect();
+            // Values j5.. and i7.. appear in late rows only.
+            let late: Vec<Row> = (1..60)
+                .map(|t| row(t * 400 + 1, if t % 3 == 0 { 5 } else { 0 }))
+                .collect();
+            // Conjuncts, and the values the recognized ones allow.
+            let mut allowed: [Option<Vec<String>>; 2] = [None, None];
+            let mut predicates = Vec::new();
+            for _ in 0..1 + random(3) {
+                let which = random(2);
+                let (column, kind) = [(1, "j"), (2, "i")][which];
+                let values: Vec<String> = (0..1 + random(4))
+                    .map(|_| text(kind, 1 + random(12)))
+                    .collect();
+                let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+                let recognized = match random(8) {
+                    0 => {
+                        predicates.push(text_is(column, &refs[..1]));
+                        Some(values[..1].to_vec())
+                    }
+                    1 | 2 => {
+                        predicates.push(text_is(column, &refs));
+                        Some(values)
+                    }
+                    3 => {
+                        predicates.push(ScalarExpr::BoolOr(
+                            refs.iter().map(|v| text_is(column, &[v])).collect(),
+                        ));
+                        Some(values)
+                    }
+                    4 => {
+                        predicates.push(ScalarExpr::Not(Box::new(text_is(column, &refs))));
+                        None
+                    }
+                    5 => {
+                        predicates.push(compare(column, CompareOpKind::Ne, refs[0]));
+                        None
+                    }
+                    6 => {
+                        predicates.push(compare(column, CompareOpKind::Regex, refs[0]));
+                        None
+                    }
+                    // A missing label reads as ''.
+                    _ => {
+                        predicates.push(text_is(column, &[refs[0], ""]));
+                        None
+                    }
+                };
+                if let Some(values) = recognized {
+                    match &mut allowed[which] {
+                        Some(kept) => kept.retain(|v| values.contains(v)),
+                        none => *none = Some(values),
+                    }
+                }
+            }
+            let keeps = |(job, instance, ..): &&Row| {
+                [job, instance]
+                    .iter()
+                    .zip(&allowed)
+                    .all(|(text, allowed)| allowed.as_ref().is_none_or(|a| a.contains(text)))
+            };
+            let expected = |rows: &[&[Row]]| {
+                let rows = rows.iter().copied().flatten().filter(keeps);
+                sorted(
+                    rows.map(|(job, instance, t, v)| {
+                        vec![
+                            Value::Timestamp(*t),
+                            Value::Utf8(job.as_str().into()),
+                            Value::Utf8(instance.as_str().into()),
+                            Value::Float64(*v),
+                        ]
+                    })
+                    .collect(),
+                )
+            };
+            let layout = case % 3;
+            let mut raw = RawData::for_metrics(&["t_filtered_reads".to_string()], 5_000);
+            let check = |raw: &RawData, expected: &[String], when: &str| {
+                for (parallelism, shared) in [(1, false), (1, true), (4, false), (4, true)] {
+                    let cache = RawReads::default();
+                    let request = RawDataRequest {
+                        time_range_ms: None,
+                        schema: &schema,
+                        predicates: &predicates,
+                    };
+                    let reads = shared.then_some(&cache);
+                    // The cached selection answers the second read.
+                    for _ in 0..2 {
+                        let read = raw
+                            .read_with("t_filtered_reads", &request, reads, None, parallelism)
+                            .unwrap();
+                        assert_eq!(
+                            sorted(rows_of(&read.batches)),
+                            expected,
+                            "case {case} {when}, layout {layout}, parallelism {parallelism}, shared {shared}: {predicates:?}"
+                        );
+                    }
+                }
+            };
+            for request in early.chunks(17) {
+                raw.append(
+                    &request
+                        .iter()
+                        .map(|r| sample(r, layout))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            let first = expected(&[&early]);
+            check(&raw, &first, "open");
+            raw.seal_through(15_000);
+            check(&raw, &first, "compacted");
+            raw.append(&late.iter().map(|r| sample(r, layout)).collect::<Vec<_>>());
+            let all = expected(&[&early, &late]);
+            check(&raw, &all, "with late rows");
+            kept_some += usize::from(!all.is_empty() && all.len() < early.len() + late.len());
+            kept_none += usize::from(all.is_empty());
+        }
+        assert!(kept_some > 100 && kept_none > 10, "{kept_some} {kept_none}");
+    }
+
     /// Eviction drops the panes ending at or before the cutoff, keeps the
     /// pane the cutoff falls in, and no read returns a sample at or
     /// before the cutoff: a read of a range starting before it fails (its
