@@ -16,7 +16,9 @@ use asap_executor::planner::ir::schema::{DataType, Field, Schema};
 use asap_planner::intent::{plan_intents, IntentPlanningMode, IntentPlanningOptions};
 use asap_planner::{PlanningModels, SqlCatalog};
 use data_plane::engine::EngineOptions;
-use data_plane::intent::{IntentPlan, IntentSchedule, QueryRunner};
+use data_plane::intent::{
+    BindMode, IntentLoop, IntentPlan, IntentSchedule, QueryRunner, QueryStatus,
+};
 use data_plane::placeholders::{SlotBinding, SlotPosition};
 use data_plane::remote_write::{Label, Sample, TimeSeries};
 use data_plane::{router, DataPlane};
@@ -59,6 +61,10 @@ fn exact(keep: impl Fn(&str, &str) -> bool) -> BTreeMap<String, f64> {
 }
 
 async fn planned(table: &str, text: &str) -> IntentPlan {
+    planned_in(IntentPlanningMode::QueryAtATime, table, text).await
+}
+
+async fn planned_in(mode: IntentPlanningMode, table: &str, text: &str) -> IntentPlan {
     let schema = Schema::with_time_index(
         vec![
             Field::plain("ts", DataType::Timestamp, false),
@@ -80,7 +86,7 @@ async fn planned(table: &str, text: &str) -> IntentPlan {
         .with_deployment_capabilities(&inputs.deployment_capabilities)
         .with_cost_inputs(&inputs.cost_inputs);
     let options = IntentPlanningOptions {
-        mode: IntentPlanningMode::QueryAtATime,
+        mode,
         ..IntentPlanningOptions::default()
     };
     let (plan, _) = plan_intents(
@@ -102,11 +108,23 @@ async fn installed(
     key: Option<&str>,
     label_pushdown: bool,
 ) -> Arc<DataPlane> {
+    let state = started(table, plan, key, label_pushdown);
+    write_through(&state, table, &rows(), EVALUATION_MS).await;
+    state
+}
+
+/// A data plane with `plan` and no rows yet.
+fn started(
+    table: &str,
+    plan: &IntentPlan,
+    key: Option<&str>,
+    label_pushdown: bool,
+) -> Arc<DataPlane> {
     let layouts = match key {
         Some(key) => serde_json::json!({ table: {"series_key": [key]} }),
         None => serde_json::json!({}),
     };
-    let state = Arc::new(
+    Arc::new(
         DataPlane::with_options(
             serde_json::to_string(&plan.plan).unwrap(),
             "http://127.0.0.1:1".into(),
@@ -121,10 +139,14 @@ async fn installed(
             },
         )
         .unwrap(),
-    );
+    )
+}
+
+/// Writes `rows` in time order and closes the table through `time_ms`.
+async fn write_through(state: &Arc<DataPlane>, table: &str, rows: &[Row], time_ms: i64) {
     let app = router(state.clone());
     let mut by_time: BTreeMap<i64, Vec<TimeSeries>> = BTreeMap::new();
-    for (host, user, ts, value) in rows() {
+    for &(host, user, ts, value) in rows {
         let labels = [("__name__", table), ("host", host), ("user", user)]
             .into_iter()
             .filter(|(_, value)| !value.is_empty())
@@ -150,8 +172,7 @@ async fn installed(
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    common::barrier(&app, EVALUATION_MS).await;
-    state
+    common::barrier(&app, time_ms).await;
 }
 
 /// Every layout of the table, with the store's selection on and off.
@@ -291,5 +312,90 @@ async fn lists_bound_at_run_time_keep_exactly_their_rows() {
             );
         }
         state.engine.stop();
+    }
+}
+
+/// Three rounds, each run when its rows have arrived, whose first query
+/// returns `{h0, h1}`, `{h2, h3}` and `{h0, h1}` again: the second query is
+/// answered for its own round's list each time, never for the list of the
+/// round before (nothing compiled for one list serves the next), in every
+/// planning mode and layout.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_round_filters_by_its_own_list() {
+    const FIRST_MS: i64 = EVALUATION_MS;
+    // Each host has a user of its own: consecutive answers share none.
+    let pair = |hosts: [(&'static str, &'static str); 2], ts: i64| {
+        hosts.map(|(host, user)| (host, user, ts, 1.0))
+    };
+    let (a, b) = ([("h0", "u0"), ("h1", "u1")], [("h2", "u2"), ("h3", "u3")]);
+    let counts = |hosts: [(&'static str, &'static str); 2], count: f64| {
+        BTreeMap::from(hosts.map(|(_, user)| (user.to_string(), count)))
+    };
+    // By round: the rows that arrive before it, and its exact answer over
+    // the 100 s before its evaluation time.
+    let burst = |hosts, rows: i64, from_ms: i64| -> Vec<Row> {
+        (0..rows)
+            .flat_map(|i| pair(hosts, from_ms + 100 + i * 200))
+            .collect()
+    };
+    let rounds: [(Vec<Row>, _, _); 3] = [
+        (
+            (0..13)
+                .rev()
+                .flat_map(|i| pair(a, FIRST_MS - 1_000 - i * 10_000))
+                .collect(),
+            a,
+            counts(a, 10.0),
+        ),
+        (burst(b, 20, FIRST_MS), b, counts(b, 20.0)),
+        // 8 of the first rows are still in the window.
+        (burst(a, 30, FIRST_MS + 10_000), a, counts(a, 38.0)),
+    ];
+    for (m, mode) in [
+        IntentPlanningMode::QueryAtATime,
+        IntentPlanningMode::IntentOnDemandHoles,
+        IntentPlanningMode::IntentFull,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (l, (key, pushdown)) in layouts().enumerate() {
+            let what = format!("{mode:?}, key {key:?}, pushdown {pushdown}");
+            let table = format!("rounds_{m}_{l}");
+            let text = format!(
+                "INTENT i EVERY 10s;
+                 q1: ($Y, _) := SELECT host, count(*) AS c FROM {table}
+                     WHERE ts > $now - INTERVAL '100 seconds' GROUP BY host ORDER BY c DESC LIMIT 2
+                     REQUIRE EXACT;
+                 q2: SELECT user, count(*) AS c FROM {table}
+                     WHERE host IN $Y AND ts > $now - INTERVAL '100 seconds' GROUP BY user
+                     REQUIRE EXACT;"
+            );
+            let plan = planned_in(mode, &table, &text).await;
+            let state = started(&table, &plan, key, pushdown);
+            let schedule = IntentSchedule::per_clock_from_intent_plan(&plan, "i")
+                .unwrap()
+                .remove(0);
+            let intent =
+                IntentLoop::new(schedule, BindMode::ParameterSlot, Duration::from_secs(30))
+                    .unwrap();
+            for (round, (rows, hosts, expected)) in rounds.iter().enumerate() {
+                let time_ms = FIRST_MS + round as i64 * 10_000;
+                write_through(&state, &table, rows, time_ms).await;
+                let record = intent.run_round(&state.engine, round as u64, time_ms).await;
+                let what = format!("{what}, round {round}");
+                let q2 = record.queries.iter().find(|q| q.query_id == "q2").unwrap();
+                assert_eq!(q2.status, QueryStatus::Answered, "{what}: {record:?}");
+                let hosts = BTreeSet::from(hosts.map(|(host, _)| host.to_string()));
+                assert_eq!(q2.bindings["Y"], hosts, "{what}");
+                let answer: BTreeMap<String, f64> = q2
+                    .answer
+                    .iter()
+                    .map(|row| (row.labels["user"].clone(), row.value))
+                    .collect();
+                assert_eq!(answer, *expected, "{what}");
+            }
+            state.engine.stop();
+        }
     }
 }
