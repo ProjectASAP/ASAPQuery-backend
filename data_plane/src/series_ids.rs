@@ -11,7 +11,7 @@
 //! sample, from decode through ingestion to the raw store) writes no
 //! reference count shared between threads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, Hasher};
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -218,6 +218,17 @@ pub fn by_identity(identity: &str) -> Option<&'static Series> {
     let interner = interner().read().expect("interner lock");
     let id = *interner.by_identity.get(identity)?;
     Some(interner.series[id as usize])
+}
+
+/// The ids ([`Series::value_id`]) of those of `texts` that some interned
+/// series holds as a label value; no series interned so far holds the
+/// others.
+pub(crate) fn value_ids_of(texts: &BTreeSet<String>) -> ahash::HashSet<u32> {
+    let interner = interner().read().expect("interner lock");
+    texts
+        .iter()
+        .filter_map(|text| interner.value_ids.get(text.as_str()).copied())
+        .collect()
 }
 
 /// The number of series interned so far, over every metric.

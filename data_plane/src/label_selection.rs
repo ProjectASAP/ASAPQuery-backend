@@ -18,7 +18,8 @@
 //! ranges, functions of a label, other columns, an `OR` over several
 //! labels) is ignored: the executor applies it. A conjunct allowing the
 //! empty value is ignored too, as a series lacking the label reads it as
-//! `''`. Conjuncts on one label intersect.
+//! `''`. Conjuncts on one label intersect. Beyond [`MAX_LABELS`] labels
+//! the rest are ignored.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,6 +28,10 @@ use asap_executor::planner::ir::scalar::ScalarExpr;
 use asap_executor::planner::ir::schema::{DataType, FieldDataType, Schema, PROMQL_SERIES_IDENTITY};
 
 use crate::series_ids::Series;
+
+/// The most labels a selection restricts: a raw read keeps one bit of a
+/// `u64` per label.
+pub const MAX_LABELS: usize = 64;
 
 /// The values each restricted label may take; a series is selected when
 /// every restricted label holds one of its values.
@@ -55,6 +60,9 @@ impl LabelSelection {
                     values_by_label.insert(label.to_string(), values);
                 }
             }
+        }
+        while values_by_label.len() > MAX_LABELS {
+            values_by_label.pop_last();
         }
         (!values_by_label.is_empty()).then_some(Self { values_by_label })
     }
