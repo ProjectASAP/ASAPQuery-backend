@@ -31,8 +31,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use asap_executor::arrow::array::{
     Array, ArrayRef, DictionaryArray, Float64Array, StringArray, TimestampMillisecondArray,
@@ -667,7 +667,7 @@ impl RawData {
     /// [`Self::read`] with its chunks converted on up to `parallelism`
     /// worker-pool threads: the same batches in the same order (spec
     /// `parallel-query-exec`, I6): the chunks split into runs of
-    /// consecutive chunks, each judging its series once.
+    /// consecutive chunks, which share the series judged so far.
     pub(crate) fn read_with(
         &self,
         metric: &str,
@@ -757,9 +757,9 @@ impl RawData {
             };
             Ok((rows, batch))
         };
-        // A run of consecutive chunks, its series judged once per run.
+        let verdicts = selection.map(SeriesVerdicts::new);
+        // A run of consecutive chunks.
         let read_run = |run: &[&Arc<Chunk>]| -> Result<(u64, Vec<Batch>), Error> {
-            let verdicts = selection.clone().map(SeriesVerdicts::new);
             let mut rows_in_time_range = 0;
             let mut batches = Vec::with_capacity(run.len());
             for stored in run {
@@ -808,23 +808,42 @@ impl RawData {
 }
 
 /// Each series' verdict under one label selection, by series id (dense):
-/// a series is judged once per read, however many chunks hold it.
+/// a series is judged once per read of a shard, however many chunks hold
+/// it and threads read them. Two threads may judge a series at the same
+/// time; they store the same verdict.
 struct SeriesVerdicts {
     selection: Arc<LabelSelection>,
+    /// Each restricted label's name ([`crate::series_ids::intern_name`])
+    /// and the ids of the values it may take, in the selection's order: a
+    /// series is judged by its value ids, without reading its texts.
+    allowed: Vec<(&'static str, ahash::HashSet<u32>)>,
     /// By series id: 0 not judged yet, 1 selected, 2 not, 3 selected if
     /// the chunk holds as fields the restricted labels the series lacks.
-    by_id: std::cell::RefCell<Vec<u8>>,
+    by_id: Vec<AtomicU8>,
     /// By series id, for verdict 3: the restricted labels it lacks, one bit
     /// per label in the selection's order.
-    lacks_by_id: std::cell::RefCell<Vec<u64>>,
+    lacks_by_id: OnceLock<Vec<AtomicU64>>,
 }
 
 impl SeriesVerdicts {
+    /// For a read of chunks that exist already: every series they hold, and
+    /// every value of one, is interned.
     fn new(selection: Arc<LabelSelection>) -> Self {
+        let allowed = selection
+            .restrictions()
+            .iter()
+            .map(|(label, values)| {
+                let label = crate::series_ids::intern_name(label);
+                (label, crate::series_ids::value_ids_of(values))
+            })
+            .collect();
+        let mut by_id = Vec::new();
+        by_id.resize_with(crate::series_ids::interned_count(), AtomicU8::default);
         Self {
             selection,
-            by_id: Default::default(),
-            lacks_by_id: Default::default(),
+            allowed,
+            by_id,
+            lacks_by_id: OnceLock::new(),
         }
     }
 
@@ -852,43 +871,47 @@ impl SeriesVerdicts {
     /// Whether `series` holds one of the allowed values of every
     /// restricted label, a label it lacks passing when the chunk holds it
     /// as a field (`fields`: [`Self::field_mask`]; its rows are then judged
-    /// by value). A series is judged once per read; per chunk only its
-    /// lacking labels are checked against `fields`.
+    /// by value). Per chunk only a judged series' lacking labels are checked
+    /// against `fields`.
     fn keeps(&self, series: &Series, fields: u64) -> bool {
-        let mut by_id = self.by_id.borrow_mut();
         let id = series.id as usize;
-        if by_id.len() <= id {
-            by_id.resize(id + 1, 0);
-        }
-        if by_id[id] == 0 {
+        // `Acquire` pairs with the `Release` below: a thread that reads
+        // verdict 3 also reads the labels stored with it.
+        let mut verdict = self.by_id[id].load(Ordering::Acquire);
+        if verdict == 0 {
             let mut lacks: u64 = 0;
             let mut holds = true;
-            for (index, (label, values)) in self.selection.restrictions().iter().enumerate() {
-                match series.get(label) {
-                    Some(value) => holds &= values.contains(value),
+            for (index, (label, values)) in self.allowed.iter().enumerate() {
+                match series.value_id(label) {
+                    Some(value) => holds &= values.contains(&value),
                     // Beyond 64 labels every one counts as lacking: such a
                     // series is kept only when its chunk holds them all.
                     None => lacks |= 1 << index.min(63),
                 }
             }
-            by_id[id] = match (holds, lacks != 0) {
+            verdict = match (holds, lacks != 0) {
                 (false, _) => 2,
                 (true, false) => 1,
                 (true, true) => {
-                    let mut lacks_by_id = self.lacks_by_id.borrow_mut();
-                    if lacks_by_id.len() <= id {
-                        lacks_by_id.resize(id + 1, 0);
-                    }
-                    lacks_by_id[id] = lacks;
+                    self.lacks_by_id()[id].store(lacks, Ordering::Relaxed);
                     3
                 }
             };
+            self.by_id[id].store(verdict, Ordering::Release);
         }
-        match by_id[id] {
+        match verdict {
             1 => true,
             2 => false,
-            _ => self.lacks_by_id.borrow()[id] & !fields == 0,
+            _ => self.lacks_by_id()[id].load(Ordering::Relaxed) & !fields == 0,
         }
+    }
+
+    fn lacks_by_id(&self) -> &[AtomicU64] {
+        self.lacks_by_id.get_or_init(|| {
+            let mut lacks = Vec::new();
+            lacks.resize_with(self.by_id.len(), AtomicU64::default);
+            lacks
+        })
     }
 }
 

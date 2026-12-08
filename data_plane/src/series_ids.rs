@@ -220,6 +220,17 @@ pub fn by_identity(identity: &str) -> Option<&'static Series> {
     Some(interner.series[id as usize])
 }
 
+/// The ids ([`Series::value_id`]) of those of `texts` that some interned
+/// series holds as a label value; no series interned so far holds the
+/// others.
+pub fn value_ids_of<'a>(texts: impl IntoIterator<Item = &'a String>) -> ahash::HashSet<u32> {
+    let interner = interner().read().expect("interner lock");
+    texts
+        .into_iter()
+        .filter_map(|text| interner.value_ids.get(text.as_str()).copied())
+        .collect()
+}
+
 /// The number of series interned so far, over every metric.
 pub fn interned_count() -> usize {
     interner().read().expect("interner lock").series.len()
