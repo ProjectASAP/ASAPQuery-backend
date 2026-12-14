@@ -34,6 +34,14 @@ struct Args {
     /// plane (`--collector-views`) load.
     #[arg(long, requires = "collector_capabilities")]
     emit_collector_views: Option<PathBuf>,
+    /// OTLP resource attributes, by their OTLP names, that are labels of
+    /// every series of their resource (comma-separated), as Prometheus'
+    /// `otlp.promote_resource_attributes`: written to the collector-views
+    /// file, which the collector and the data plane's OTLP path both read.
+    /// Without it, a resource gives only `job` (from `service.namespace`
+    /// and `service.name`) and `instance` (from `service.instance.id`).
+    #[arg(long, value_delimiter = ',', requires = "emit_collector_views")]
+    otlp_promote_resource_attributes: Vec<String>,
     /// Planner `DeploymentCapabilities` (JSON); defaults to what this
     /// backend's data plane executes and keeps.
     #[arg(long)]
@@ -85,7 +93,13 @@ fn main() -> anyhow::Result<()> {
             .with_context(|| format!("reading {}", capabilities.display()))?;
         let capabilities = capabilities_from_json(&text)
             .with_context(|| format!("parsing {}", capabilities.display()))?;
-        let (file, not_on_collector) = collector_sub_dag(&plan, &capabilities)?;
+        let promote: Vec<String> = args
+            .otlp_promote_resource_attributes
+            .iter()
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect();
+        let (file, not_on_collector) = collector_sub_dag(&plan, &capabilities, &promote)?;
         let text = serde_json::to_string_pretty(&file)?;
         std::fs::write(out, text).with_context(|| format!("writing {}", out.display()))?;
         for (node, reason) in &not_on_collector {

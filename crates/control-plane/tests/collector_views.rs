@@ -102,7 +102,7 @@ fn reason(
 #[test]
 fn a_leaf_sketch_chain_is_the_collector_view() {
     let plan = plan(&["quantile_over_time(0.99, data[5m])"], false);
-    let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities())).unwrap();
+    let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities()), &[]).unwrap();
     let chain = chain(&plan);
     assert_eq!(file.dag.roots, [chain]);
     assert_eq!(file.dag.roots, [chain]);
@@ -132,7 +132,7 @@ fn a_leaf_sketch_chain_is_the_collector_view() {
 #[test]
 fn a_leaf_exact_chain_is_the_collector_view() {
     let plan = plan(&["sum_over_time(data[1m])"], false);
-    let (file, _) = collector_sub_dag(&plan, &parse(&capabilities())).unwrap();
+    let (file, _) = collector_sub_dag(&plan, &parse(&capabilities()), &[]).unwrap();
     let chain = chain(&plan);
     let summary_type = serde_json::to_value(
         &plan
@@ -166,7 +166,7 @@ fn exact_and_sketch_views_of_one_metric_all_go_to_the_collector() {
         ],
         false,
     );
-    let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities())).unwrap();
+    let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities()), &[]).unwrap();
     let mut chains = nodes_of(&plan, "SummaryTumblingWindowChain");
     chains.sort();
     assert_eq!(chains.len(), 5, "DDSketch, Sum, Count, Min, Max");
@@ -186,7 +186,7 @@ fn an_undeclared_exact_accumulator_stays_in_the_backend() {
     let mut none = capabilities();
     none.as_object_mut().unwrap().remove("exact_accumulators");
     for capabilities in [no_sum, none] {
-        let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities)).unwrap();
+        let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities), &[]).unwrap();
         assert!(file.dag.roots.is_empty(), "{capabilities}");
         assert!(matches!(
             reason(&reasons, chain(&plan)),
@@ -202,7 +202,7 @@ fn an_undeclared_exact_accumulator_stays_in_the_backend() {
 fn what_the_capabilities_lack_stays_in_the_backend() {
     let quantile = plan(&["quantile_over_time(0.99, data[5m])"], false);
     let not_in = |capabilities: &Value, plan: &InstallablePlan, node| {
-        let (file, reasons) = collector_sub_dag(plan, &parse(capabilities)).unwrap();
+        let (file, reasons) = collector_sub_dag(plan, &parse(capabilities), &[]).unwrap();
         assert!(file.dag.roots.is_empty());
         match reason(&reasons, node) {
             Some(NotOnCollector::NotInCapabilities(what)) => what.clone(),
@@ -226,13 +226,13 @@ fn what_the_capabilities_lack_stays_in_the_backend() {
         false,
     );
     let selected = plan(&[r#"quantile_over_time(0.99, data{job="a"}[5m])"#], false);
-    let (file, _) = collector_sub_dag(&selected, &parse(&capabilities())).unwrap();
+    let (file, _) = collector_sub_dag(&selected, &parse(&capabilities()), &[]).unwrap();
     assert_eq!(
         file.dag.roots,
         [chain(&selected)],
         "an equality matcher is in the capabilities"
     );
-    let (file, reasons) = collector_sub_dag(&regex, &parse(&capabilities())).unwrap();
+    let (file, reasons) = collector_sub_dag(&regex, &parse(&capabilities()), &[]).unwrap();
     assert!(file.dag.roots.is_empty());
     assert!(
         reasons.iter().any(
@@ -275,13 +275,13 @@ fn a_reducing_chain_is_local_only_when_its_groups_are() {
     let mut reducing = capabilities();
     reducing["operators"][2]["reductions"] = json!(["PerEntity", "Reduce"]);
 
-    let (_, reasons) = collector_sub_dag(&plan, &parse(&reducing)).unwrap();
+    let (_, reasons) = collector_sub_dag(&plan, &parse(&reducing), &[]).unwrap();
     assert_eq!(
         reason(&reasons, chain),
         Some(&NotOnCollector::NotLocalToPartition)
     );
     reducing["placement"] = json!({"partitioned_by": {"labels": [scan_columns[0]]}});
-    let (_, reasons) = collector_sub_dag(&plan, &parse(&reducing)).unwrap();
+    let (_, reasons) = collector_sub_dag(&plan, &parse(&reducing), &[]).unwrap();
     assert!(
         !matches!(
             reason(&reasons, chain),
@@ -291,7 +291,7 @@ fn a_reducing_chain_is_local_only_when_its_groups_are() {
         reason(&reasons, chain)
     );
     reducing["placement"] = json!({"partitioned_by": {"labels": ["no_such_label"]}});
-    let (_, reasons) = collector_sub_dag(&plan, &parse(&reducing)).unwrap();
+    let (_, reasons) = collector_sub_dag(&plan, &parse(&reducing), &[]).unwrap();
     assert_eq!(
         reason(&reasons, chain),
         Some(&NotOnCollector::NotLocalToPartition)
@@ -306,7 +306,7 @@ fn an_operator_line_moves_the_cut_up() {
     let plan = plan(&["quantile_over_time(0.99, data[5m])"], true);
     let levels = nodes_of(&plan, "SummaryMergeWindows");
     assert!(!levels.is_empty(), "the plan has no wider level");
-    let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities())).unwrap();
+    let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities()), &[]).unwrap();
     assert_eq!(file.dag.roots, [chain(&plan)]);
     assert!(matches!(
         reason(&reasons, levels[0]),
@@ -317,7 +317,7 @@ fn an_operator_line_moves_the_cut_up() {
         .as_array_mut()
         .unwrap()
         .push(json!({"kind": "SummaryMergeWindows"}));
-    let (file, _) = collector_sub_dag(&plan, &parse(&merging)).unwrap();
+    let (file, _) = collector_sub_dag(&plan, &parse(&merging), &[]).unwrap();
     for level in &levels {
         assert!(file.dag.roots.contains(level), "{:?}", file.dag.roots);
     }
@@ -331,9 +331,10 @@ fn the_file_reads_back_and_its_views_keep_their_keys() {
     let plan = plan(&["quantile_over_time(0.99, data[5m])"], false);
     let mut declared = capabilities();
     declared["window_close_delay_ms"] = json!(2500);
-    let (file, _) = collector_sub_dag(&plan, &parse(&declared)).unwrap();
+    let (file, _) = collector_sub_dag(&plan, &parse(&declared), &[]).unwrap();
     let text = serde_json::to_string(&file).unwrap();
-    let read: asap_collector_contract::CollectorViewsFile = serde_json::from_str(&text).unwrap();
+    let read: asap_collector_contract::views_file::CollectorViewsFile =
+        serde_json::from_str(&text).unwrap();
     assert_eq!(read.window_close_delay_ms, 2500);
     // Equal as written (the nodes' in-memory provenance is not in the file).
     assert_eq!(serde_json::to_string(&read).unwrap(), text);
@@ -413,7 +414,7 @@ fn an_order_sensitive_view_stays_in_the_backend() {
         .map(|node| node.id)
         .collect();
     assert!(!counters.is_empty(), "the plan keeps a counter view");
-    let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities())).unwrap();
+    let (file, reasons) = collector_sub_dag(&plan, &parse(&capabilities()), &[]).unwrap();
     assert!(file.dag.roots.is_empty(), "{:?}", file.dag.roots);
     assert!(file.backend_reads_raw["data_total"]);
     for counter in counters {

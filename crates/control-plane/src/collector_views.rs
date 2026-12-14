@@ -4,7 +4,7 @@
 //! contract crate's), the bottom-up rule
 //! that assigns plan nodes to it ([`collector_sub_dag`]), and the
 //! collector-views file both the collector and the data plane load
-//! ([`asap_collector_contract::CollectorViewsFile`]).
+//! ([`asap_collector_contract::views_file::CollectorViewsFile`]).
 //!
 //! A node is assigned to the collector if and only if (e) its states do not
 //! depend on the order of their samples, (a) its operator and arguments are
@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use asap_collector_contract::CollectorViewsFile;
+use asap_collector_contract::views_file::CollectorViewsFile;
 use asap_planner::{
     ExecutionTiming, InstallablePlan, InstallablePlanError, PhysicalASAPDAG, PhysicalASAPNodeId,
     INSTALLABLE_PLAN_WIRE_VERSION,
@@ -134,12 +134,15 @@ fn operator(
 
 /// The installed plan's collector sub-DAG, as the collector-views file
 /// carries it, and why each other node is not on the collector (in node
-/// order; the first rule it fails, in the order (e), (a)–(d)). Errs for a plan
+/// order; the first rule it fails, in the order (e), (a)–(d)). The file
+/// carries `promote_resource_attributes`, the resource attributes both the
+/// collector and the data plane's OTLP path make labels. Errs for a plan
 /// whose views do not derive, or whose cut does not stand as a DAG of its
 /// own.
 pub fn collector_sub_dag(
     plan: &InstallablePlan,
     capabilities: &CollectorCapabilities,
+    promote_resource_attributes: &[String],
 ) -> Result<
     (
         CollectorViewsFile,
@@ -268,6 +271,7 @@ pub fn collector_sub_dag(
         plan_id: dag.plan_id(),
         backend_reads_raw,
         window_close_delay_ms: capabilities.window_close_delay_ms,
+        promote_resource_attributes: promote_resource_attributes.to_vec(),
         dag: sub_dag,
     };
     Ok((file, reasons.into_iter().collect()))
@@ -387,8 +391,8 @@ impl<'a> Index<'a> {
 /// Rule (a): `node`'s operator is listed, with its arguments within that
 /// entry's limits and `predicate_ops`, any sketch it builds or reads
 /// within `executor.supported_summaries`, and any exact accumulator it
-/// builds listed in `exact_accumulators` ([`within_exact`]). `Err` names
-/// what is not.
+/// builds in `exact_accumulators` ([`within_exact`]). `Err` names what is
+/// not.
 fn within_capabilities(
     node: &PhysicalASAPDAGNode,
     index: &Index,
@@ -528,10 +532,10 @@ fn within_summaries(
 }
 
 /// An exact accumulator build within the capabilities: its kind is in
-/// `exact_accumulators`, the one statement of which exact accumulators a
-/// collector builds, and it reads each sample's value (the one input the
-/// collector folds into an exact state). The planner's exclusions in
-/// `executor` are not read for it.
+/// `exact_accumulators` (the one statement of which exact accumulators a
+/// collector builds, and the one check the collector's loader makes too),
+/// and it reads each sample's value (the one input the collector folds
+/// into an exact state).
 fn within_exact(
     summary_type: &FieldDataType,
     input: &SummaryUpdate,
