@@ -152,8 +152,9 @@ pub(crate) enum IngestionError {
 const MAX_PANE_WIDTH_MS: i64 = 60_000;
 
 /// How much longer than the allowed lateness past a window's end the idle
-/// watermark waits before closing it ([`Ingestion::idle_watermark_at`]).
-const IDLE_GRACE_MS: i64 = 1_000;
+/// watermark waits before closing it ([`Ingestion::idle_watermark_at`]): for
+/// samples sent before the stream went idle that are still in flight.
+const IN_FLIGHT_SAMPLES_WAIT_MS: i64 = 1_000;
 
 /// A refresh group's window `(end_ms - W, end_ms]` that the watermark has
 /// passed, to refresh; `group` indexes the plan's ingestion refresh groups.
@@ -634,7 +635,7 @@ impl Ingestion {
     /// arrives, event time is taken to advance with real time, so it is
     /// the newest sample time (capped at the wall-clock time of the flush
     /// that ran it) plus the time since a sample last arrived, less the
-    /// allowed lateness and [`IDLE_GRACE_MS`]. That time is measured on the
+    /// allowed lateness and [`IN_FLIGHT_SAMPLES_WAIT_MS`]. That time is measured on the
     /// monotonic clock, so a step of the wall clock does not move it.
     /// Counted from the newest sample, not from the wall clock, a stream
     /// behind the wall clock (a replay) closes no window earlier than if it
@@ -647,7 +648,7 @@ impl Ingestion {
             newest
                 .saturating_add(now_monotonic_ms.saturating_sub(arrived.monotonic_ms))
                 .saturating_sub(lateness)
-                .saturating_sub(IDLE_GRACE_MS),
+                .saturating_sub(IN_FLIGHT_SAMPLES_WAIT_MS),
         )
     }
 
