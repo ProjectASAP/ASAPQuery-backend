@@ -4,9 +4,9 @@
 //! this data plane stores the state as) behind the collector's sequence
 //! frame, are checked, staged, deduplicated by state sequence and merged,
 //! committed when their request ends, and answer every query as the views
-//! the data plane builds from the same samples do. A correction of a
+//! the data plane builds from the same samples do. A late state of a
 //! committed window (a delta of its state sequence) merges into it; its repeat is
-//! a duplicate, and a later correction with the same bytes is not.
+//! a duplicate, and a later late state with the same bytes is not.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -271,12 +271,12 @@ async fn exact_collector_states_answer_as_the_views_built_here() {
 /// Job `a`'s newest window arrives in one request as two partials, the
 /// full of collector instance 1 and the full of instance 2 (merged at
 /// staging), with a repeat of the first (a duplicate); after the windows
-/// commit, a correction of the window before it (instance 1's delta of its
-/// late samples) merges into it, and the correction sent again is a
+/// commit, a late state of the window before it (instance 1's delta of its
+/// late samples) merges into it, and the late state sent again is a
 /// duplicate. Every query then answers as if every sample had come on
 /// time.
 #[tokio::test(flavor = "multi_thread")]
-async fn exact_partials_and_corrections_merge_and_repeats_are_duplicates() {
+async fn exact_partials_and_late_states_merge_and_repeats_are_duplicates() {
     let (plan, chains, width_ms) = plan();
     let time_ms = query_time_ms();
     let expected = built_here(&plan, time_ms).await;
@@ -310,7 +310,7 @@ async fn exact_partials_and_corrections_merge_and_repeats_are_duplicates() {
         );
         assert_eq!(metric(&state, &outcome(node, "merged")), 1.0, "{kind:?}");
         assert_eq!(metric(&state, &outcome(node, "duplicate")), 1.0, "{kind:?}");
-        let correction = || State {
+        let late_state = || State {
             job: "a",
             end_ms: before,
             asapv1: record(kind, late),
@@ -319,7 +319,7 @@ async fn exact_partials_and_corrections_merge_and_repeats_are_duplicates() {
         };
         for _ in 0..2 {
             assert_eq!(
-                post(&app, body(&plan, node, width_ms, &[correction()])).await,
+                post(&app, body(&plan, node, width_ms, &[late_state()])).await,
                 0
             );
         }
@@ -333,13 +333,13 @@ async fn exact_partials_and_corrections_merge_and_repeats_are_duplicates() {
     assert_eq!(answers(&app, time_ms).await, expected);
 }
 
-/// Two corrections of one window with the same bytes (two late samples of
+/// Two late states of one window with the same bytes (two late samples of
 /// equal value, each sent alone: two `Count` 1 records, two `Sum`s of the
 /// same value) are two records of their state sequence, sequences 1 and 2: both
 /// merge, so the window counts both samples. Telling a repeat by its bytes
 /// would drop the second.
 #[tokio::test(flavor = "multi_thread")]
-async fn equal_bytes_corrections_with_distinct_sequences_both_merge() {
+async fn equal_bytes_late_states_with_distinct_sequences_both_merge() {
     let (plan, chains, width_ms) = plan();
     let time_ms = query_time_ms();
     let (app, state) = collector_data_plane(&plan, &chains, time_ms);
@@ -361,22 +361,18 @@ async fn equal_bytes_corrections_with_distinct_sequences_both_merge() {
             .unwrap()
             .asapv1 = record(kind, on_time);
         assert_eq!(post(&app, body(&plan, node, width_ms, &all)).await, 0);
-        common::barrier(&app, 0).await;
-        assert_eq!(
-            metric(&state, &committed(node)),
-            (RANGE_MS / width_ms) as f64
-        );
-        let correction = |sequence: u64| State {
+        wait_for(&state, &committed(node), (RANGE_MS / width_ms) as f64).await;
+        let late_state = |sequence: u64| State {
             job: "a",
             end_ms: before,
             asapv1: record(kind, &[(before, late_value)]),
             instance_id: 1,
             sequence,
         };
-        assert_eq!(correction(1).asapv1, correction(2).asapv1);
+        assert_eq!(late_state(1).asapv1, late_state(2).asapv1);
         for sequence in [1, 2] {
             assert_eq!(
-                post(&app, body(&plan, node, width_ms, &[correction(sequence)])).await,
+                post(&app, body(&plan, node, width_ms, &[late_state(sequence)])).await,
                 0
             );
         }
