@@ -1472,7 +1472,7 @@ mod tests {
     /// later records of the window are not applied. Before the wait,
     /// nothing is marked; other windows are untouched.
     #[test]
-    fn a_base_missing_past_the_reorder_wait_marks_its_window_incomplete() {
+    fn a_base_missing_past_the_base_wait_marks_its_window_incomplete() {
         let (mut ingestion, width) = ingestion();
         let wait = CollectorViewOptions::default().close_wait_ms as i64;
         let metrics = Metrics::new(&[]);
