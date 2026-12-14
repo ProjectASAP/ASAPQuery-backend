@@ -92,13 +92,13 @@ use std::collections::HashMap;
 use std::io::Read;
 
 use asap_collector_contract::metadata::{
-    view_metric_name, STATE_ATTRIBUTE, NODE_ID, PLAN_ID, COLLECTOR_INSTANCE_ID, VIEW_NAME_INFIX,
+    view_metric_name, COLLECTOR_INSTANCE_ID, NODE_ID, PLAN_ID, STATE_ATTRIBUTE, VIEW_NAME_INFIX,
     VIEW_STATE_KEY,
 };
 use asap_collector_contract::{prometheus_labels, StateSequence};
 use common::{
-    CollectorSeriesStates, CollectorViewStates, LabelSet, FullOrDelta, ViewStateBatch, ViewStateKey,
-    WindowState,
+    CollectorSeriesStates, CollectorViewStates, FullOrDelta, LabelSet, ViewStateBatch,
+    ViewStateKey, WindowState,
 };
 use prometheus_remote_write::series_cache::SeriesCache;
 use prometheus_remote_write::wire::{Reader, Value};
@@ -769,8 +769,9 @@ impl<B: SampleBuilder> Walk<'_, B> {
             .ok_or_else(|| missing(NODE_ID))?
             .parse()
             .map_err(|e| refused(format!("{NODE_ID}: {e}")))?;
-        let view_state_key: ViewStateKey = serde_json::from_str(&key.ok_or_else(|| missing(VIEW_STATE_KEY))?)
-            .map_err(|e| refused(format!("{VIEW_STATE_KEY}: {e}")))?;
+        let view_state_key: ViewStateKey =
+            serde_json::from_str(&key.ok_or_else(|| missing(VIEW_STATE_KEY))?)
+                .map_err(|e| refused(format!("{VIEW_STATE_KEY}: {e}")))?;
         let collector_instance_id: u64 = instance_id
             .ok_or_else(|| missing(COLLECTOR_INSTANCE_ID))?
             .parse()
@@ -823,9 +824,7 @@ impl<B: SampleBuilder> Walk<'_, B> {
             match (field, value) {
                 (field, Value::Bytes(attribute)) if field == attributes_field => {
                     match key_value(attribute)? {
-                        (STATE_ATTRIBUTE, AttributeValue::Bytes(bytes)) => {
-                            framed = Some(bytes)
-                        }
+                        (STATE_ATTRIBUTE, AttributeValue::Bytes(bytes)) => framed = Some(bytes),
                         (STATE_ATTRIBUTE, AttributeValue::Text(_)) => {
                             return Err(OtlpError::ViewIdentity {
                                 metric: name.to_string(),

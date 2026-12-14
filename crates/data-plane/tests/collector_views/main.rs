@@ -864,7 +864,9 @@ async fn bad_states_are_rejected_and_a_window_without_states_is_counted() {
     let rejected = |reason: &str| {
         metric(
             &state,
-            &format!("asap_collector_states_rejected_total{{node_id=\"{node}\",reason=\"{reason}\"}}"),
+            &format!(
+                "asap_collector_states_rejected_total{{node_id=\"{node}\",reason=\"{reason}\"}}"
+            ),
         )
     };
 
