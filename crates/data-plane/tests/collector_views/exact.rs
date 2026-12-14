@@ -223,7 +223,7 @@ fn states(
                 job,
                 end_ms,
                 asapv1: record(kind, &window),
-                epoch: 1,
+                instance_id: 1,
                 sequence: 0,
             });
             end_ms += width_ms;
@@ -297,11 +297,11 @@ async fn exact_partials_and_corrections_merge_and_repeats_are_duplicates() {
             .find(|s| s.job == "a" && s.end_ms == before)
             .unwrap()
             .asapv1 = record(kind, on_time);
-        let full = |epoch: u64, samples: &[(i64, f64)]| State {
+        let full = |instance_id: u64, samples: &[(i64, f64)]| State {
             job: "a",
             end_ms: time_ms,
             asapv1: record(kind, samples),
-            epoch,
+            instance_id,
             sequence: 0,
         };
         all.push(full(2, second));
@@ -318,7 +318,7 @@ async fn exact_partials_and_corrections_merge_and_repeats_are_duplicates() {
             job: "a",
             end_ms: before,
             asapv1: record(kind, late),
-            epoch: 1,
+            instance_id: 1,
             sequence: 1,
         };
         for _ in 0..2 {
@@ -374,7 +374,7 @@ async fn equal_bytes_corrections_with_distinct_sequences_both_merge() {
             job: "a",
             end_ms: before,
             asapv1: record(kind, &[(before, late_value)]),
-            epoch: 1,
+            instance_id: 1,
             sequence,
         };
         assert_eq!(correction(1).asapv1, correction(2).asapv1);
@@ -437,7 +437,7 @@ async fn bytes_that_are_not_the_views_record_are_rejected() {
         job: "a",
         end_ms: time_ms,
         asapv1: max_state,
-        epoch: 6,
+        instance_id: 6,
         sequence: 0,
     };
     assert_eq!(post(&app, body(&plan, min, width_ms, &[one])).await, 1);
@@ -448,7 +448,7 @@ async fn bytes_that_are_not_the_views_record_are_rejected() {
         ),
         1.0
     );
-    for (epoch, bytes) in [
+    for (instance_id, bytes) in [
         (1, record(Kind::Min, &[(time_ms, 1.0)])),
         (2, vec![1, 2, 3]),
         (3, sum_record.clone()),
@@ -459,7 +459,7 @@ async fn bytes_that_are_not_the_views_record_are_rejected() {
             job: "a",
             end_ms: time_ms,
             asapv1: bytes,
-            epoch,
+            instance_id,
             sequence: 0,
         };
         assert_eq!(post(&app, body(&plan, sum, width_ms, &[one])).await, 1);
