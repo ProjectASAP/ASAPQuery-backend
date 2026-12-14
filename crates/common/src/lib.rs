@@ -18,8 +18,6 @@ mod query_result;
 mod summary_state;
 mod view_states;
 
-/// The collector-views file, from the shared collector contract crate.
-pub use asap_collector_contract::CollectorViewsFile;
 pub use fallback::{FallbackClient, FallbackError, FallbackResponse};
 pub use plan::{InstallError, InstalledPlan, PlanId};
 pub use query_engine::{AnswerSource, EngineQueryResult, QueryEngineError};

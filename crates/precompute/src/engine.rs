@@ -257,7 +257,7 @@ struct Shared {
     /// For tests: how long the coordinator waits, in ms, after every shard
     /// answered a flush, before it closes windows and publishes the routing
     /// ([`InstalledPrecompute::set_routing_delay_after_flush`]).
-    #[cfg(feature = "test-hooks")]
+    #[cfg(feature = "test-support")]
     routing_delay_after_flush_ms: AtomicU64,
     /// Raw samples sent to the `raw-compress` thread and not yet encoded:
     /// past [`RAW_COMPRESS_QUEUE_SAMPLES`], shards encode their panes
@@ -444,9 +444,9 @@ pub struct InstalledPrecompute {
 impl InstalledPrecompute {
     /// For tests: makes the ingest coordinator wait `delay`, after every
     /// shard answered a flush, before it closes windows and publishes the
-    /// routing. Only with the `test-hooks` feature, so production has no
+    /// routing. Only with the `test-support` feature, so production has no
     /// such wait.
-    #[cfg(feature = "test-hooks")]
+    #[cfg(feature = "test-support")]
     pub fn set_routing_delay_after_flush(&self, delay: std::time::Duration) {
         let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
         self.shared
@@ -571,7 +571,7 @@ impl InstalledPrecompute {
             metrics,
             clock: options.clock.clone(),
             raw_compress_queued: AtomicUsize::new(0),
-            #[cfg(feature = "test-hooks")]
+            #[cfg(feature = "test-support")]
             routing_delay_after_flush_ms: AtomicU64::new(0),
         });
         let (commands, command_receiver) = channel();
@@ -1289,7 +1289,7 @@ fn serve_ingest(
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'serve,
                 }
             }
-            #[cfg(feature = "test-hooks")]
+            #[cfg(feature = "test-support")]
             {
                 let delay_ms = shared.routing_delay_after_flush_ms.load(Ordering::Relaxed);
                 if delay_ms > 0 {

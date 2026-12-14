@@ -219,7 +219,7 @@ impl EngineHandle {
     /// For tests: makes the ingest coordinator wait `delay`, after every
     /// shard answered a flush, before it closes windows and publishes the
     /// routing ([`precompute::engine::InstalledPrecompute::set_routing_delay_after_flush`]).
-    #[cfg(feature = "test-hooks")]
+    #[cfg(feature = "test-support")]
     pub fn set_routing_delay_after_flush(&self, delay: std::time::Duration) {
         self.precompute.set_routing_delay_after_flush(delay);
     }

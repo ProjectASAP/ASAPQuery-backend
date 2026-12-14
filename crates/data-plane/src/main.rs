@@ -219,11 +219,10 @@ async fn main() -> anyhow::Result<()> {
         Some(path) => {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("reading {}", path.display()))?;
-            let file: common::CollectorViewsFile = serde_json::from_str(&text)
+            let file: asap_collector_contract::CollectorViewsFile = serde_json::from_str(&text)
                 .with_context(|| format!("parsing {}", path.display()))?;
             (
-                CollectorViewOptions::try_from(&file)
-                    .with_context(|| format!("reading {}", path.display()))?,
+                CollectorViewOptions::from(&file),
                 RawMetrics::of_views_file(&file),
             )
         }

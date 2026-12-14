@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asap_collector_contract::exact_state::{exact_kind_byte, unframe_exact_state};
+use asap_collector_contract::CollectorViewsFile;
 use asap_executor::arrow::buffer::{Buffer, ScalarBuffer};
 use asap_executor::planner::ir::schema::FieldDataType;
 use asap_executor::planner::ir::{ASAPOp, Operator};
@@ -97,21 +98,19 @@ impl Default for CollectorViewOptions {
     }
 }
 
-impl TryFrom<&common::CollectorViewsFile> for CollectorViewOptions {
-    type Error = anyhow::Error;
-
+impl From<&CollectorViewsFile> for CollectorViewOptions {
     /// The collector views a collector-views file lists, of its plan;
     /// windows close on the clock after the collector's declared close
     /// delay plus the skew allowance, and a record is held for its base
     /// as long.
-    fn try_from(file: &common::CollectorViewsFile) -> anyhow::Result<Self> {
-        Ok(Self {
+    fn from(file: &CollectorViewsFile) -> Self {
+        Self {
             plan_id: Some(file.plan_id.clone()),
             views: file.dag.roots.iter().copied().collect(),
             close_wait_ms: file
                 .window_close_delay_ms
                 .saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
-        })
+        }
     }
 }
 
@@ -713,14 +712,14 @@ pub(crate) mod tests {
     #[test]
     fn the_idle_close_is_the_files_close_delay_plus_skew() {
         let plan = one_query_plan("sum_over_time(data[1m])", false);
-        let file = common::CollectorViewsFile {
+        let file = CollectorViewsFile {
             installable_plan_wire_version: 16,
             plan_id: plan.dag.plan_id(),
             backend_reads_raw: BTreeMap::new(),
             window_close_delay_ms: 3_000,
             dag: plan.dag.clone(),
         };
-        let options = CollectorViewOptions::try_from(&file).unwrap();
+        let options = CollectorViewOptions::from(&file);
         assert_eq!(options.close_wait_ms, 5_000);
         assert_eq!(CollectorViewOptions::default().close_wait_ms, 8_000);
     }
@@ -735,7 +734,7 @@ pub(crate) mod tests {
         let views = plan.materialized_views().unwrap();
         let chain = views[0].node_id;
         for read_raw in [true, false] {
-            let file = common::CollectorViewsFile {
+            let file = CollectorViewsFile {
                 installable_plan_wire_version: 16,
                 plan_id: plan.dag.plan_id(),
                 backend_reads_raw: BTreeMap::from([
@@ -758,7 +757,7 @@ pub(crate) mod tests {
                     ..IngestionOptions::default()
                 },
                 asap_executor::runtime::Limits { max_bytes: 1 << 30 },
-                &CollectorViewOptions::try_from(&file).unwrap(),
+                &CollectorViewOptions::from(&file),
             )
             .unwrap();
             assert_eq!(ingestion.late_raw_data().reads("data"), read_raw);
