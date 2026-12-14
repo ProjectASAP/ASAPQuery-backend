@@ -747,7 +747,7 @@ impl<B: SampleBuilder> Walk<'_, B> {
             .iter()
             .find(|(key, value)| is_sketch_payload(key, value))
         {
-            if *key == STATE_ATTRIBUTE {
+            if matches!(*key, STATE_ATTRIBUTE | LEGACY_STATE_ATTRIBUTE) {
                 // Not a view's state: rejected alone, counted.
                 self.decoded.state_points_without_view += 1;
             }
@@ -951,6 +951,11 @@ impl<B: SampleBuilder> Walk<'_, B> {
     }
 }
 
+/// The state attribute's name before `asap.state`: a sender still on it
+/// has its points rejected and counted as states without a view, not
+/// ingested as series labelled by the bytes.
+const LEGACY_STATE_ATTRIBUTE: &str = "sketch.envelope";
+
 /// Whether an attribute is a sketch payload (a collector state's
 /// `asap.state` included): bytes under one of the sketch payload keys.
 fn is_sketch_payload(key: &str, value: &AttributeValue) -> bool {
@@ -960,6 +965,7 @@ fn is_sketch_payload(key: &str, value: &AttributeValue) -> bool {
             | "cms.sketch_payload"
             | "countsketch.sketch_payload"
             | STATE_ATTRIBUTE
+            | LEGACY_STATE_ATTRIBUTE
     ) && matches!(value, AttributeValue::Bytes(_))
 }
 
@@ -1027,7 +1033,8 @@ fn utf8(bytes: &[u8]) -> Result<&str, OtlpError> {
 
 /// A series' labels, sorted by name: its resource's and point
 /// `attributes`' labels by the shared OTLP -> Prometheus rules
-/// ([`prometheus_labels::ResourceLabels::series_labels`]), and `__name__`.
+/// ([`prometheus_labels::ResourceLabels::series_labels`]), and `__name__`
+/// `name`, over any attribute whose label name escapes to `__name__`.
 fn series_labels(
     resource: &ResourceLabels,
     name: &str,
@@ -1040,8 +1047,10 @@ fn series_labels(
     let mut labels = resource
         .labels
         .series_labels(texts.iter().map(|(key, value)| (*key, value.as_ref())));
-    let at = labels.partition_point(|(label, _)| label.as_str() < "__name__");
-    labels.insert(at, ("__name__".to_string(), name.to_string()));
+    match labels.binary_search_by(|(label, _)| label.as_str().cmp("__name__")) {
+        Ok(at) => labels[at].1 = name.to_string(),
+        Err(at) => labels.insert(at, ("__name__".to_string(), name.to_string())),
+    }
     labels
 }
 
