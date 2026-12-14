@@ -4,7 +4,7 @@
 //! contract crate's), the bottom-up rule
 //! that assigns plan nodes to it ([`collector_sub_dag`]), and the
 //! collector-views file both the collector and the data plane load
-//! ([`common::CollectorViewsFile`]).
+//! ([`asap_collector_contract::CollectorViewsFile`]).
 //!
 //! A node is assigned to the collector if and only if (e) its states do not
 //! depend on the order of their samples, (a) its operator and arguments are
@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use asap_collector_contract::CollectorViewsFile;
 use asap_planner::{
     ExecutionTiming, InstallablePlan, InstallablePlanError, PhysicalASAPDAG, PhysicalASAPNodeId,
     INSTALLABLE_PLAN_WIRE_VERSION,
@@ -30,7 +31,6 @@ use asap_types::ir::schema::FieldDataType;
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator, ScalarExpr};
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode;
 use asap_types::summary_type::{SketchAlgorithm, SummaryInputExpr, SummaryUpdate};
-use common::CollectorViewsFile;
 
 /// What the collector declares it can run (`--print-capabilities`), as the
 /// shared collector contract crate defines it.
