@@ -362,7 +362,11 @@ impl<'a> Index<'a> {
     /// Whether assigned node `id`'s output leaves the collector, so it is a
     /// root of the collector sub-DAG: a consumer is not assigned, or it is a
     /// query root.
-    fn is_sub_dag_root(&self, id: PhysicalASAPNodeId, assigned: &BTreeSet<PhysicalASAPNodeId>) -> bool {
+    fn is_sub_dag_root(
+        &self,
+        id: PhysicalASAPNodeId,
+        assigned: &BTreeSet<PhysicalASAPNodeId>,
+    ) -> bool {
         self.roots.contains(&id) || self.consumers(id).iter().any(|c| !assigned.contains(c))
     }
 

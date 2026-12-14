@@ -248,7 +248,10 @@ impl ArrivedState {
     /// Applies this record to `state_sequences` (the series' state sequences in its
     /// window), §8's receiver rules.
     fn apply_to(&self, state_sequences: &mut Vec<StateSequence>) -> Applies {
-        match state_sequences.iter_mut().find(|l| l.instance_id == self.instance_id) {
+        match state_sequences
+            .iter_mut()
+            .find(|l| l.instance_id == self.instance_id)
+        {
             Some(state_sequence) if self.sequence <= state_sequence.last_sequence => {
                 Applies::Duplicate
             }
@@ -764,7 +767,8 @@ impl Staging {
             closed_through: ingestion.refreshed_through(),
         };
         // Committed windows no longer kept take no more states.
-        self.committed_window_sequences.retain(|window, _| windows.kept(window));
+        self.committed_window_sequences
+            .retain(|window, _| windows.kept(window));
         self.incomplete.retain(|window| windows.kept(window));
         let mut newest: BTreeMap<usize, i64> = BTreeMap::new();
         for arrived in states {
@@ -824,12 +828,14 @@ impl Staging {
         }
         let series = arrived.series.id;
         let mut state_sequences_after = if closed {
-            self.committed_window_sequences.get(&key).map(|state_sequences| {
-                state_sequences[series_range(state_sequences, series)]
-                    .iter()
-                    .map(|&(_, state_sequence)| state_sequence)
-                    .collect()
-            })
+            self.committed_window_sequences
+                .get(&key)
+                .map(|state_sequences| {
+                    state_sequences[series_range(state_sequences, series)]
+                        .iter()
+                        .map(|&(_, state_sequence)| state_sequence)
+                        .collect()
+                })
         } else {
             self.windows
                 .get(&key)
@@ -996,9 +1002,12 @@ impl Staging {
         if !staged.is_empty() {
             // Kept for the view's retention: exact capacity. `staged` is
             // in series order, so the new window's list is sorted as built.
-            let state_sequences = self.committed_window_sequences.entry(key).or_insert_with(|| {
-                Vec::with_capacity(staged.iter().map(|state| state.state_sequences.len()).sum())
-            });
+            let state_sequences = self
+                .committed_window_sequences
+                .entry(key)
+                .or_insert_with(|| {
+                    Vec::with_capacity(staged.iter().map(|state| state.state_sequences.len()).sum())
+                });
             if state_sequences.is_empty() {
                 state_sequences.extend(staged.iter().flat_map(|state| {
                     state
@@ -1436,7 +1445,7 @@ mod tests {
         );
         assert!(staging.held.is_empty());
         assert_eq!(
-            staging.committed[&(0, first)]
+            staging.committed_window_sequences[&(0, first)]
                 .iter()
                 .map(|&(_, state_sequence)| state_sequence)
                 .collect::<Vec<_>>(),

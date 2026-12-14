@@ -1346,7 +1346,10 @@ fn serve_ingest(
         // later merge into it.
         let mut collector_states = HashMap::new();
         let collector_states_metrics = &shared.metrics.collector_states;
-        for &window in closed.iter().filter(|w| ingestion.is_collector_group(w.group)) {
+        for &window in closed
+            .iter()
+            .filter(|w| ingestion.is_collector_group(w.group))
+        {
             let states = staging.take(window);
             let view = collector.view_of_group(window.group);
             let outcome = if states.is_empty() {
