@@ -307,7 +307,7 @@ fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) ->
                             key: "sketch.envelope".into(),
                             value: Some(AnyValue {
                                 value: Some(any_value::Value::BytesValue(
-                                    asap_collector_contract::Lineage {
+                                    asap_collector_contract::StateSequence {
                                         producer_epoch: state.epoch,
                                         sequence: state.sequence,
                                     }
