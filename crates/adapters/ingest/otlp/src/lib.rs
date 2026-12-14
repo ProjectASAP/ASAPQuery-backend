@@ -64,7 +64,7 @@
 //! time_unix_nano]`, its state bytes (ASAPv1 for a sketch, a framed record
 //! for an exact accumulator) in the `sketch.envelope` attribute behind its
 //! sequence frame (its sequence, and full or delta: §8,
-//! [`asap_collector_contract::Lineage::unframe`]; the sending collector's
+//! [`asap_collector_contract::StateSequence::unframe`]; the sending collector's
 //! `asap.producer_epoch` is metric metadata). Resource,
 //! scope and the other point attributes give the series' labels as for a
 //! sample, `__name__` being the metric's name before `.asap_view.`. They are
@@ -95,7 +95,7 @@ use asap_collector_contract::metadata::{
     view_metric_name, ENVELOPE_ATTRIBUTE, NODE_ID, PLAN_ID, PRODUCER_EPOCH, VIEW_NAME_INFIX,
     VIEW_STATE_KEY,
 };
-use asap_collector_contract::{prometheus_labels, Lineage};
+use asap_collector_contract::{prometheus_labels, StateSequence};
 use common::{
     CollectorSeriesStates, CollectorViewStates, LabelSet, StateKind, ViewStateBatch, ViewStateKey,
     ViewStateRecord,
@@ -794,7 +794,7 @@ impl<B: SampleBuilder> Walk<'_, B> {
             });
         };
         let (sequence, state_bytes) =
-            Lineage::unframe(envelope).map_err(|reason| OtlpError::ViewIdentity {
+            StateSequence::unframe(envelope).map_err(|reason| OtlpError::ViewIdentity {
                 metric: name.to_string(),
                 reason: format!("{ENVELOPE_ATTRIBUTE}: {reason}"),
             })?;

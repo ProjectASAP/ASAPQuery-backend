@@ -350,7 +350,7 @@ dependencies = [
 [[package]]
 name = "asap-collector-contract"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPCollector?rev=5210aa88c332b891a182f6ba8f6eff3d2623b5c6#5210aa88c332b891a182f6ba8f6eff3d2623b5c6"
+source = "git+https://github.com/ProjectASAP/ASAPCollector?rev=fce7e96b8753a5d534905657d7918b2e480cda60#fce7e96b8753a5d534905657d7918b2e480cda60"
 dependencies = [
  "asap-types",
  "serde",

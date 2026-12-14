@@ -915,7 +915,7 @@ fn view_metadata(node: i64, key: &str) -> Vec<KeyValue> {
 fn state_point(attributes: Vec<KeyValue>, state_bytes: &[u8], count: u64) -> SummaryDataPoint {
     framed_point(
         attributes,
-        &Lineage {
+        &StateSequence {
             producer_epoch: 0,
             sequence: 0,
         }
@@ -1117,7 +1117,7 @@ fn sequence_frames_are_decoded_and_checked() {
     };
     let state_bytes = b"ASAPv1\x01state".to_vec();
     let views = decoded(&encode(&request(vec![with_envelope(
-        Lineage {
+        StateSequence {
             producer_epoch: 0,
             sequence: 3,
         }
@@ -1139,7 +1139,7 @@ fn sequence_frames_are_decoded_and_checked() {
         Err(OtlpError::ViewIdentity { reason, .. }) => reason,
         other => panic!("not refused: {other:?}"),
     };
-    assert!(refused(with_envelope(state_bytes.clone())).contains("without a lineage frame"));
+    assert!(refused(with_envelope(state_bytes.clone())).contains("without a sequence frame"));
     assert!(refused(with_envelope(vec![0xA2, 0, 0])).contains("version 2"));
     assert!(refused(with_envelope(vec![0xA1, 0x01, 0x03, 0x01])).contains("base 1"));
     assert!(refused(with_envelope(vec![0xA1, 0x00, 0x02])).contains("a full has sequence 2"));
