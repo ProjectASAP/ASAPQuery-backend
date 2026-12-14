@@ -295,7 +295,11 @@ fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) ->
                             key: "sketch.envelope".into(),
                             value: Some(AnyValue {
                                 value: Some(any_value::Value::BytesValue(
-                                    ::common::frame_sequence(state.sequence, &state.bytes),
+                                    asap_collector_contract::Lineage {
+                                        producer_epoch: state.epoch,
+                                        sequence: state.sequence,
+                                    }
+                                    .frame(&state.bytes),
                                 )),
                             }),
                         },

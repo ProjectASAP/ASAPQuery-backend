@@ -22,7 +22,7 @@ use asap_sketchlib::DdSketch;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
-use control_plane::collector_views::{collector_sub_dag, CollectorCapabilities};
+use control_plane::collector_views::{capabilities_from_json, collector_sub_dag};
 use control_plane::plan_workload;
 use data_plane::engine::EngineOptions;
 use data_plane::{router, DataPlane};
@@ -271,7 +271,11 @@ fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) ->
                             key: "sketch.envelope".into(),
                             value: Some(AnyValue {
                                 value: Some(any_value::Value::BytesValue(
-                                    ::common::frame_sequence(state.sequence, &state.asapv1),
+                                    asap_collector_contract::Lineage {
+                                        producer_epoch: state.epoch,
+                                        sequence: state.sequence,
+                                    }
+                                    .frame(&state.asapv1),
                                 )),
                             }),
                         },
@@ -871,13 +875,12 @@ async fn the_collector_views_file_makes_the_chain_a_collector_view() {
     let (plan, node, width_ms, alpha) = plan();
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../control-plane/tests/data/collector-capabilities.json");
-    let capabilities =
-        CollectorCapabilities::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let capabilities = capabilities_from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
     let (file, _) = collector_sub_dag(&plan, &capabilities).unwrap();
     let file: ::common::CollectorViewsFile =
         serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
     assert_eq!(file.outputs, [node]);
-    let collector = CollectorViewOptions::from(&file);
+    let collector = CollectorViewOptions::try_from(&file).unwrap();
     let time_ms = query_time_ms();
     let expected = built_here(&plan, time_ms).await;
     let (app, state) = data_plane(
@@ -1178,11 +1181,11 @@ async fn windows_of_a_stopped_collector_close_after_the_declared_delay() {
     let mut capabilities: Value =
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     capabilities["window_close_delay_ms"] = 1_000.into();
-    let capabilities = CollectorCapabilities::from_json(&capabilities.to_string()).unwrap();
+    let capabilities = capabilities_from_json(&capabilities.to_string()).unwrap();
     let (file, _) = collector_sub_dag(&plan, &capabilities).unwrap();
     let file: ::common::CollectorViewsFile =
         serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
-    assert_eq!(file.window_close_delay_ms, 1_000);
+    assert_eq!(file.window_close_delay_ms, Some(1_000));
 
     let stopped_at = query_time_ms() - 30_000;
     let at = stopped_at + 30_000;
@@ -1190,7 +1193,7 @@ async fn windows_of_a_stopped_collector_close_after_the_declared_delay() {
     let clock = precompute::ingestion::WallClock::manual(stopped_at + 500);
     let options = EngineOptions {
         precompute_mode: PrecomputeMode::Push,
-        collector: CollectorViewOptions::from(&file),
+        collector: CollectorViewOptions::try_from(&file).unwrap(),
         clock: clock.clone(),
         ..no_forward(0)
     };

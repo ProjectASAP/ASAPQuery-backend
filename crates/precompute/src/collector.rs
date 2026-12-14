@@ -39,17 +39,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use asap_collector_contract::exact_state::unframe_exact_state;
 use asap_executor::arrow::buffer::{Buffer, ScalarBuffer};
 use asap_executor::planner::ir::schema::{DataType, FieldDataType, PROMQL_SERIES_IDENTITY};
 use asap_executor::planner::ir::{ASAPOp, NonASAPOp, Operator};
 use asap_executor::planner::plan::materialized_view::ViewStateKey;
 use asap_executor::planner::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
+use asap_executor::planner::summary_type::ExactKind;
 use asap_executor::summary_kernels::factory::create_planner_accumulator;
 use asap_executor::values::{Batch, SchemaRef, StateColumn, Value};
 use asap_executor::AggregateCore;
-use common::{
-    exact_state_kind_byte, StateKind, ViewStateBatch, EXACT_STATE_FORMAT_V1, MAX_TIME_MS,
-};
+use common::{StateKind, ViewStateBatch, MAX_TIME_MS};
 use internal_metrics::Metrics;
 use storage::persist::Asapv1Decoder;
 use storage::series_ids::{intern_pairs, Series};
@@ -98,13 +98,19 @@ impl Default for CollectorViewOptions {
     }
 }
 
-impl From<&common::CollectorViewsFile> for CollectorViewOptions {
+impl TryFrom<&common::CollectorViewsFile> for CollectorViewOptions {
+    type Error = anyhow::Error;
+
     /// The collector views a collector-views file lists, of its plan;
     /// windows close on the clock after the collector's declared close
     /// delay plus the skew allowance, and a record is held for its base
-    /// as long.
-    fn from(file: &common::CollectorViewsFile) -> Self {
-        Self {
+    /// as long. Errs for a file without `window_close_delay_ms` (the
+    /// collector reads such a file; the control plane always writes it).
+    fn try_from(file: &common::CollectorViewsFile) -> anyhow::Result<Self> {
+        let window_close_delay_ms = file.window_close_delay_ms.ok_or_else(|| {
+            anyhow::anyhow!("the collector-views file has no window_close_delay_ms")
+        })?;
+        Ok(Self {
             plan_id: Some(file.plan_id.clone()),
             views: file.outputs.iter().copied().collect(),
             backend_reads_raw: file
@@ -113,10 +119,8 @@ impl From<&common::CollectorViewsFile> for CollectorViewOptions {
                 .filter(|(_, read_raw)| **read_raw)
                 .map(|(metric, _)| metric.clone())
                 .collect(),
-            close_wait_ms: file
-                .window_close_delay_ms
-                .saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
-        }
+            close_wait_ms: window_close_delay_ms.saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
+        })
     }
 }
 
@@ -318,10 +322,13 @@ enum StateDecoder {
     /// A sketch: `asap_sketchlib`'s ASAPv1 bytes.
     Asapv1(Asapv1Decoder),
     /// An exact accumulator (`Sum`, `Count`, `Min`, `Max`) of `family`:
-    /// format version [`EXACT_STATE_FORMAT_V1`], the kind byte
-    /// ([`common::exact_state_kind_byte`]), then its one record in the
-    /// executor's view layout (`StateColumn::view_bytes`).
-    ViewLayout { family: FieldDataType, kind: u8 },
+    /// the shared contract's exact state header for `kind`
+    /// ([`asap_collector_contract::exact_state`]), then its one record in
+    /// the executor's view layout (`StateColumn::view_bytes`).
+    ViewLayout {
+        family: FieldDataType,
+        kind: ExactKind,
+    },
 }
 
 impl StateDecoder {
@@ -333,12 +340,7 @@ impl StateDecoder {
         match self {
             Self::Asapv1(decoder) => decoder.decode(bytes),
             Self::ViewLayout { family, kind } => {
-                let [EXACT_STATE_FORMAT_V1, found, ref record @ ..] = *bytes else {
-                    return None;
-                };
-                if found != *kind {
-                    return None;
-                }
+                let record = unframe_exact_state(*kind, bytes).ok()?;
                 let end = u32::try_from(record.len()).ok()?;
                 let column = StateColumn::from_views(
                     family.clone(),
@@ -417,14 +419,12 @@ impl CollectorViews {
             let decoder = match summary_type {
                 // An order-sensitive state (a counter's, an instant
                 // rate's) is not merged from collector partials.
-                FieldDataType::ExactAggregate(kind, _) => match exact_state_kind_byte(*kind) {
-                    Some(byte) => StateDecoder::ViewLayout {
-                        family: summary_type.clone(),
-                        kind: byte,
-                    },
-                    None => {
-                        return Err(fail(format!("its {kind:?} state depends on sample order")))
-                    }
+                FieldDataType::ExactAggregate(kind, _) if common::order_sensitive(summary_type) => {
+                    return Err(fail(format!("its {kind:?} state depends on sample order")))
+                }
+                FieldDataType::ExactAggregate(kind, _) => StateDecoder::ViewLayout {
+                    family: summary_type.clone(),
+                    kind: *kind,
                 },
                 _ => StateDecoder::Asapv1(
                     Asapv1Decoder::of_state(&*template)
@@ -1548,11 +1548,11 @@ mod tests {
             planner_wire_version: 16,
             plan_id: plan.dag.plan_id(),
             backend_reads_raw: BTreeMap::new(),
-            window_close_delay_ms: 3_000,
+            window_close_delay_ms: Some(3_000),
             outputs: Vec::new(),
             dag: plan.dag.clone(),
         };
-        let options = CollectorViewOptions::from(&file);
+        let options = CollectorViewOptions::try_from(&file).unwrap();
         assert_eq!(options.close_wait_ms, 5_000);
         assert_eq!(CollectorViewOptions::default().close_wait_ms, 8_000);
     }
@@ -1574,11 +1574,11 @@ mod tests {
                     ("data".to_string(), read_raw),
                     ("other".to_string(), false),
                 ]),
-                window_close_delay_ms: 3_000,
+                window_close_delay_ms: Some(3_000),
                 outputs: vec![chain],
                 dag: plan.dag.clone(),
             };
-            let options = CollectorViewOptions::from(&file);
+            let options = CollectorViewOptions::try_from(&file).unwrap();
             let (ingestion, _) = Ingestion::new(
                 &plan.dag,
                 &views,

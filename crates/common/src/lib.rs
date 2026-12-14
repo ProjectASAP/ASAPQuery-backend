@@ -2,14 +2,14 @@
 //! names and shapes of ASAPQuery's engine-boundary design
 //! (docs/design/repo-layout.md). Adapters and engines meet here, and the
 //! control plane meets the data plane in the collector-views file it writes
-//! (`CollectorViewsFile`); this crate holds no implementation.
+//! (`CollectorViewsFile`, the shared collector contract crate's); this crate
+//! holds no implementation.
 //!
 //! It names ASAPPlanner's plan types only (`InstallablePlan`, the DAG's node
 //! ids, `QueryLanguage`) and no executor item.
 //! `asap-planner`, which defines `InstallablePlan`, still brings the
 //! executor and the frontends in at compile time.
 
-mod collector_views_file;
 mod fallback;
 mod plan;
 mod query_engine;
@@ -17,7 +17,8 @@ mod query_request;
 mod query_result;
 mod view_states;
 
-pub use collector_views_file::CollectorViewsFile;
+/// The collector-views file, from the shared collector contract crate.
+pub use asap_collector_contract::CollectorViewsFile;
 pub use fallback::{FallbackClient, FallbackError, FallbackResponse};
 pub use plan::{InstallError, InstalledPlan, PlanId};
 pub use query_engine::{AnswerSource, EngineQueryResult, QueryEngineError};
@@ -27,9 +28,8 @@ pub use query_result::{
     ResultSample, Sample, Table, TableValue,
 };
 pub use view_states::{
-    exact_state_kind_byte, frame_sequence, order_sensitive, unframe_sequence, view_identity,
-    CollectorSeriesStates, CollectorViewStates, StateKind, ViewStateBatch, ViewStateKey,
-    ViewStateRecord, EXACT_STATE_FORMAT_V1, SEQUENCE_FRAME_V1,
+    order_sensitive, CollectorSeriesStates, CollectorViewStates, StateKind, ViewStateBatch,
+    ViewStateKey, ViewStateRecord,
 };
 
 /// The largest time, in milliseconds either side of the epoch, the data
