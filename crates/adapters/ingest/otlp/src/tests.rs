@@ -1150,18 +1150,17 @@ fn a_bad_view_identity_refuses_the_request() {
     no_state[0]
         .attributes
         .retain(|attribute| attribute.key != "asap.state");
-    assert!(refused(view_metric(
-        "data",
-        1,
-        view_metadata(1, VIEW_KEY),
-        no_state
-    ))
-    .contains("asap.state"));
+    assert!(
+        refused(view_metric("data", 1, view_metadata(1, VIEW_KEY), no_state))
+            .contains("asap.state")
+    );
     let misnamed = view_metric("data", 2, view_metadata(1, VIEW_KEY), point());
     assert!(refused(misnamed).contains("asap_view.1"));
     let mut no_epoch = view_metadata(1, VIEW_KEY);
     no_epoch.pop();
-    assert!(refused(view_metric("data", 1, no_epoch, point())).contains("asap.collector_instance_id"));
+    assert!(
+        refused(view_metric("data", 1, no_epoch, point())).contains("asap.collector_instance_id")
+    );
 }
 
 /// A state point's sequence frame: a delta carries its sequence and base,
@@ -1328,10 +1327,7 @@ fn a_state_point_without_a_view_is_rejected_alone() {
     assert_eq!(decoded.rejected_points(), 2);
     assert_eq!(decoded.state_points_without_view, 2);
     assert!(decoded.view_states.views.is_empty());
-    assert!(decoded
-        .rejection_message()
-        .unwrap()
-        .contains("asap.state"));
+    assert!(decoded.rejection_message().unwrap().contains("asap.state"));
 }
 
 /// The label set each OTLP point gets, over the shared contract crate's

@@ -393,7 +393,10 @@ impl CollectorStateMetrics {
                 );
             }
             let count: u64 = counts.delay_buckets.iter().sum();
-            let _ = writeln!(out, "{name}_bucket{{node_id=\"{node_id}\",le=\"+Inf\"}} {count}");
+            let _ = writeln!(
+                out,
+                "{name}_bucket{{node_id=\"{node_id}\",le=\"+Inf\"}} {count}"
+            );
             let _ = writeln!(
                 out,
                 "{name}_sum{{node_id=\"{node_id}\"}} {}",
