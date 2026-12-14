@@ -373,11 +373,11 @@ async fn wait_for(state: &DataPlane, line: &str, at_least: f64) {
 }
 
 fn outcome(node: usize, outcome: &str) -> String {
-    format!("asap_collector_states_total{{view=\"{node}\",outcome=\"{outcome}\"}}")
+    format!("asap_collector_states_total{{node_id=\"{node}\",outcome=\"{outcome}\"}}")
 }
 
 fn committed(node: usize) -> String {
-    format!("asap_collector_states_windows_total{{view=\"{node}\",outcome=\"committed\"}}")
+    format!("asap_collector_view_windows_total{{node_id=\"{node}\",outcome=\"committed\"}}")
 }
 
 /// Each job's state of `kind` per window of `(time_ms − 5 m, time_ms]`;
@@ -502,7 +502,7 @@ async fn exact_partials_and_corrections_merge_and_repeats_are_duplicates() {
             );
         }
         assert_eq!(
-            metric(&state, &outcome(node, "late_merged")),
+            metric(&state, &outcome(node, "merged_late")),
             1.0,
             "{kind:?}"
         );
@@ -555,7 +555,7 @@ async fn equal_bytes_corrections_with_distinct_sequences_both_merge() {
             );
         }
         assert_eq!(
-            metric(&state, &outcome(node, "late_merged")),
+            metric(&state, &outcome(node, "merged_late")),
             2.0,
             "{kind:?}"
         );
@@ -614,7 +614,7 @@ async fn bytes_that_are_not_the_views_record_are_rejected() {
     assert_eq!(
         metric(
             &state,
-            &format!("asap_collector_states_rejected_total{{view=\"{min}\",reason=\"decode\"}}")
+            &format!("asap_collector_states_rejected_total{{node_id=\"{min}\",reason=\"decode\"}}")
         ),
         1.0
     );
@@ -637,7 +637,7 @@ async fn bytes_that_are_not_the_views_record_are_rejected() {
     assert_eq!(
         metric(
             &state,
-            &format!("asap_collector_states_rejected_total{{view=\"{sum}\",reason=\"decode\"}}")
+            &format!("asap_collector_states_rejected_total{{node_id=\"{sum}\",reason=\"decode\"}}")
         ),
         5.0
     );

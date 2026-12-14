@@ -149,9 +149,9 @@ pub struct CollectorStateIngestReport {
     /// Merged into the state staged for its series and window.
     pub merged: u64,
     /// Of a closed window still kept: merged into it.
-    pub late_merged: u64,
+    pub merged_late: u64,
     /// Dropped: its window is past its view's retention.
-    pub late_dropped: u64,
+    pub dropped_late: u64,
     /// Held for its base: a delta that came before its state sequence's previous
     /// record (or before its state sequence's full). It is applied when the base
     /// comes, or its window is marked incomplete once the reorder wait
@@ -176,8 +176,8 @@ impl std::ops::AddAssign for CollectorStateIngestReport {
         self.staged += other.staged;
         self.duplicate += other.duplicate;
         self.merged += other.merged;
-        self.late_merged += other.late_merged;
-        self.late_dropped += other.late_dropped;
+        self.merged_late += other.merged_late;
+        self.dropped_late += other.dropped_late;
         self.held += other.held;
         self.incomplete += other.incomplete;
         for (reason, count) in other.rejected {
@@ -193,9 +193,9 @@ pub mod outcome {
     pub const DUPLICATE: &str = "duplicate";
     pub const MERGED: &str = "merged";
     /// Of a closed window still kept: merged into it (or stored with it).
-    pub const LATE_MERGED: &str = "late_merged";
+    pub const MERGED_LATE: &str = "merged_late";
     /// Its window was past its view's retention when it arrived.
-    pub const LATE_DROPPED: &str = "late_dropped";
+    pub const DROPPED_LATE: &str = "dropped_late";
     /// Held for its base (counted again when applied or not).
     pub const HELD: &str = "held";
     /// Not applied: its base never came within the reorder wait, or its
@@ -807,10 +807,10 @@ impl Staging {
         let report = &mut request.report;
         let closed = windows.closed(arrived.group, arrived.end_ms);
         if closed && !windows.kept(&key) {
-            report.late_dropped += 1;
+            report.dropped_late += 1;
             metrics
                 .collector_states
-                .outcome(view, outcome::LATE_DROPPED, 1);
+                .outcome(view, outcome::DROPPED_LATE, 1);
             return None;
         }
         if self.incomplete.contains(&key) {
@@ -869,10 +869,10 @@ impl Staging {
                     series,
                     &state_sequences_after,
                 );
-                report.late_merged += 1;
+                report.merged_late += 1;
                 metrics
                     .collector_states
-                    .outcome(view, outcome::LATE_MERGED, 1);
+                    .outcome(view, outcome::MERGED_LATE, 1);
                 request
                     .late
                     .entry(ClosedWindow {
@@ -926,7 +926,7 @@ impl Staging {
     /// Gives up on the records held longer than the reorder wait at `now`
     /// (their base never came): each one's window, if still kept, is marked
     /// incomplete, and every record held for it is dropped, counted
-    /// `incomplete` (or `late_dropped` for a window past retention).
+    /// `incomplete` (or `dropped_late` for a window past retention).
     /// Returns the windows newly marked, for the view store.
     pub fn expire_held(
         &mut self,
@@ -966,7 +966,7 @@ impl Staging {
                     let what = if kept {
                         outcome::INCOMPLETE
                     } else {
-                        outcome::LATE_DROPPED
+                        outcome::DROPPED_LATE
                     };
                     metrics
                         .collector_states
@@ -1291,7 +1291,7 @@ mod tests {
             &metrics,
         );
         assert_eq!(
-            (request.report.late_merged, request.report.duplicate),
+            (request.report.merged_late, request.report.duplicate),
             (1, 3)
         );
         let windows: Vec<i64> = request.late.keys().map(|w| w.end_ms).collect();
@@ -1319,7 +1319,7 @@ mod tests {
             &metrics,
         );
         assert_eq!(
-            (request.report.late_merged, request.report.duplicate),
+            (request.report.merged_late, request.report.duplicate),
             (1, 1)
         );
         assert_eq!(
@@ -1333,7 +1333,7 @@ mod tests {
             ClockReading::default(),
             &metrics,
         );
-        assert_eq!(request.report.late_dropped, 1);
+        assert_eq!(request.report.dropped_late, 1);
         assert!(request.late.is_empty());
     }
 
@@ -1362,7 +1362,7 @@ mod tests {
             &metrics,
         );
         assert_eq!(
-            (request.report.late_merged, request.report.duplicate),
+            (request.report.merged_late, request.report.duplicate),
             (2, 0)
         );
         assert_eq!(request.late.values().map(Vec::len).sum::<usize>(), 2);
@@ -1409,7 +1409,7 @@ mod tests {
         );
         let report = &request.report;
         assert_eq!(
-            (report.held, report.duplicate, report.late_merged),
+            (report.held, report.duplicate, report.merged_late),
             (3, 1, 0)
         );
         assert!(request.late.is_empty());
@@ -1421,7 +1421,7 @@ mod tests {
         );
         let report = &request.report;
         assert_eq!(
-            (report.late_merged, report.held, report.incomplete),
+            (report.merged_late, report.held, report.incomplete),
             (5, 0, 0)
         );
         assert_eq!(
@@ -1513,7 +1513,7 @@ mod tests {
             &metrics,
         );
         let report = &request.report;
-        assert_eq!((report.incomplete, report.late_merged), (1, 1));
+        assert_eq!((report.incomplete, report.merged_late), (1, 1));
         assert_eq!(
             request.late.keys().map(|w| w.end_ms).collect::<Vec<_>>(),
             [second]
