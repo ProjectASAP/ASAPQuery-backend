@@ -684,9 +684,10 @@ pub(crate) struct Staged {
 pub(crate) struct Staging {
     /// By `(group, window end)`, then by series id.
     windows: BTreeMap<(usize, i64), BTreeMap<u32, Staged>>,
-    /// Per committed window still kept, by `(group, window end)`, each
-    /// series' lineages.
-    committed: BTreeMap<(usize, i64), HashMap<u32, Vec<Lineage>>>,
+    /// Per committed window still kept, by `(group, window end)`, its
+    /// series' lineages: `(series id, lineage)` sorted by series id, a
+    /// series with several epochs in adjacent entries (24 bytes a lineage).
+    committed: BTreeMap<(usize, i64), Vec<(u32, Lineage)>>,
     /// The windows a broken lineage made incomplete, while kept: their
     /// records are no longer applied.
     incomplete: BTreeSet<(usize, i64)>,
@@ -695,6 +696,18 @@ pub(crate) struct Staging {
     /// window incomplete once the reorder wait passes
     /// ([`Self::expire_held`]).
     held: BTreeMap<HeldKey, BTreeMap<u64, Held>>,
+}
+
+/// Where `series`' lineages are in a committed window's sorted `lineages`.
+fn series_range(lineages: &[(u32, Lineage)], series: u32) -> std::ops::Range<usize> {
+    let start = lineages.partition_point(|&(id, _)| id < series);
+    start..start + lineages[start..].partition_point(|&(id, _)| id == series)
+}
+
+/// Sets `series`' lineages in a committed window's sorted `lineages`.
+fn set_lineages(lineages: &mut Vec<(u32, Lineage)>, series: u32, of_series: &[Lineage]) {
+    let range = series_range(lineages, series);
+    lineages.splice(range, of_series.iter().map(|&lineage| (series, lineage)));
 }
 
 /// What [`Staging::stage`] did with a request's states.
@@ -816,10 +829,12 @@ impl Staging {
         }
         let series = arrived.series.id;
         let mut lineages_after = if closed {
-            self.committed
-                .get(&key)
-                .and_then(|lineages| lineages.get(&series))
-                .cloned()
+            self.committed.get(&key).map(|lineages| {
+                lineages[series_range(lineages, series)]
+                    .iter()
+                    .map(|&(_, lineage)| lineage)
+                    .collect()
+            })
         } else {
             self.windows
                 .get(&key)
@@ -857,10 +872,11 @@ impl Staging {
             Applies::Merged if closed => {
                 // A window closed without states (its first come after a
                 // later window's) is stored with them.
-                self.committed
-                    .entry(key)
-                    .or_default()
-                    .insert(series, lineages_after);
+                set_lineages(
+                    self.committed.entry(key).or_default(),
+                    series,
+                    &lineages_after,
+                );
                 report.late_merged += 1;
                 metrics
                     .collector_states
@@ -984,16 +1000,27 @@ impl Staging {
             .map(|series| series.into_values().collect())
             .unwrap_or_default();
         if !staged.is_empty() {
-            let lineages = self.committed.entry(key).or_default();
-            for state in &staged {
-                // Kept for the view's retention: exact capacity.
-                match lineages.entry(state.series.id) {
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(state.lineages.clone());
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut().extend(&state.lineages)
-                    }
+            // Kept for the view's retention: exact capacity. `staged` is
+            // in series order, so the new window's list is sorted as built.
+            let lineages = self.committed.entry(key).or_insert_with(|| {
+                Vec::with_capacity(staged.iter().map(|state| state.lineages.len()).sum())
+            });
+            if lineages.is_empty() {
+                lineages.extend(staged.iter().flat_map(|state| {
+                    state
+                        .lineages
+                        .iter()
+                        .map(|&lineage| (state.series.id, lineage))
+                }));
+            } else {
+                for state in &staged {
+                    let range = series_range(lineages, state.series.id);
+                    let mut of_series: Vec<Lineage> = lineages[range]
+                        .iter()
+                        .map(|&(_, lineage)| lineage)
+                        .collect();
+                    of_series.extend(&state.lineages);
+                    set_lineages(lineages, state.series.id, &of_series);
                 }
             }
         }
@@ -1173,6 +1200,33 @@ mod tests {
     /// A record of the one series' lineage of epoch `epoch` in the window
     /// ending `end_ms` of group `group`: sequence `sequence`, a full when 0,
     /// else a delta on the record before.
+    /// A committed window's lineages stay sorted by series, each series'
+    /// lineages adjacent, as series and epochs are added and replaced.
+    #[test]
+    fn committed_lineages_stay_sorted_by_series() {
+        let lineage = |epoch, last_sequence| Lineage {
+            epoch,
+            last_sequence,
+        };
+        let mut lineages = vec![(3, lineage(1, 0)), (7, lineage(1, 2))];
+        set_lineages(&mut lineages, 5, &[lineage(1, 0)]);
+        set_lineages(&mut lineages, 3, &[lineage(1, 1), lineage(2, 0)]);
+        set_lineages(&mut lineages, 9, &[lineage(2, 0)]);
+        assert_eq!(
+            lineages,
+            vec![
+                (3, lineage(1, 1)),
+                (3, lineage(2, 0)),
+                (5, lineage(1, 0)),
+                (7, lineage(1, 2)),
+                (9, lineage(2, 0)),
+            ]
+        );
+        assert_eq!(series_range(&lineages, 3), 0..2);
+        assert_eq!(series_range(&lineages, 4), 2..2);
+        assert_eq!(series_range(&lineages, 9), 4..5);
+    }
+
     fn record(group: usize, end_ms: i64, epoch: u64, sequence: u64) -> ArrivedState {
         ArrivedState {
             group,
@@ -1384,8 +1438,11 @@ mod tests {
         );
         assert!(staging.held.is_empty());
         assert_eq!(
-            staging.committed[&(0, first)].values().next().unwrap(),
-            &vec![
+            staging.committed[&(0, first)]
+                .iter()
+                .map(|&(_, lineage)| lineage)
+                .collect::<Vec<_>>(),
+            vec![
                 Lineage {
                     epoch: 1,
                     last_sequence: 3
