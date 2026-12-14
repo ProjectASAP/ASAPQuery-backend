@@ -27,8 +27,9 @@ pub use query_result::{
     ResultSample, Sample, Table, TableValue,
 };
 pub use view_states::{
-    frame_lineage, unframe_lineage, view_identity, CollectorSeriesStates, CollectorViewStates,
-    StateKind, ViewStateBatch, ViewStateKey, ViewStateRecord, LINEAGE_FRAME_V1,
+    exact_state_kind_byte, frame_lineage, order_sensitive, unframe_lineage, view_identity,
+    CollectorSeriesStates, CollectorViewStates, StateKind, ViewStateBatch, ViewStateKey,
+    ViewStateRecord, EXACT_STATE_FORMAT_V1, LINEAGE_FRAME_V1,
 };
 
 /// The largest time, in milliseconds either side of the epoch, the data
