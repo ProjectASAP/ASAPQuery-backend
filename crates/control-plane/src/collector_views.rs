@@ -6,10 +6,12 @@
 //! collector-views file both the collector and the data plane load
 //! ([`common::CollectorViewsFile`]).
 //!
-//! A node is assigned to the collector if and only if (a) its operator and
-//! arguments are within the capabilities, (b) every input is assigned (a
-//! raw `Scan` is assigned by (a) alone), (c) it runs at ingestion, and (d)
-//! it is correct on one collector instance's partition of the series. The
+//! A node is assigned to the collector if and only if (e) its states do not
+//! depend on the order of their samples, (a) its operator and arguments are
+//! within the capabilities, (b) every input is assigned (a raw `Scan` is
+//! assigned by (a) alone), (c) it runs at ingestion, and (d) it is correct
+//! on one collector instance's partition of the series; the rules are
+//! checked in that order. The
 //! assigned nodes whose output leaves the collector (the producers of cut
 //! edges) are the sub-DAG's roots: a `Scan` among them is the raw path, any
 //! other must be a materialized view, or it and every assigned node above it
@@ -32,9 +34,9 @@ use common::CollectorViewsFile;
 
 /// What the collector declares it can run (`--print-capabilities`), as the
 /// shared collector contract crate defines it.
-pub use asap_collector_contract::capabilities::{
-    CollectorCapabilities, CollectorSummary, ExecutorCapabilities, OperatorCapability,
-    ParameterRange, PartitionedBy, Placement, SummaryInputKind, CAPABILITIES_VERSION,
+pub use asap_collector_contract::capabilities::CollectorCapabilities;
+use asap_collector_contract::capabilities::{
+    CollectorSummary, OperatorCapability, PartitionedBy, SummaryInputKind, CAPABILITIES_VERSION,
 };
 
 /// `Err` for a limit of `operator` that does not apply to its kind or
@@ -132,7 +134,7 @@ fn operator(
 
 /// The installed plan's collector sub-DAG, as the collector-views file
 /// carries it, and why each other node is not on the collector (in node
-/// order; the first rule it fails, in the order (a)–(d)). Errs for a plan
+/// order; the first rule it fails, in the order (e), (a)–(d)). Errs for a plan
 /// whose views do not derive, or whose cut does not stand as a DAG of its
 /// own.
 pub fn collector_sub_dag(
