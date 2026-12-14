@@ -74,8 +74,9 @@
 //! `<source metric>.asap_view.<node_id>`, with a state point whose lineage
 //! frame is missing (a bare ASAPv1 state), of another version, or
 //! disagrees with itself (a full is sequence 0, a delta's base is its
-//! sequence less one), or that has a `sketch.envelope` point outside such a
-//! metric, is refused ([`OtlpError::ViewIdentity`]).
+//! sequence less one), is refused ([`OtlpError::ViewIdentity`]). A
+//! `sketch.envelope` point outside such a metric is rejected alone and
+//! counted in [`Decoded::rejected_points`].
 //!
 //! # Decoding
 //!
@@ -160,8 +161,12 @@ pub struct Decoded<S> {
     /// The samples, in request order.
     pub samples: Vec<S>,
     /// Data points refused, which the reply reports as rejected: the points
-    /// of sums with DELTA temporality.
+    /// of sums with DELTA temporality, and
+    /// [`Decoded::sketch_points_without_view`].
     pub rejected_points: u64,
+    /// Of `rejected_points`, those with a `sketch.envelope` under a metric
+    /// whose metadata names no view (a sketch exporter sent here).
+    pub sketch_points_without_view: u64,
     /// The collector view states, by view and series, in request order.
     pub view_states: ViewStateBatch,
 }
@@ -169,13 +174,22 @@ pub struct Decoded<S> {
 impl<S> Decoded<S> {
     /// Why points were rejected, for the reply; `None` when none were.
     pub fn rejection_message(&self) -> Option<String> {
-        (self.rejected_points > 0).then(|| {
-            format!(
-                "{} data points of sums with DELTA aggregation temporality were rejected: \
-                 only cumulative sums are ingested",
-                self.rejected_points
-            )
-        })
+        let delta = self.rejected_points - self.sketch_points_without_view;
+        let mut reasons = Vec::new();
+        if delta > 0 {
+            reasons.push(format!(
+                "{delta} data points of sums with DELTA aggregation temporality were rejected: \
+                 only cumulative sums are ingested"
+            ));
+        }
+        if self.sketch_points_without_view > 0 {
+            reasons.push(format!(
+                "{} data points with {ENVELOPE_ATTRIBUTE} under a metric whose metadata names \
+                 no view were rejected",
+                self.sketch_points_without_view
+            ));
+        }
+        (!reasons.is_empty()).then(|| reasons.join("; "))
     }
 }
 
@@ -278,6 +292,7 @@ fn walk<B: SampleBuilder>(
             // point with a few short attributes.
             samples: Vec::with_capacity(request.len() / 50),
             rejected_points: 0,
+            sketch_points_without_view: 0,
             view_states: ViewStateBatch::default(),
         },
     };
@@ -714,7 +729,9 @@ impl<B: SampleBuilder> Walk<'_, B> {
             .find(|(key, value)| is_sketch_payload(key, value))
         {
             if *key == ENVELOPE_ATTRIBUTE {
-                return Err(not_a_view(name));
+                // Not a view's state: rejected alone, counted.
+                self.decoded.rejected_points += 1;
+                self.decoded.sketch_points_without_view += 1;
             }
             return Ok(None);
         }
@@ -878,17 +895,6 @@ impl<B: SampleBuilder> Walk<'_, B> {
             kind,
         });
         Ok(())
-    }
-}
-
-/// The error of a `sketch.envelope` point under a metric naming no view.
-#[cold]
-fn not_a_view(name: &str) -> OtlpError {
-    OtlpError::ViewIdentity {
-        metric: name.to_string(),
-        reason: format!(
-            "a point has {ENVELOPE_ATTRIBUTE}, but the metric's metadata names no view"
-        ),
     }
 }
 
