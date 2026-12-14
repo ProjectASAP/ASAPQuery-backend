@@ -269,10 +269,17 @@ impl ArrivedState {
             },
             None => match self.kind {
                 StateKind::Full => {
-                    lineages.push(Lineage {
+                    let lineage = Lineage {
                         epoch: self.epoch,
                         last_sequence: self.sequence,
-                    });
+                    };
+                    // Almost always the series' one lineage: exact
+                    // capacity, not `push`'s first four.
+                    if lineages.is_empty() {
+                        *lineages = vec![lineage];
+                    } else {
+                        lineages.push(lineage);
+                    }
                     Applies::Merged
                 }
                 StateKind::Delta { .. } => Applies::Ahead,
@@ -979,10 +986,15 @@ impl Staging {
         if !staged.is_empty() {
             let lineages = self.committed.entry(key).or_default();
             for state in &staged {
-                lineages
-                    .entry(state.series.id)
-                    .or_default()
-                    .extend(&state.lineages);
+                // Kept for the view's retention: exact capacity.
+                match lineages.entry(state.series.id) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(state.lineages.clone());
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        entry.get_mut().extend(&state.lineages)
+                    }
+                }
             }
         }
         staged
