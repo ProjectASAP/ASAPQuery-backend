@@ -52,7 +52,7 @@ use asap_executor::AggregateCore;
 use common::{FullOrDelta, ViewStateBatch, MAX_TIME_MS};
 use internal_metrics::Metrics;
 use storage::persist::Asapv1Decoder;
-use storage::series_ids::{intern_pairs, Series};
+use storage::series_ids::Series;
 
 use crate::ingestion::{ClockReading, ClosedWindow, Computed, DagIndex, Ingestion, Precompute};
 
@@ -225,7 +225,7 @@ pub(crate) struct ArrivedState {
 
 /// One state sequence of a `(view, series, window)`: a collector instance's
 /// records of it, applied through `last_sequence`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) struct StateSequence {
     instance_id: u64,
     last_sequence: u64,
@@ -506,7 +506,7 @@ impl CollectorViews {
     /// `metrics`, each view and reason logged at most once a minute).
     pub fn check(
         &self,
-        batch: ViewStateBatch,
+        batch: ViewStateBatch<&'static Series>,
         now_ms: i64,
         metrics: &Metrics,
     ) -> (Vec<ArrivedState>, CollectorStateIngestReport) {
@@ -525,7 +525,7 @@ impl CollectorViews {
                 metrics.collector_states.rejected(installed, reason, count);
                 self.log_rejection(installed, reason, detail);
             };
-            let count = |series: &[common::CollectorSeriesStates]| -> u64 {
+            let count = |series: &[common::CollectorSeriesStates<&'static Series>]| -> u64 {
                 series.iter().map(|s| s.states.len() as u64).sum()
             };
             let Some(node_id) = installed else {
@@ -540,18 +540,13 @@ impl CollectorViews {
             };
             let view = &self.views[&node_id];
             for series in states.series {
-                if series.labels.get("__name__") != Some(&view.source_metric) {
+                if series.labels.labels().get("__name__") != Some(&view.source_metric) {
                     reject(reject::NAME, series.states.len() as u64, &|| {
                         format!("a series' __name__ is not {}", view.source_metric)
                     });
                     continue;
                 }
-                let labels: Vec<(&str, &str)> = series
-                    .labels
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
-                    .collect();
-                let interned = intern_pairs(&labels);
+                let interned = series.labels;
                 for record in series.states {
                     let end_ms = record.window_end_ms;
                     if end_ms.rem_euclid(view.width_ms) != 0
@@ -671,9 +666,8 @@ pub(crate) struct Staging {
     /// By `(group, window end)`, then by series id.
     windows: BTreeMap<(usize, i64), BTreeMap<u32, StagedState>>,
     /// Per committed window still kept, by `(group, window end)`, its
-    /// series' state sequences: `(series id, state_sequence)` sorted by series id, a
-    /// series with several collector instance ids in adjacent entries (24 bytes a state sequence).
-    committed_window_sequences: BTreeMap<(usize, i64), Vec<(u32, StateSequence)>>,
+    /// series' state sequences.
+    committed_window_sequences: BTreeMap<(usize, i64), CommittedSequences>,
     /// The windows a broken state sequence made incomplete, while kept: their
     /// records are no longer applied.
     incomplete: BTreeSet<(usize, i64)>,
@@ -684,25 +678,96 @@ pub(crate) struct Staging {
     held: BTreeMap<HeldKey, BTreeMap<u64, Held>>,
 }
 
-/// Where `series`' state sequences are in a committed window's sorted `state_sequences`.
-fn series_range(state_sequences: &[(u32, StateSequence)], series: u32) -> std::ops::Range<usize> {
-    let start = state_sequences.partition_point(|&(id, _)| id < series);
-    start..start + state_sequences[start..].partition_point(|&(id, _)| id == series)
+/// A committed window's state sequences. At commit almost every series
+/// has one state sequence, and the same one: record 0 of the one collector
+/// instance (`default`). So the window keeps which series have a state
+/// (`series`) and only the state sequences of the series whose differ
+/// (`exceptions`): those a late delta moved on, a second collector
+/// instance id, or a full from another instance id. Both are ordered
+/// maps, so a request that moves every series at once (a collector
+/// restart or replay) costs `O(log n)` a record, not a shift of the list.
+#[derive(Debug, Default)]
+struct CommittedSequences {
+    /// The series with a state in the window.
+    series: BTreeSet<u32>,
+    /// The state sequence of each series in `series` with none in
+    /// `exceptions`.
+    default: StateSequence,
+    /// The other series' state sequences: by `(series id, instance id)`,
+    /// the last sequence applied.
+    exceptions: BTreeMap<(u32, u64), u64>,
 }
 
-/// Sets `series`' state sequences in a committed window's sorted `state_sequences`.
-fn set_state_sequences(
-    state_sequences: &mut Vec<(u32, StateSequence)>,
-    series: u32,
-    of_series: &[StateSequence],
-) {
-    let range = series_range(state_sequences, series);
-    state_sequences.splice(
-        range,
-        of_series
+impl CommittedSequences {
+    /// The window's sequences of `staged`, the default being the most
+    /// common single state sequence.
+    fn of_staged(staged: &[StagedState]) -> Self {
+        let mut counts: HashMap<StateSequence, usize> = HashMap::new();
+        for state in staged {
+            if let [one] = state.state_sequences[..] {
+                *counts.entry(one).or_default() += 1;
+            }
+        }
+        let default = counts
+            .into_iter()
+            .max_by_key(|&(_, count)| count)
+            .map_or_else(StateSequence::default, |(sequence, _)| sequence);
+        let exceptions = staged
             .iter()
-            .map(|&state_sequence| (series, state_sequence)),
-    );
+            .filter(|state| state.state_sequences[..] != [default])
+            .flat_map(|state| {
+                state.state_sequences.iter().map(|sequence| {
+                    (
+                        (state.series.id, sequence.instance_id),
+                        sequence.last_sequence,
+                    )
+                })
+            })
+            .collect();
+        Self {
+            series: staged.iter().map(|state| state.series.id).collect(),
+            default,
+            exceptions,
+        }
+    }
+
+    /// `series`' state sequences in the window; empty when it has no state.
+    fn of_series(&self, series: u32) -> Vec<StateSequence> {
+        let listed: Vec<StateSequence> = self
+            .exceptions
+            .range((series, 0)..=(series, u64::MAX))
+            .map(|(&(_, instance_id), &last_sequence)| StateSequence {
+                instance_id,
+                last_sequence,
+            })
+            .collect();
+        if !listed.is_empty() {
+            listed
+        } else if self.series.contains(&series) {
+            vec![self.default]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Sets `series`' state sequences in the window (not empty).
+    fn set(&mut self, series: u32, of_series: &[StateSequence]) {
+        self.series.insert(series);
+        let listed: Vec<(u32, u64)> = self
+            .exceptions
+            .range((series, 0)..=(series, u64::MAX))
+            .map(|(&key, _)| key)
+            .collect();
+        for key in listed {
+            self.exceptions.remove(&key);
+        }
+        if of_series != [self.default] {
+            for sequence in of_series {
+                self.exceptions
+                    .insert((series, sequence.instance_id), sequence.last_sequence);
+            }
+        }
+    }
 }
 
 /// What [`Staging::stage`] did with a request's states.
@@ -830,12 +895,7 @@ impl Staging {
         let mut state_sequences_after = if closed {
             self.committed_window_sequences
                 .get(&key)
-                .map(|state_sequences| {
-                    state_sequences[series_range(state_sequences, series)]
-                        .iter()
-                        .map(|&(_, state_sequence)| state_sequence)
-                        .collect()
-                })
+                .map(|committed| committed.of_series(series))
         } else {
             self.windows
                 .get(&key)
@@ -872,11 +932,10 @@ impl Staging {
             }
             Applies::Merged if closed => {
                 // A closed window still kept: merged in by the late path.
-                set_state_sequences(
-                    self.committed_window_sequences.entry(key).or_default(),
-                    series,
-                    &state_sequences_after,
-                );
+                self.committed_window_sequences
+                    .entry(key)
+                    .or_default()
+                    .set(series, &state_sequences_after);
                 report.merged_late += 1;
                 metrics
                     .collector_states
@@ -999,33 +1058,11 @@ impl Staging {
             .remove(&key)
             .map(|series| series.into_values().collect())
             .unwrap_or_default();
+        // A window is taken once, when it closes, and a record of a closed
+        // window goes to its committed state sequences: none are here yet.
         if !staged.is_empty() {
-            // Kept for the view's retention: exact capacity. `staged` is
-            // in series order, so the new window's list is sorted as built.
-            let state_sequences = self
-                .committed_window_sequences
-                .entry(key)
-                .or_insert_with(|| {
-                    Vec::with_capacity(staged.iter().map(|state| state.state_sequences.len()).sum())
-                });
-            if state_sequences.is_empty() {
-                state_sequences.extend(staged.iter().flat_map(|state| {
-                    state
-                        .state_sequences
-                        .iter()
-                        .map(|&state_sequence| (state.series.id, state_sequence))
-                }));
-            } else {
-                for state in &staged {
-                    let range = series_range(state_sequences, state.series.id);
-                    let mut of_series: Vec<StateSequence> = state_sequences[range]
-                        .iter()
-                        .map(|&(_, state_sequence)| state_sequence)
-                        .collect();
-                    of_series.extend(&state.state_sequences);
-                    set_state_sequences(state_sequences, state.series.id, &of_series);
-                }
-            }
+            self.committed_window_sequences
+                .insert(key, CommittedSequences::of_staged(&staged));
         }
         staged
     }
@@ -1058,6 +1095,37 @@ mod tests {
     use storage::store::ViewStore;
 
     use super::*;
+    use storage::series_ids::intern_pairs;
+
+    /// Counts the heap bytes allocated, for the bytes the committed state
+    /// sequences hold ([`committed_bytes`]).
+    mod counting {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+        struct Counting;
+
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+                System.alloc(layout)
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                ALLOCATED.fetch_sub(layout.size(), Ordering::Relaxed);
+                System.dealloc(ptr, layout)
+            }
+        }
+
+        #[global_allocator]
+        static GLOBAL: Counting = Counting;
+
+        /// The bytes allocated and not freed.
+        pub fn allocated() -> usize {
+            ALLOCATED.load(Ordering::Relaxed)
+        }
+    }
     use crate::ingestion::IngestionOptions;
 
     /// The ingestion of a one-chain plan whose chain a collector builds,
@@ -1200,45 +1268,60 @@ mod tests {
         assert_eq!(charge(collected), charge(computed));
     }
 
-    /// A record of the one series' state sequence of instance id `instance_id` in the window
-    /// ending `end_ms` of group `group`: sequence `sequence`, a full when 0,
-    /// else a delta on the record before.
-    /// A committed window's state sequences stay sorted by series, each series'
-    /// state sequences adjacent, as series and collector instance ids are added and replaced.
+    /// A committed window keeps the series with a state and only the
+    /// state sequences that differ from its default: a series whose set
+    /// differs is listed, one set back to the default is unlisted, and a
+    /// series added late is present.
     #[test]
-    fn committed_state_sequences_stay_sorted_by_series() {
+    fn committed_state_sequences_list_only_those_not_the_default() {
         let state_sequence = |instance_id, last_sequence| StateSequence {
             instance_id,
             last_sequence,
         };
-        let mut state_sequences = vec![(3, state_sequence(1, 0)), (7, state_sequence(1, 2))];
-        set_state_sequences(&mut state_sequences, 5, &[state_sequence(1, 0)]);
-        set_state_sequences(
-            &mut state_sequences,
-            3,
-            &[state_sequence(1, 1), state_sequence(2, 0)],
-        );
-        set_state_sequences(&mut state_sequences, 9, &[state_sequence(2, 0)]);
+        let default = state_sequence(1, 0);
+        let mut committed = CommittedSequences {
+            series: BTreeSet::from([3, 5, 7]),
+            default,
+            exceptions: BTreeMap::from([((7, 1), 2)]),
+        };
+        committed.set(3, &[state_sequence(1, 1), state_sequence(2, 0)]);
+        committed.set(9, &[state_sequence(2, 0)]);
+        committed.set(4, &[default]);
+        assert_eq!(committed.series, BTreeSet::from([3, 4, 5, 7, 9]));
         assert_eq!(
-            state_sequences,
-            vec![
-                (3, state_sequence(1, 1)),
-                (3, state_sequence(2, 0)),
-                (5, state_sequence(1, 0)),
-                (7, state_sequence(1, 2)),
-                (9, state_sequence(2, 0)),
-            ]
+            committed.exceptions,
+            BTreeMap::from([((3, 1), 1), ((3, 2), 0), ((7, 1), 2), ((9, 2), 0)])
         );
-        assert_eq!(series_range(&state_sequences, 3), 0..2);
-        assert_eq!(series_range(&state_sequences, 4), 2..2);
-        assert_eq!(series_range(&state_sequences, 9), 4..5);
+        assert_eq!(committed.of_series(4), [default]);
+        assert_eq!(committed.of_series(5), [default]);
+        assert_eq!(committed.of_series(6), []);
+        assert_eq!(committed.of_series(7), [state_sequence(1, 2)]);
+        committed.set(7, &[default]);
+        assert_eq!(committed.of_series(7), [default]);
+        assert_eq!(committed.exceptions.len(), 3);
     }
 
+    /// A record of the one series' state sequence of instance id
+    /// `instance_id` in the window ending `end_ms` of group `group`:
+    /// sequence `sequence`, a full when 0, else a delta on the record
+    /// before.
     fn record(group: usize, end_ms: i64, instance_id: u64, sequence: u64) -> ArrivedState {
+        record_of("collector-unit", group, end_ms, instance_id, sequence)
+    }
+
+    /// A record of series `job`: a full for sequence 0, else a delta on
+    /// the record before.
+    fn record_of(
+        job: &str,
+        group: usize,
+        end_ms: i64,
+        instance_id: u64,
+        sequence: u64,
+    ) -> ArrivedState {
         ArrivedState {
             group,
             node_id: 0,
-            series: intern_pairs(&[("__name__", "data"), ("job", "collector-unit")]),
+            series: intern_pairs(&[("__name__", "data"), ("job", job)]),
             end_ms,
             instance_id,
             sequence,
@@ -1348,6 +1431,215 @@ mod tests {
         assert!(request.late.is_empty());
     }
 
+    /// A committed window's records keep §8's rules while it lists only
+    /// the state sequences that differ from its default: a retry of the
+    /// default record is a duplicate, a series with no state at commit
+    /// takes a late full (not a duplicate of the default), a late delta
+    /// moves a series off the default and its retry is a duplicate, a
+    /// second collector instance id's full adds a state sequence, a delta
+    /// ahead of its base waits for it; past the view's retention the
+    /// window's state sequences are dropped and its records are late.
+    #[test]
+    fn a_committed_window_lists_only_the_state_sequences_off_its_default() {
+        let (mut ingestion, width) = ingestion();
+        let metrics = Metrics::new(&[]);
+        let mut staging = Staging::default();
+        let end = 100 * width;
+        let window = (0, end);
+        staging.stage(
+            ["a", "b", "c"]
+                .map(|job| record_of(job, 0, end, 1, 0))
+                .into(),
+            &mut ingestion,
+            at(0),
+            &metrics,
+        );
+        for window in ingestion.close() {
+            staging.take(window);
+        }
+        let id = |job| record_of(job, 0, end, 1, 0).series.id;
+        let committed = &staging.committed_window_sequences[&window];
+        assert_eq!(committed.series.len(), 3);
+        assert!(committed.exceptions.is_empty());
+        let request = staging.stage(
+            vec![
+                record_of("a", 0, end, 1, 0),
+                record_of("b", 0, end, 1, 1),
+                record_of("b", 0, end, 1, 1),
+                record_of("d", 0, end, 1, 0),
+                record_of("d", 0, end, 1, 0),
+                record_of("c", 0, end, 2, 0),
+                record_of("c", 0, end, 2, 0),
+                record_of("a", 0, end, 1, 2),
+            ],
+            &mut ingestion,
+            at(10),
+            &metrics,
+        );
+        let report = &request.report;
+        assert_eq!(
+            (report.merged_late, report.duplicate, report.held),
+            (3, 4, 1)
+        );
+        // The base of a's held delta: both apply.
+        let request = staging.stage(
+            vec![record_of("a", 0, end, 1, 1), record_of("b", 0, end, 1, 2)],
+            &mut ingestion,
+            at(20),
+            &metrics,
+        );
+        let report = &request.report;
+        assert_eq!((report.merged_late, report.held), (3, 0));
+        let sequence = |instance_id, last_sequence| StateSequence {
+            instance_id,
+            last_sequence,
+        };
+        let committed = &staging.committed_window_sequences[&window];
+        assert_eq!(committed.of_series(id("a")), [sequence(1, 2)]);
+        assert_eq!(committed.of_series(id("b")), [sequence(1, 2)]);
+        assert_eq!(
+            committed.of_series(id("c")),
+            [sequence(1, 0), sequence(2, 0)]
+        );
+        assert_eq!(committed.of_series(id("d")), [sequence(1, 0)]);
+        assert_eq!(committed.series.len(), 4);
+        assert_eq!(committed.exceptions.len(), 4);
+        // A window far past the view's retention closes: the first is
+        // dropped, and its records are late.
+        let latest = end + 100_000 * width;
+        staging.stage(
+            vec![record_of("a", 0, latest, 1, 0)],
+            &mut ingestion,
+            at(30),
+            &metrics,
+        );
+        for window in ingestion.close() {
+            staging.take(window);
+        }
+        let request = staging.stage(
+            vec![record_of("a", 0, end, 1, 3)],
+            &mut ingestion,
+            at(40),
+            &metrics,
+        );
+        assert_eq!(request.report.dropped_late, 1);
+        assert!(!staging.committed_window_sequences.contains_key(&window));
+    }
+
+    /// A staging of the demo's scale: 10,000 series of one view (full of
+    /// instance id 1) in each of 30 windows committed (those within the
+    /// view's retention kept), and then, with `late`, 1% of the series a
+    /// late delta in each window.
+    fn demo_staging(late: bool) -> (Staging, Ingestion, Vec<String>, Vec<i64>) {
+        let (mut ingestion, width) = ingestion();
+        let metrics = Metrics::new(&[]);
+        let mut staging = Staging::default();
+        let jobs: Vec<String> = (0..10_000).map(|i| format!("s{i}")).collect();
+        let ends: Vec<i64> = (0..30).map(|w| (100 + w) * width).collect();
+        for &end in &ends {
+            staging.stage(
+                jobs.iter()
+                    .map(|job| record_of(job, 0, end, 1, 0))
+                    .collect(),
+                &mut ingestion,
+                at(0),
+                &metrics,
+            );
+            for window in ingestion.close() {
+                staging.take(window);
+            }
+        }
+        if late {
+            let request = staging.stage(
+                ends.iter()
+                    .flat_map(|&end| {
+                        jobs.iter()
+                            .step_by(100)
+                            .map(move |job| record_of(job, 0, end, 1, 1))
+                    })
+                    .collect(),
+                &mut ingestion,
+                at(0),
+                &metrics,
+            );
+            let kept = staging.committed_window_sequences.len() as u64;
+            assert_eq!(request.report.merged_late, kept * 100);
+        }
+        (staging, ingestion, jobs, ends)
+    }
+
+    /// The heap bytes `staging`'s committed state sequences hold: what
+    /// dropping them frees.
+    fn committed_bytes(staging: &mut Staging) -> usize {
+        let windows = std::mem::take(&mut staging.committed_window_sequences);
+        let before = counting::allocated();
+        drop(windows);
+        before - counting::allocated()
+    }
+
+    /// The bytes of the committed windows' state sequences at the demo's
+    /// scale ([`demo_staging`]), for the PR's numbers, and the time a
+    /// restarted collector's fulls of every series of a window take in
+    /// one request.
+    /// `cargo test -p precompute --lib committed_state_sequences_bytes -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn committed_state_sequences_bytes_at_demo_scale() {
+        let (mut staging, ..) = demo_staging(false);
+        let windows = staging.committed_window_sequences.len();
+        let bytes = committed_bytes(&mut staging);
+        let (mut staging, ..) = demo_staging(true);
+        let late_windows = staging.committed_window_sequences.len();
+        let exceptions: usize = staging
+            .committed_window_sequences
+            .values()
+            .map(|committed| committed.exceptions.len())
+            .sum();
+        let with_late = committed_bytes(&mut staging);
+        let (mut staging, mut ingestion, jobs, ends) = demo_staging(false);
+        let newest = *ends.last().unwrap();
+        let restart = std::time::Instant::now();
+        let request = staging.stage(
+            jobs.iter()
+                .map(|job| record_of(job, 0, newest, 2, 0))
+                .collect(),
+            &mut ingestion,
+            at(0),
+            &Metrics::new(&[]),
+        );
+        let restart = restart.elapsed();
+        assert_eq!(request.report.merged_late, 10_000);
+        println!(
+            "committed state sequences: {windows} windows kept x 10000 series: {bytes} bytes \
+             ({} per window); with 1% late deltas: {late_windows} windows kept, {exceptions} exceptions, \
+             {with_late} bytes ({} per window); \
+             a restart's 10000 fulls of one window in one request: {restart:?}",
+            bytes / windows,
+            with_late / late_windows
+        );
+    }
+
+    /// A restarted (or replaying) collector's fulls of every series of a
+    /// committed window in one request each add a state sequence, and its
+    /// repeat is a duplicate of each.
+    #[test]
+    fn every_series_off_the_default_in_one_request() {
+        let (mut staging, mut ingestion, jobs, ends) = demo_staging(false);
+        let metrics = Metrics::new(&[]);
+        let newest = *ends.last().unwrap();
+        let fulls = || -> Vec<ArrivedState> {
+            jobs.iter()
+                .map(|job| record_of(job, 0, newest, 2, 0))
+                .collect()
+        };
+        let request = staging.stage(fulls(), &mut ingestion, at(0), &metrics);
+        assert_eq!(request.report.merged_late, 10_000);
+        let committed = staging.committed_window_sequences.values().last().unwrap();
+        assert_eq!(committed.exceptions.len(), 20_000);
+        let request = staging.stage(fulls(), &mut ingestion, at(0), &metrics);
+        assert_eq!(request.report.duplicate, 10_000);
+    }
+
     /// Two late states with equal bytes (two late samples of equal value)
     /// are two records, sequences 1 and 2: both merge. The old duplicate
     /// check by bytes kept only the first.
@@ -1444,11 +1736,9 @@ mod tests {
             5
         );
         assert!(staging.held.is_empty());
+        let series = record(0, first, 1, 0).series.id;
         assert_eq!(
-            staging.committed_window_sequences[&(0, first)]
-                .iter()
-                .map(|&(_, state_sequence)| state_sequence)
-                .collect::<Vec<_>>(),
+            staging.committed_window_sequences[&(0, first)].of_series(series),
             vec![
                 StateSequence {
                     instance_id: 1,
