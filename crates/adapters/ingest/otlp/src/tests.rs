@@ -907,9 +907,9 @@ fn view_metadata(node: i64, key: &str) -> Vec<KeyValue> {
 
 /// A state point of the window ending at `WINDOW_END_MS`, as the collector
 /// exports one: the series' attributes and `sketch.envelope`, the state
-/// `state_bytes` behind a full's lineage frame (sequence 0).
+/// `state_bytes` behind a full's sequence frame (sequence 0).
 fn state_point(attributes: Vec<KeyValue>, state_bytes: &[u8], count: u64) -> SummaryDataPoint {
-    framed_point(attributes, &common::frame_lineage(0, state_bytes), count)
+    framed_point(attributes, &common::frame_sequence(0, state_bytes), count)
 }
 
 /// [`state_point`] with `envelope` as the `sketch.envelope` bytes as is.
@@ -1093,19 +1093,19 @@ fn a_bad_view_identity_refuses_the_request() {
     assert!(refused(view_metric("data", 1, no_epoch, point())).contains("asap.producer_epoch"));
 }
 
-/// A state point's lineage frame: a delta carries its sequence and base,
+/// A state point's sequence frame: a delta carries its sequence and base,
 /// the state's bytes are those behind the frame, and the frame is no label.
 /// A bare ASAPv1 state (a collector from before the frame), another frame
 /// version and a frame that disagrees with itself refuse the request.
 #[test]
-fn lineage_frames_are_decoded_and_checked() {
+fn sequence_frames_are_decoded_and_checked() {
     let with_envelope = |envelope: Vec<u8>| {
         let point = framed_point(vec![text("region", "a")], &envelope, 1);
         view_metric("data", 1, view_metadata(1, VIEW_KEY), vec![point])
     };
     let state_bytes = b"ASAPv1\x01state".to_vec();
     let views = decoded(&encode(&request(vec![with_envelope(
-        common::frame_lineage(3, &state_bytes),
+        common::frame_sequence(3, &state_bytes),
     )])))
     .unwrap()
     .view_states
@@ -1123,7 +1123,7 @@ fn lineage_frames_are_decoded_and_checked() {
         Err(OtlpError::ViewIdentity { reason, .. }) => reason,
         other => panic!("not refused: {other:?}"),
     };
-    assert!(refused(with_envelope(state_bytes.clone())).contains("without a lineage frame"));
+    assert!(refused(with_envelope(state_bytes.clone())).contains("without a sequence frame"));
     assert!(refused(with_envelope(vec![0xA2, 0, 0])).contains("version 2"));
     assert!(refused(with_envelope(vec![0xA1, 0x01, 0x03, 0x01])).contains("base 1"));
     assert!(refused(with_envelope(vec![0xA1, 0x00, 0x02])).contains("a full has sequence 2"));

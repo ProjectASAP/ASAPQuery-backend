@@ -1,11 +1,11 @@
 //! Collector views of exact accumulators (`sum`, `count`, `avg`, `min` and
 //! `max_over_time`): their states arrive over OTLP as the executor's view
 //! layout of each state (`StateColumn::view_bytes`, the fixed-width record
-//! this data plane stores the state as) behind the collector's lineage
-//! frame, are checked, staged, deduplicated by lineage and merged,
+//! this data plane stores the state as) behind the collector's sequence
+//! frame, are checked, staged, deduplicated by state sequence and merged,
 //! committed when their request ends, and answer every query as the views
 //! the data plane builds from the same samples do. A correction of a
-//! committed window (a delta of its lineage) merges into it; its repeat is
+//! committed window (a delta of its state sequence) merges into it; its repeat is
 //! a duplicate, and a later correction with the same bytes is not.
 
 mod common;
@@ -249,7 +249,7 @@ fn text(key: &str, value: &str) -> KeyValue {
 }
 
 /// One state: `job`'s state `bytes` of the window ending at `end_ms`,
-/// record `sequence` of its lineage from collector instance `epoch`: a
+/// record `sequence` of its state sequence from collector instance `epoch`: a
 /// full when 0, else a delta on the record before.
 struct State {
     job: &'static str,
@@ -261,7 +261,7 @@ struct State {
 
 /// The OTLP body of `states` of view `node`, as the collector's codec
 /// writes it: one metric per collector instance (the epoch is metric
-/// metadata), each state behind its lineage frame.
+/// metadata), each state behind its sequence frame.
 fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) -> Vec<u8> {
     let view = plan
         .materialized_views()
@@ -294,10 +294,9 @@ fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) ->
                         KeyValue {
                             key: "sketch.envelope".into(),
                             value: Some(AnyValue {
-                                value: Some(any_value::Value::BytesValue(::common::frame_lineage(
-                                    state.sequence,
-                                    &state.bytes,
-                                ))),
+                                value: Some(any_value::Value::BytesValue(
+                                    ::common::frame_sequence(state.sequence, &state.bytes),
+                                )),
                             }),
                         },
                     ],
@@ -510,7 +509,7 @@ async fn exact_partials_and_corrections_merge_and_repeats_are_duplicates() {
 
 /// Two corrections of one window with the same bytes (two late samples of
 /// equal value, each sent alone: two `Count` 1 records, two `Sum`s of the
-/// same value) are two records of their lineage, sequences 1 and 2: both
+/// same value) are two records of their state sequence, sequences 1 and 2: both
 /// merge, so the window counts both samples. Telling a repeat by its bytes
 /// would drop the second.
 #[tokio::test(flavor = "multi_thread")]

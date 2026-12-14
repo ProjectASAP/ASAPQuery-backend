@@ -63,15 +63,15 @@
 //! each data point is one series' state in the window `(start_time_unix_nano,
 //! time_unix_nano]`, its state bytes (ASAPv1 for a sketch, a framed record
 //! for an exact accumulator) in the `sketch.envelope` attribute behind its
-//! lineage frame (its sequence, and full or delta: §8,
-//! [`common::unframe_lineage`]; the sending collector's
+//! sequence frame (its sequence, and full or delta: §8,
+//! [`common::unframe_sequence`]; the sending collector's
 //! `asap.producer_epoch` is metric metadata). Resource,
 //! scope and the other point attributes give the series' labels as for a
 //! sample, `__name__` being the metric's name before `.asap_view.`. They are
 //! decoded into [`Decoded::view_states`]; the state bytes are not read. A
 //! request whose view identity or producer epoch is missing in part or does
 //! not parse, whose view metric is not named
-//! `<source metric>.asap_view.<node_id>`, with a state point whose lineage
+//! `<source metric>.asap_view.<node_id>`, with a state point whose sequence
 //! frame is missing (a bare ASAPv1 state), of another version, or
 //! disagrees with itself (a full is sequence 0, a delta's base is its
 //! sequence less one), is refused ([`OtlpError::ViewIdentity`]). A
@@ -96,7 +96,7 @@ use common::view_identity::{
     ENVELOPE_ATTRIBUTE, NAME_INFIX, NODE_ID, PLAN_ID, PRODUCER_EPOCH, VIEW_STATE_KEY,
 };
 use common::{
-    unframe_lineage, CollectorSeriesStates, CollectorViewStates, LabelSet, ViewStateBatch,
+    unframe_sequence, CollectorSeriesStates, CollectorViewStates, LabelSet, ViewStateBatch,
     ViewStateKey, ViewStateRecord,
 };
 use prometheus_remote_write::series_cache::SeriesCache;
@@ -817,7 +817,7 @@ impl<B: SampleBuilder> Walk<'_, B> {
             });
         };
         let (sequence, kind, state_bytes) =
-            unframe_lineage(envelope).map_err(|reason| OtlpError::ViewIdentity {
+            unframe_sequence(envelope).map_err(|reason| OtlpError::ViewIdentity {
                 metric: name.to_string(),
                 reason: format!("{ENVELOPE_ATTRIBUTE}: {reason}"),
             })?;

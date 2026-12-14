@@ -194,7 +194,7 @@ enum PrecomputeJob {
         states: Vec<Staged>,
         samples: u64,
     },
-    /// A collector view's window a broken lineage made incomplete: marked,
+    /// A collector view's window a broken state sequence made incomplete: marked,
     /// with the windows built from it, so no query answers from them.
     Incomplete { window: ClosedWindow },
     /// A collector view's window, with the states staged for it.
