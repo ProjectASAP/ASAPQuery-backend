@@ -97,8 +97,8 @@ use asap_collector_contract::metadata::{
 };
 use asap_collector_contract::{prometheus_labels, StateSequence};
 use common::{
-    CollectorSeriesStates, CollectorViewStates, LabelSet, StateKind, ViewStateBatch, ViewStateKey,
-    ViewStateRecord,
+    CollectorSeriesStates, CollectorViewStates, LabelSet, FullOrDelta, ViewStateBatch, ViewStateKey,
+    WindowState,
 };
 use prometheus_remote_write::series_cache::SeriesCache;
 use prometheus_remote_write::wire::{Reader, Value};
@@ -769,7 +769,7 @@ impl<B: SampleBuilder> Walk<'_, B> {
             .ok_or_else(|| missing(NODE_ID))?
             .parse()
             .map_err(|e| refused(format!("{NODE_ID}: {e}")))?;
-        let key: ViewStateKey = serde_json::from_str(&key.ok_or_else(|| missing(VIEW_STATE_KEY))?)
+        let view_state_key: ViewStateKey = serde_json::from_str(&key.ok_or_else(|| missing(VIEW_STATE_KEY))?)
             .map_err(|e| refused(format!("{VIEW_STATE_KEY}: {e}")))?;
         let collector_instance_id: u64 = instance_id
             .ok_or_else(|| missing(COLLECTOR_INSTANCE_ID))?
@@ -788,14 +788,14 @@ impl<B: SampleBuilder> Walk<'_, B> {
             view.node_id == node_id
                 && view.collector_instance_id == collector_instance_id
                 && view.plan_id == plan_id
-                && view.key == key
+                && view.view_state_key == view_state_key
         }) {
             return Ok(Some(index));
         }
         views.push(CollectorViewStates {
             plan_id,
             node_id,
-            key,
+            view_state_key,
             collector_instance_id,
             series: Vec::new(),
         });
@@ -858,9 +858,9 @@ impl<B: SampleBuilder> Walk<'_, B> {
             })?;
         // The frame checked that a full is sequence 0 and a delta's base
         // the sequence before.
-        let kind = match sequence.checked_sub(1) {
-            None => StateKind::Full,
-            Some(base_sequence) => StateKind::Delta { base_sequence },
+        let full_or_delta = match sequence.checked_sub(1) {
+            None => FullOrDelta::Full,
+            Some(base_sequence) => FullOrDelta::Delta { base_sequence },
         };
         if self.decoded.samples.len() >= self.max_points {
             return Err(OtlpError::TooManyPoints(self.point_limit));
@@ -876,16 +876,16 @@ impl<B: SampleBuilder> Walk<'_, B> {
             .or_insert_with_key(|(_, labels)| {
                 series.push(CollectorSeriesStates {
                     labels: labels.clone(),
-                    records: Vec::new(),
+                    states: Vec::new(),
                 });
                 series.len() - 1
             });
-        series[index].records.push(ViewStateRecord {
+        series[index].states.push(WindowState {
             window_start_ms: (start_nanos / 1_000_000) as i64,
             window_end_ms: (time_nanos / 1_000_000) as i64,
             state_bytes: state_bytes.to_vec(),
             sequence,
-            kind,
+            full_or_delta,
         });
         Ok(())
     }
