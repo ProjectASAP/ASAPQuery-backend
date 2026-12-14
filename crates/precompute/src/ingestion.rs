@@ -26,6 +26,10 @@
 //! Raw samples are kept while a window still to be closed or a query-time
 //! `Scan` (back to its `retention_ms`) reads them.
 //!
+//! A sample in a closed window still within its views' retention is merged
+//! into the committed window. For an order-sensitive group, the window is
+//! computed again from raw samples kept compressed for that retention.
+//!
 //! A view a collector builds ([`CollectorViewOptions`]) is a refresh group
 //! of its own that no run computes: its windows close through the newest
 //! one a collector request staged states of, when that request ends, and
@@ -125,15 +129,16 @@ impl Default for IngestionOptions {
     }
 }
 
-/// Counters of what happened to samples (each counted once) and to the
-/// refresh windows of each group (each counted once).
+/// Counters of what happened to samples and to each group's refresh
+/// windows. A late sample is counted once per group window it is routed to.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct IngestionStats {
     /// Samples stored as raw data.
     pub samples_accepted: u64,
     /// Samples with nowhere to go: older than every window still to be
     /// refreshed and every query-time `Scan`'s retention, and in no
-    /// committed window still within its views' retention.
+    /// committed window still within its views' retention; or routed to a
+    /// committed window whose merge changed nothing or failed.
     pub samples_dropped_late: u64,
     /// Samples more than `max_future_ms` ahead of the wall clock.
     pub samples_dropped_future: u64,
@@ -229,11 +234,8 @@ struct RefreshGroup {
     /// A collector view's group: its windows close as states arrive.
     collector: bool,
     /// A collector view's group: the end of the newest window states were
-    /// staged for; its windows close through it.
-    collector_arrived_through: Option<i64>,
-    /// A collector view's group: when its newest states arrived (with the
-    /// end of their newest window, capped at that wall-clock time), for
-    /// closing its windows on the clock while none arrive.
+    /// staged for (its windows close through it), and when those states
+    /// arrived, for closing its windows on the clock while none arrive.
     collector_arrived: Option<(i64, ClockReading)>,
     /// A collector view's group: the end its windows close through on the
     /// clock ([`Ingestion::advance_idle`]); it never goes back.
@@ -287,11 +289,9 @@ pub(crate) struct Ingestion {
     /// raw data, so they keep none.
     push_groups: Vec<bool>,
     /// How long after a collector view's window end, with no state
-    /// arriving, it closes on the clock ([`CollectorViewOptions`]).
-    collector_idle_close_ms: i64,
-    /// How long a collector state is held for its base
-    /// ([`CollectorViewOptions::reorder_wait_ms`]).
-    collector_reorder_wait_ms: i64,
+    /// arriving, it closes on the clock, and how long a collector state is
+    /// held for its base ([`CollectorViewOptions::close_wait_ms`]).
+    collector_close_wait_ms: i64,
     pub stats: IngestionStats,
 }
 
@@ -436,7 +436,6 @@ impl Ingestion {
                 retention_ms,
                 refreshed_through: None,
                 collector: from_collector,
-                collector_arrived_through: None,
                 collector_arrived: None,
                 collector_idle_through: None,
                 collector_start: None,
@@ -494,8 +493,7 @@ impl Ingestion {
             arrived: None,
             idle_watermark_ms: None,
             push_groups: Vec::new(),
-            collector_idle_close_ms: millis(collector.idle_close_ms),
-            collector_reorder_wait_ms: millis(collector.reorder_wait_ms),
+            collector_close_wait_ms: millis(collector.close_wait_ms),
             stats: IngestionStats::default(),
         };
         // Each view's readers: the groups whose runs read it.
@@ -705,7 +703,7 @@ impl Ingestion {
         Some(
             end.min(arrived.wall_ms)
                 .saturating_add(now_monotonic_ms.saturating_sub(arrived.monotonic_ms))
-                .saturating_sub(self.collector_idle_close_ms),
+                .saturating_sub(self.collector_close_wait_ms),
         )
     }
 
@@ -1031,25 +1029,16 @@ impl Ingestion {
     /// and on the clock from then while no state arrives.
     pub(crate) fn collector_arrived(&mut self, group: usize, end_ms: i64, now: ClockReading) {
         let group = &mut self.groups[group];
-        group.collector_arrived_through = group.collector_arrived_through.max(Some(end_ms));
-        let newest = group.collector_arrived_through.expect("set above");
+        let newest = group
+            .collector_arrived
+            .map_or(end_ms, |(through, _)| through.max(end_ms));
         group.collector_arrived = Some((newest, now));
     }
 
-    /// How many refresh groups there are.
-    pub(crate) fn group_count(&self) -> usize {
-        self.groups.len()
-    }
-
     /// How long a collector state that came before its base is held for
-    /// it ([`CollectorViewOptions::reorder_wait_ms`]).
-    pub(crate) fn collector_reorder_wait_ms(&self) -> i64 {
-        self.collector_reorder_wait_ms
-    }
-
-    /// End of group `group`'s newest window closed or skipped.
-    pub(crate) fn closed_through(&self, group: usize) -> Option<i64> {
-        self.groups[group].refreshed_through
+    /// it ([`CollectorViewOptions::close_wait_ms`]).
+    pub(crate) fn collector_close_wait_ms(&self) -> i64 {
+        self.collector_close_wait_ms
     }
 
     /// Closes every window the watermark has passed, and every collector
@@ -1063,7 +1052,8 @@ impl Ingestion {
             .map(|group| {
                 if group.collector {
                     group
-                        .collector_arrived_through
+                        .collector_arrived
+                        .map(|(through, _)| through)
                         .max(group.collector_idle_through)
                 } else {
                     watermark
@@ -1770,8 +1760,8 @@ impl Precompute {
     /// takes no change: it reads the changed window when it closes. A
     /// collector view's group runs nothing: its change is `late_rows`, the
     /// rows of its late states. With `insert`, a window not stored is
-    /// stored with the change (a collector view's whose first states came
-    /// after a later window's, and the windows read from it). Returns
+    /// stored with the change (a collector view's window not stored, such
+    /// as one before its group's first, and the windows read from it). Returns
     /// each changed window, to write again; a view whose window is no
     /// longer stored takes no change (a merged change still reaches its
     /// readers).

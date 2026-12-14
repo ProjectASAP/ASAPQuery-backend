@@ -57,7 +57,9 @@ pub struct EngineOptions {
     pub shard_delay_ms: u64,
     /// For tests: how long the ingest coordinator waits, after every shard
     /// answered a flush, before it closes windows and publishes the routing.
+    /// Only with the `test-hooks` feature.
     #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
     pub routing_delay_after_flush_ms: u64,
     /// Persist threads, each writing the view files of every
     /// `persist_threads`-th refresh group.
@@ -174,6 +176,7 @@ impl Default for EngineOptions {
             ingest_threads: std::thread::available_parallelism()
                 .map_or(1, |cores| (usize::from(cores) / 4).max(1)),
             shard_delay_ms: 0,
+            #[cfg(feature = "test-hooks")]
             routing_delay_after_flush_ms: 0,
             precompute_threads: std::thread::available_parallelism()
                 .map_or(1, |cores| (usize::from(cores) / 4).clamp(1, 4)),
@@ -387,6 +390,7 @@ impl EngineOptions {
             slow_refreshes: self.slow_refreshes.clone(),
             check_task_inputs: self.check_task_inputs,
             shard_delay_ms: self.shard_delay_ms,
+            #[cfg(feature = "test-hooks")]
             routing_delay_after_flush_ms: self.routing_delay_after_flush_ms,
             precompute_mode: self.precompute_mode,
             push_batching: self.push_batching,
