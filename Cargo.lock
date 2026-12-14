@@ -883,7 +883,6 @@ dependencies = [
 name = "common"
 version = "0.1.0"
 dependencies = [
- "asap-collector-contract",
  "asap-planner",
  "asap-types",
  "async-trait",

@@ -351,7 +351,7 @@ fn the_file_reads_back_and_its_views_keep_their_keys() {
     declared["window_close_delay_ms"] = json!(2500);
     let (file, _) = collector_sub_dag(&plan, &parse(&declared)).unwrap();
     let text = serde_json::to_string(&file).unwrap();
-    let read: common::CollectorViewsFile = serde_json::from_str(&text).unwrap();
+    let read: asap_collector_contract::CollectorViewsFile = serde_json::from_str(&text).unwrap();
     assert_eq!(read.window_close_delay_ms, 2500);
     // Equal as written (the nodes' in-memory provenance is not in the file).
     assert_eq!(serde_json::to_string(&read).unwrap(), text);

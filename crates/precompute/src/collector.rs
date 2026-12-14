@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asap_collector_contract::exact_state::unframe_exact_state;
+use asap_collector_contract::CollectorViewsFile;
 use asap_executor::arrow::buffer::{Buffer, ScalarBuffer};
 use asap_executor::planner::ir::schema::{DataType, FieldDataType, PROMQL_SERIES_IDENTITY};
 use asap_executor::planner::ir::{ASAPOp, NonASAPOp, Operator};
@@ -98,15 +99,13 @@ impl Default for CollectorViewOptions {
     }
 }
 
-impl TryFrom<&common::CollectorViewsFile> for CollectorViewOptions {
-    type Error = anyhow::Error;
-
+impl From<&CollectorViewsFile> for CollectorViewOptions {
     /// The collector views a collector-views file lists, of its plan;
     /// windows close on the clock after the collector's declared close
     /// delay plus the skew allowance, and a record is held for its base
     /// as long.
-    fn try_from(file: &common::CollectorViewsFile) -> anyhow::Result<Self> {
-        Ok(Self {
+    fn from(file: &CollectorViewsFile) -> Self {
+        Self {
             plan_id: Some(file.plan_id.clone()),
             views: file.dag.roots.iter().copied().collect(),
             backend_reads_raw: file
@@ -118,7 +117,7 @@ impl TryFrom<&common::CollectorViewsFile> for CollectorViewOptions {
             close_wait_ms: file
                 .window_close_delay_ms
                 .saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
-        })
+        }
     }
 }
 
@@ -223,10 +222,10 @@ pub(crate) struct ArrivedState {
     pub state: Arc<dyn AggregateCore>,
 }
 
-/// One state sequence of a `(view, series, window)`: a collector instance's
-/// records of it, applied through `last_sequence`.
+/// How far one state sequence of a `(view, series, window)` is applied: a
+/// collector instance's records of it, applied through `last_sequence`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub(crate) struct StateSequence {
+pub(crate) struct AppliedSequence {
     instance_id: u64,
     last_sequence: u64,
 }
@@ -247,7 +246,7 @@ enum Applies {
 impl ArrivedState {
     /// Applies this record to `state_sequences` (the series' state sequences in its
     /// window), §8's receiver rules.
-    fn apply_to(&self, state_sequences: &mut Vec<StateSequence>) -> Applies {
+    fn apply_to(&self, state_sequences: &mut Vec<AppliedSequence>) -> Applies {
         match state_sequences
             .iter_mut()
             .find(|l| l.instance_id == self.instance_id)
@@ -266,7 +265,7 @@ impl ArrivedState {
             },
             None => match self.full_or_delta {
                 FullOrDelta::Full => {
-                    let state_sequence = StateSequence {
+                    let state_sequence = AppliedSequence {
                         instance_id: self.instance_id,
                         last_sequence: self.sequence,
                     };
@@ -655,7 +654,7 @@ pub(crate) struct StagedState {
     state: Arc<dyn AggregateCore>,
     /// The state sequences merged into it: a record already applied is a
     /// duplicate, and a delta applies only onto its state sequence's last record.
-    state_sequences: Vec<StateSequence>,
+    state_sequences: Vec<AppliedSequence>,
 }
 
 /// The collector states staged per window and series, on the ingest
@@ -692,7 +691,7 @@ struct CommittedSequences {
     series: BTreeSet<u32>,
     /// The state sequence of each series in `series` with none in
     /// `exceptions`.
-    default: StateSequence,
+    default: AppliedSequence,
     /// The other series' state sequences: by `(series id, instance id)`,
     /// the last sequence applied.
     exceptions: BTreeMap<(u32, u64), u64>,
@@ -702,7 +701,7 @@ impl CommittedSequences {
     /// The window's sequences of `staged`, the default being the most
     /// common single state sequence.
     fn of_staged(staged: &[StagedState]) -> Self {
-        let mut counts: HashMap<StateSequence, usize> = HashMap::new();
+        let mut counts: HashMap<AppliedSequence, usize> = HashMap::new();
         for state in staged {
             if let [one] = state.state_sequences[..] {
                 *counts.entry(one).or_default() += 1;
@@ -711,7 +710,7 @@ impl CommittedSequences {
         let default = counts
             .into_iter()
             .max_by_key(|&(_, count)| count)
-            .map_or_else(StateSequence::default, |(sequence, _)| sequence);
+            .map_or_else(AppliedSequence::default, |(sequence, _)| sequence);
         let exceptions = staged
             .iter()
             .filter(|state| state.state_sequences[..] != [default])
@@ -732,11 +731,11 @@ impl CommittedSequences {
     }
 
     /// `series`' state sequences in the window; empty when it has no state.
-    fn of_series(&self, series: u32) -> Vec<StateSequence> {
-        let listed: Vec<StateSequence> = self
+    fn of_series(&self, series: u32) -> Vec<AppliedSequence> {
+        let listed: Vec<AppliedSequence> = self
             .exceptions
             .range((series, 0)..=(series, u64::MAX))
-            .map(|(&(_, instance_id), &last_sequence)| StateSequence {
+            .map(|(&(_, instance_id), &last_sequence)| AppliedSequence {
                 instance_id,
                 last_sequence,
             })
@@ -751,7 +750,7 @@ impl CommittedSequences {
     }
 
     /// Sets `series`' state sequences in the window (not empty).
-    fn set(&mut self, series: u32, of_series: &[StateSequence]) {
+    fn set(&mut self, series: u32, of_series: &[AppliedSequence]) {
         self.series.insert(series);
         let listed: Vec<(u32, u64)> = self
             .exceptions
@@ -1274,7 +1273,7 @@ mod tests {
     /// series added late is present.
     #[test]
     fn committed_state_sequences_list_only_those_not_the_default() {
-        let state_sequence = |instance_id, last_sequence| StateSequence {
+        let state_sequence = |instance_id, last_sequence| AppliedSequence {
             instance_id,
             last_sequence,
         };
@@ -1490,7 +1489,7 @@ mod tests {
         );
         let report = &request.report;
         assert_eq!((report.merged_late, report.held), (3, 0));
-        let sequence = |instance_id, last_sequence| StateSequence {
+        let sequence = |instance_id, last_sequence| AppliedSequence {
             instance_id,
             last_sequence,
         };
@@ -1740,11 +1739,11 @@ mod tests {
         assert_eq!(
             staging.committed_window_sequences[&(0, first)].of_series(series),
             vec![
-                StateSequence {
+                AppliedSequence {
                     instance_id: 1,
                     last_sequence: 3
                 },
-                StateSequence {
+                AppliedSequence {
                     instance_id: 2,
                     last_sequence: 1
                 }
@@ -1843,14 +1842,14 @@ mod tests {
     #[test]
     fn the_idle_close_is_the_files_close_delay_plus_skew() {
         let plan = one_query_plan("sum_over_time(data[1m])", false);
-        let file = common::CollectorViewsFile {
+        let file = CollectorViewsFile {
             installable_plan_wire_version: 16,
             plan_id: plan.dag.plan_id(),
             backend_reads_raw: BTreeMap::new(),
             window_close_delay_ms: 3_000,
             dag: plan.dag.clone(),
         };
-        let options = CollectorViewOptions::try_from(&file).unwrap();
+        let options = CollectorViewOptions::from(&file);
         assert_eq!(options.close_wait_ms, 5_000);
         assert_eq!(CollectorViewOptions::default().close_wait_ms, 8_000);
     }
@@ -1865,7 +1864,7 @@ mod tests {
         let views = plan.materialized_views().unwrap();
         let chain = views[0].node_id;
         for read_raw in [true, false] {
-            let file = common::CollectorViewsFile {
+            let file = CollectorViewsFile {
                 installable_plan_wire_version: 16,
                 plan_id: plan.dag.plan_id(),
                 backend_reads_raw: BTreeMap::from([
@@ -1879,7 +1878,7 @@ mod tests {
                     dag
                 },
             };
-            let options = CollectorViewOptions::try_from(&file).unwrap();
+            let options = CollectorViewOptions::from(&file);
             let (ingestion, _) = Ingestion::new(
                 &plan.dag,
                 &views,
