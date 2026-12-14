@@ -10,31 +10,23 @@
 
 mod common;
 
+use common::collector_states::{body, metric, post, wait_for, State};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use asap_planner::InstallablePlan;
-use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::StatusCode;
 use axum::Router;
 use control_plane::plan_workload;
 use data_plane::engine::EngineOptions;
 use data_plane::{router, DataPlane};
-use http_body_util::BodyExt;
-use otlp::proto::collector::metrics::v1::{
-    ExportMetricsServiceRequest, ExportMetricsServiceResponse,
-};
-use otlp::proto::common::v1::{any_value, AnyValue, KeyValue};
-use otlp::proto::metrics::v1::{
-    metric::Data, Metric, ResourceMetrics, ScopeMetrics, Summary, SummaryDataPoint,
-};
 use precompute::collector::CollectorViewOptions;
 use precompute::engine::PrecomputeMode;
 use precompute::ingestion::IngestionOptions;
 use prometheus_remote_write::{Label, Sample, TimeSeries};
 use serde_json::{json, Value};
-use tower::ServiceExt;
 
 const QUERIES: [&str; 5] = [
     "sum_over_time(data[5m])",
@@ -135,7 +127,9 @@ fn record(kind: Kind, samples: &[(i64, f64)]) -> Vec<u8> {
     framed(1, kind.code(), &record)
 }
 
-/// The wire form of an exact state: format version, kind, record.
+/// The wire form of an exact state: format version, kind, record. Written
+/// out here, not taken from the contract crate, so the test pins the wire
+/// bytes (and can build bad ones).
 fn framed(version: u8, kind: u8, record: &[u8]) -> Vec<u8> {
     [&[version, kind][..], record].concat()
 }
@@ -239,139 +233,6 @@ async fn answers(app: &Router, time_ms: i64) -> Vec<Value> {
     out
 }
 
-fn text(key: &str, value: &str) -> KeyValue {
-    KeyValue {
-        key: key.into(),
-        value: Some(AnyValue {
-            value: Some(any_value::Value::StringValue(value.into())),
-        }),
-    }
-}
-
-/// One state: `job`'s state `bytes` of the window ending at `end_ms`,
-/// record `sequence` of its state sequence from collector instance `instance_id`: a
-/// full when 0, else a delta on the record before.
-struct State {
-    job: &'static str,
-    end_ms: i64,
-    bytes: Vec<u8>,
-    instance_id: u64,
-    sequence: u64,
-}
-
-/// The OTLP body of `states` of view `node`, as the collector's codec
-/// writes it: one metric per collector instance (the instance id is metric
-/// metadata), each state behind its sequence frame.
-fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) -> Vec<u8> {
-    let view = plan
-        .materialized_views()
-        .unwrap()
-        .into_iter()
-        .find(|view| view.node_id == node)
-        .unwrap();
-    let key = serde_json::to_value(view.view_state_key()).unwrap();
-    let instance_ids: BTreeSet<u64> = states.iter().map(|state| state.instance_id).collect();
-    let metrics = instance_ids
-        .into_iter()
-        .map(|instance_id| {
-            let metadata = vec![
-                text("asap.plan_id", view.plan_id()),
-                KeyValue {
-                    key: "asap.node_id".into(),
-                    value: Some(AnyValue {
-                        value: Some(any_value::Value::IntValue(node as i64)),
-                    }),
-                },
-                text("asap.view_state_key", &key.to_string()),
-                text("asap.collector_instance_id", &instance_id.to_string()),
-            ];
-            let data_points = states
-                .iter()
-                .filter(|state| state.instance_id == instance_id)
-                .map(|state| SummaryDataPoint {
-                    attributes: vec![
-                        text("job", state.job),
-                        KeyValue {
-                            key: "asap.state".into(),
-                            value: Some(AnyValue {
-                                value: Some(any_value::Value::BytesValue(
-                                    asap_collector_contract::StateSequence {
-                                        collector_instance_id: state.instance_id,
-                                        sequence: state.sequence,
-                                    }
-                                    .frame(&state.bytes),
-                                )),
-                            }),
-                        },
-                    ],
-                    start_time_unix_nano: ((state.end_ms - width_ms) * 1_000_000) as u64,
-                    time_unix_nano: (state.end_ms * 1_000_000) as u64,
-                    count: 1,
-                    ..Default::default()
-                })
-                .collect();
-            Metric {
-                name: format!("data.asap_view.{node}"),
-                metadata,
-                data: Some(Data::Summary(Summary { data_points })),
-                ..Default::default()
-            }
-        })
-        .collect();
-    let request = ExportMetricsServiceRequest {
-        resource_metrics: vec![ResourceMetrics {
-            scope_metrics: vec![ScopeMetrics {
-                metrics,
-                ..Default::default()
-            }],
-            ..Default::default()
-        }],
-    };
-    prost::Message::encode_to_vec(&request)
-}
-
-/// Posts an OTLP body; returns the reply's rejected points.
-async fn post(app: &Router, body: Vec<u8>) -> i64 {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::post("/v1/metrics")
-                .header(header::CONTENT_TYPE, "application/x-protobuf")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let reply: ExportMetricsServiceResponse = prost::Message::decode(&bytes[..]).unwrap();
-    reply.partial_success.map_or(0, |p| p.rejected_data_points)
-}
-
-/// The value of `/metrics` line `line` (exactly that series), 0 if absent.
-fn metric(state: &DataPlane, line: &str) -> f64 {
-    state
-        .engine
-        .render_metrics()
-        .lines()
-        .find_map(|l| l.strip_prefix(line)?.strip_prefix(' ')?.parse().ok())
-        .unwrap_or(0.0)
-}
-
-/// Waits until `/metrics` line `line` reaches `at_least`.
-async fn wait_for(state: &DataPlane, line: &str, at_least: f64) {
-    for _ in 0..200 {
-        if metric(state, line) >= at_least {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!(
-        "{line} stayed below {at_least}:\n{}",
-        state.engine.render_metrics()
-    );
-}
-
 fn outcome(node: usize, outcome: &str) -> String {
     format!("asap_collector_states_total{{node_id=\"{node}\",outcome=\"{outcome}\"}}")
 }
@@ -399,7 +260,7 @@ fn states(
             states.push(State {
                 job,
                 end_ms,
-                bytes: record(kind, &window),
+                state_bytes: record(kind, &window),
                 instance_id: 1,
                 sequence: 0,
             });
@@ -474,11 +335,11 @@ async fn exact_partials_and_late_states_merge_and_repeats_are_duplicates() {
         all.iter_mut()
             .find(|s| s.job == "a" && s.end_ms == before)
             .unwrap()
-            .bytes = record(kind, on_time);
+            .state_bytes = record(kind, on_time);
         let full = |instance_id: u64, samples: &[(i64, f64)]| State {
             job: "a",
             end_ms: time_ms,
-            bytes: record(kind, samples),
+            state_bytes: record(kind, samples),
             instance_id,
             sequence: 0,
         };
@@ -491,7 +352,7 @@ async fn exact_partials_and_late_states_merge_and_repeats_are_duplicates() {
         let late_state = || State {
             job: "a",
             end_ms: before,
-            bytes: record(kind, late),
+            state_bytes: record(kind, late),
             instance_id: 1,
             sequence: 1,
         };
@@ -537,17 +398,17 @@ async fn equal_bytes_late_states_with_distinct_sequences_both_merge() {
         all.iter_mut()
             .find(|s| s.job == "a" && s.end_ms == before)
             .unwrap()
-            .bytes = record(kind, on_time);
+            .state_bytes = record(kind, on_time);
         assert_eq!(post(&app, body(&plan, node, width_ms, &all)).await, 0);
         wait_for(&state, &committed(node), (RANGE_MS / width_ms) as f64).await;
         let late_state = |sequence: u64| State {
             job: "a",
             end_ms: before,
-            bytes: record(kind, &[(before, late_value)]),
+            state_bytes: record(kind, &[(before, late_value)]),
             instance_id: 1,
             sequence,
         };
-        assert_eq!(late_state(1).bytes, late_state(2).bytes);
+        assert_eq!(late_state(1).state_bytes, late_state(2).state_bytes);
         for sequence in [1, 2] {
             assert_eq!(
                 post(&app, body(&plan, node, width_ms, &[late_state(sequence)])).await,
@@ -606,7 +467,7 @@ async fn bytes_that_are_not_the_views_record_are_rejected() {
     let one = State {
         job: "a",
         end_ms: time_ms,
-        bytes: max_state,
+        state_bytes: max_state,
         instance_id: 6,
         sequence: 0,
     };
@@ -628,7 +489,7 @@ async fn bytes_that_are_not_the_views_record_are_rejected() {
         let one = State {
             job: "a",
             end_ms: time_ms,
-            bytes,
+            state_bytes: bytes,
             instance_id,
             sequence: 0,
         };

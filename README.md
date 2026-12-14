@@ -240,7 +240,7 @@ evaluations. For example `{"raw_data_retained": false}` makes the Planner
 build every input at ingestion time.
 
 Collector views: the control plane's `--collector-capabilities caps.json`
-(the collector's `asap_sketches --print-capabilities`) with
+(the collector's `asap-collector --print-capabilities`) with
 `--emit-collector-views cv.json` writes the views the collector builds
 (`--plan plan.json` reads a plan written before instead of planning
 `--workload`). The data plane started with `--collector-views cv.json` does
