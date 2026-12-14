@@ -189,7 +189,7 @@ fn collector_data_plane_on(
 
 /// The default collector's close delay plus the skew allowance (8 s): how
 /// long a record waits for its base before its window is incomplete.
-fn reorder_wait_ms() -> i64 {
+fn close_wait_ms() -> i64 {
     CollectorViewOptions::default().close_wait_ms as i64
 }
 
@@ -687,7 +687,7 @@ async fn a_request_sent_twice_counts_once() {
 }
 
 /// A window is committed when the request carrying its states returns, not
-/// a grace later: a query right after the request answers from it.
+/// after a further wait: a query right after the request answers from it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_window_answers_once_its_request_returns() {
     let (plan, node, width_ms, alpha) = plan();
@@ -1195,7 +1195,7 @@ async fn a_gap_leaves_the_window_unanswered() {
     clock.set(time_ms + 1_000 + 6_000);
     common::barrier(&app, 0).await;
     assert_eq!(metric(&state, &outcome_line(node, "incomplete")), 0.0);
-    clock.set(time_ms + 1_000 + reorder_wait_ms());
+    clock.set(time_ms + 1_000 + close_wait_ms());
     common::barrier(&app, 0).await;
     assert_eq!(metric(&state, &outcome_line(node, "incomplete")), 1.0);
     let newest = common::instant_uri(QUERY, time_ms / 1000);
@@ -1264,7 +1264,7 @@ async fn a_restarted_collector_resynchronizes_with_a_full() {
     let delta = record(alpha, "a", time_ms, parts[2], 2, 1);
     assert_eq!(post(&app, body(&plan, node, width_ms, &[delta])).await, 0);
     assert_eq!(metric(&state, &outcome_line(node, "held")), 1.0);
-    clock.set(time_ms + 1_000 + reorder_wait_ms());
+    clock.set(time_ms + 1_000 + close_wait_ms());
     common::barrier(&app, 0).await;
     assert_eq!(metric(&state, &outcome_line(node, "incomplete")), 1.0);
     let (status, _, _) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
@@ -1387,7 +1387,7 @@ async fn an_incomplete_window_stays_incomplete_after_a_restart() {
         post(&app, body(&plan, node, width_ms, &[after_gap])).await,
         0
     );
-    clock.set(time_ms + 1_000 + reorder_wait_ms());
+    clock.set(time_ms + 1_000 + close_wait_ms());
     common::barrier(&app, 0).await;
     assert_eq!(metric(&state, &outcome_line(node, "incomplete")), 1.0);
     let newest = common::instant_uri(QUERY, time_ms / 1000);

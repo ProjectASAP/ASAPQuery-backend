@@ -19,8 +19,8 @@
 //!    series' state (staged, or, for a committed window still kept, merged
 //!    into it later: [`crate::ingestion::Precompute::merge_late`]). A
 //!    record already applied is a duplicate. A delta that comes before its
-//!    base (a collector exporting concurrently, or retrying) is held in a
-//!    reorder buffer and applied when its base is. Once one has waited the
+//!    base (a collector exporting concurrently, or retrying) is held,
+//!    waiting for its base, and applied when its base is. Once one has waited the
 //!    collector's declared close delay plus the skew allowance with its
 //!    base still missing
 //!    ([`Staging::expire_held`]), its window is marked incomplete
@@ -145,7 +145,7 @@ pub struct CollectorStateIngestReport {
     pub dropped_late: u64,
     /// Held for its base: a delta that came before its state sequence's previous
     /// record (or before its state sequence's full). It is applied when the base
-    /// comes, or its window is marked incomplete once the reorder wait
+    /// comes, or its window is marked incomplete once the base wait
     /// passes ([`CollectorViewOptions::close_wait_ms`]); either is
     /// counted then, in the outcome metric.
     pub held: u64,
@@ -189,7 +189,7 @@ pub mod outcome {
     pub const DROPPED_LATE: &str = "dropped_late";
     /// Held for its base (counted again when applied or not).
     pub const HELD: &str = "held";
-    /// Not applied: its base never came within the reorder wait, or its
+    /// Not applied: its base never came within the base wait, or its
     /// window is incomplete.
     pub const INCOMPLETE: &str = "incomplete";
     /// Staged for a window skipped as past the view's retention.
@@ -669,9 +669,9 @@ pub(crate) struct Staging {
     /// The windows a broken state sequence made incomplete, while kept: their
     /// records are no longer applied.
     incomplete: BTreeSet<(usize, i64)>,
-    /// The records that came before their base, by state sequence and sequence:
-    /// the reorder buffer. Each is applied when its base is, or marks its
-    /// window incomplete once the reorder wait passes
+    /// The records that came before their base, by state sequence and sequence,
+    /// waiting for their base. Each is applied when its base is, or marks its
+    /// window incomplete once the base wait passes
     /// ([`Self::expire_held`]).
     held: BTreeMap<HeldKey, BTreeMap<u64, Held>>,
 }
@@ -914,7 +914,7 @@ impl Staging {
         Some(applies)
     }
 
-    /// Gives up on the records held longer than the reorder wait at `now`
+    /// Gives up on the records held longer than the base wait at `now`
     /// (their base never came): each one's window, if still kept, is marked
     /// incomplete, and every record held for it is dropped, counted
     /// `incomplete` (or `dropped_late` for a window past retention).
@@ -1454,7 +1454,7 @@ mod tests {
             .is_empty());
     }
 
-    /// A held record whose base has not come once the reorder wait (the
+    /// A held record whose base has not come once the base wait (the
     /// collector's declared close delay plus the skew allowance) has passed
     /// marks its window
     /// incomplete, once, and the window's other held records are dropped;
@@ -1529,7 +1529,7 @@ mod tests {
     }
 
     /// A collector-views file's declared close delay, plus the skew
-    /// allowance, is the idle close and the reorder wait.
+    /// allowance, is the idle close and the base wait.
     #[test]
     fn the_idle_close_is_the_files_close_delay_plus_skew() {
         let plan = one_query_plan("sum_over_time(data[1m])", false);
