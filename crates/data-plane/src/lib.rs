@@ -168,7 +168,7 @@ impl DataPlane {
     }
 
     /// Labels OTLP series with the resource attributes `options` promotes
-    /// (`--otlp-promote-resource-attributes`).
+    /// (the collector-views file's `promote_resource_attributes`).
     pub fn with_otlp_label_options(mut self, options: otlp::LabelOptions) -> Self {
         self.otlp_label_options = options;
         self

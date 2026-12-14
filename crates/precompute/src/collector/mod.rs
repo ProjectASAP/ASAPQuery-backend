@@ -39,12 +39,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use asap_collector_contract::exact_state::{exact_kind_byte, unframe_exact_state};
-use asap_collector_contract::CollectorViewsFile;
+use asap_collector_contract::exact_state::{frame_exact_state, unframe_exact_state};
+use asap_collector_contract::view_match::ViewMatchKey;
+use asap_collector_contract::views_file::CollectorViewsFile;
 use asap_executor::arrow::buffer::{Buffer, ScalarBuffer};
 use asap_executor::planner::ir::schema::FieldDataType;
 use asap_executor::planner::ir::{ASAPOp, Operator};
-use asap_executor::planner::plan::materialized_view::ViewStateKey;
 use asap_executor::planner::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_executor::planner::summary_type::ExactKind;
 use asap_executor::summary_kernels::factory::create_planner_accumulator;
@@ -204,7 +204,8 @@ pub mod outcome {
 
 struct CollectorView {
     group: usize,
-    view_state_key: ViewStateKey,
+    /// Its view state key and selection: what its states name it by.
+    match_key: ViewMatchKey,
     /// The metric its `Scan` reads: its rows' `__name__`.
     source_metric: String,
     width_ms: i64,
@@ -217,6 +218,23 @@ struct CollectorView {
     /// window end (`Time`), the series identity, and the labels it keeps
     /// beside it (a grouped query's chain keeps its grouping labels).
     columns: Vec<(usize, ColumnKind)>,
+}
+
+/// `views` (match key, node id), in node order, or an error naming two
+/// views of one match key: their states could not be told apart.
+fn distinct_match_keys(
+    mut views: Vec<(ViewMatchKey, PhysicalASAPNodeId)>,
+) -> anyhow::Result<Vec<(ViewMatchKey, PhysicalASAPNodeId)>> {
+    views.sort_by_key(|&(_, id)| id);
+    for (at, (key, id)) in views.iter().enumerate() {
+        if let Some((_, other)) = views[..at].iter().find(|(earlier, _)| earlier == key) {
+            anyhow::bail!(
+                "collector views {other} and {id} have one view state key and selection \
+                 ({key:?}): their states could not be told apart"
+            );
+        }
+    }
+    Ok(views)
 }
 
 /// How a collector view's state bytes are read into its kernel.
@@ -260,9 +278,9 @@ impl StateDecoder {
 /// staged states into a window's rows.
 pub(crate) struct CollectorViews {
     views: HashMap<PhysicalASAPNodeId, CollectorView>,
-    /// Each collector view's node id, by its view state key: how a state
-    /// finds its view.
-    view_of_key: HashMap<ViewStateKey, PhysicalASAPNodeId>,
+    /// Each collector view's node id, by its match key: how a state finds
+    /// its view (a scan over the few views; no two share a key).
+    view_of_key: Vec<(ViewMatchKey, PhysicalASAPNodeId)>,
     /// Each collector view's group's view.
     view_of_group: HashMap<usize, PhysicalASAPNodeId>,
     /// How far past the wall clock a state's window end may be before the
@@ -327,7 +345,9 @@ impl CollectorViews {
             }
             let decoder = match summary_type {
                 FieldDataType::ExactAggregate(kind, _) => {
-                    if exact_kind_byte(*kind).is_none() {
+                    // A kind the contract has no frame for: a collector
+                    // never sends it.
+                    if frame_exact_state(*kind, &[]).is_none() {
                         return Err(fail(format!("a collector sends no {kind:?} state")));
                     }
                     StateDecoder::ViewLayout {
@@ -374,7 +394,7 @@ impl CollectorViews {
                 id,
                 CollectorView {
                     group,
-                    view_state_key: view.view_state_key().clone(),
+                    match_key: ViewMatchKey::of_view(view),
                     source_metric,
                     width_ms,
                     decoder,
@@ -385,10 +405,12 @@ impl CollectorViews {
             );
         }
         Ok(Self {
-            view_of_key: installed
-                .iter()
-                .map(|(&id, view)| (view.view_state_key.clone(), id))
-                .collect(),
+            view_of_key: distinct_match_keys(
+                installed
+                    .iter()
+                    .map(|(&id, view)| (view.match_key.clone(), id))
+                    .collect(),
+            )?,
             view_of_group: installed
                 .iter()
                 .map(|(&id, view)| (view.group, id))
@@ -413,7 +435,14 @@ impl CollectorViews {
         for states in batch.views {
             // The installed view of the state's key; `None` (counted and
             // logged as one view) when the installed plan has none.
-            let installed = self.view_of_key.get(&states.view_state_key).copied();
+            let installed = self
+                .view_of_key
+                .iter()
+                .find(|(key, _)| {
+                    key.view_state_key == states.view_state_key
+                        && key.selection == states.view_selection
+                })
+                .map(|&(_, id)| id);
             let collector_instance_id = states.collector_instance_id;
             let mut reject = |reason: &'static str, count: u64, detail: &dyn Fn() -> String| {
                 if count == 0 {
@@ -430,8 +459,11 @@ impl CollectorViews {
                 reject(reject::UNKNOWN_VIEW, count(&states.series), &|| {
                     format!(
                         "no collector view of the installed plan has view state key {:?} \
-                         (sent as node {} of plan {})",
-                        states.view_state_key, states.node_id, states.plan_id
+                         and selection {:?} (sent as node {} of plan {})",
+                        states.view_state_key,
+                        states.view_selection,
+                        states.node_id,
+                        states.plan_id
                     )
                 });
                 continue;
@@ -707,6 +739,30 @@ pub(crate) mod tests {
         assert_eq!(charge(collected), charge(computed));
     }
 
+    /// Two collector views of one view state key and selection are refused
+    /// (their states could not be told apart); one key with two selections
+    /// (two label matchers) is two views.
+    #[test]
+    fn two_views_of_one_match_key_are_refused() {
+        const KEY: &str = r#"{"definition_id":"4a89","window":{"tumbling":{"width_ms":5000}},"logical_properties":{"parameters":{"DDSketch":{"alpha":0.05}}}}"#;
+        let selection = |job: &str| {
+            format!(
+                r#"[{{"columns":[{{"column":{{"source":{{"TimeSeries":{{"metric":"data"}}}},"scan_ordinal":0,"column":"job"}},"constraint":{{"in":[{{"Utf8":"{job}"}}]}}}}]}}]"#
+            )
+        };
+        let key = |job: &str| ViewMatchKey::from_metadata_texts(KEY, &selection(job)).unwrap();
+        let distinct = distinct_match_keys(vec![(key("b"), 7), (key("a"), 1)]).unwrap();
+        assert_eq!(
+            distinct.iter().map(|&(_, id)| id).collect::<Vec<_>>(),
+            [1, 7]
+        );
+        let error = distinct_match_keys(vec![(key("a"), 1), (key("a"), 7)]).unwrap_err();
+        assert!(
+            error.to_string().contains("collector views 1 and 7"),
+            "{error}"
+        );
+    }
+
     /// A collector-views file's declared close delay, plus the skew
     /// allowance, is the idle close and the base wait.
     #[test]
@@ -717,6 +773,7 @@ pub(crate) mod tests {
             plan_id: plan.dag.plan_id(),
             backend_reads_raw: BTreeMap::new(),
             window_close_delay_ms: 3_000,
+            promote_resource_attributes: Vec::new(),
             dag: plan.dag.clone(),
         };
         let options = CollectorViewOptions::from(&file);
@@ -742,6 +799,7 @@ pub(crate) mod tests {
                     ("other".to_string(), false),
                 ]),
                 window_close_delay_ms: 3_000,
+                promote_resource_attributes: Vec::new(),
                 dag: {
                     let mut dag = plan.dag.clone();
                     dag.roots = vec![chain];

@@ -6,6 +6,8 @@
 
 pub use asap_types::plan::materialized_view::ViewStateKey;
 
+use asap_types::ir::properties::selection::SelectionBox;
+
 use crate::PhysicalASAPNodeId;
 
 /// The collector states of one request: what an ingest adapter hands the
@@ -31,9 +33,12 @@ pub struct CollectorViewStates<Series> {
     pub plan_id: String,
     /// The view's node in that plan; for logs only (node ids change with the plan).
     pub node_id: PhysicalASAPNodeId,
-    /// The view's `MaterializedView::view_state_key()`, as the collector
-    /// read it from its copy of the plan: what finds the installed view.
+    /// The view's `MaterializedView::view_state_key()` and its coverage's
+    /// selection, as the collector read them from its copy of the plan:
+    /// together, what finds the installed view (two views of one key and
+    /// different label matchers differ by their selections).
     pub view_state_key: ViewStateKey,
+    pub view_selection: Vec<SelectionBox>,
     /// The collector instance that sent the states (`asap.collector_instance_id`):
     /// a restarted collector has a new instance id, and new state sequences (§8).
     pub collector_instance_id: u64,
