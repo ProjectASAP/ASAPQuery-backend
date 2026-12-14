@@ -16,6 +16,8 @@
 mod common;
 mod exact;
 
+use common::collector_states::{body, metric, post, text, wait_for, State};
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,27 +25,20 @@ use std::time::Duration;
 
 use asap_planner::InstallablePlan;
 use asap_sketchlib::DdSketch;
-use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::StatusCode;
 use axum::Router;
 use control_plane::collector_views::{capabilities_from_json, collector_sub_dag};
 use control_plane::plan_workload;
 use data_plane::engine::EngineOptions;
 use data_plane::{router, DataPlane};
-use http_body_util::BodyExt;
-use otlp::proto::collector::metrics::v1::{
-    ExportMetricsServiceRequest, ExportMetricsServiceResponse,
-};
-use otlp::proto::common::v1::{any_value, AnyValue, KeyValue};
-use otlp::proto::metrics::v1::{
-    metric::Data, Metric, ResourceMetrics, ScopeMetrics, Summary, SummaryDataPoint,
-};
+use otlp::proto::collector::metrics::v1::ExportMetricsServiceRequest;
+use otlp::proto::common::v1::{any_value, AnyValue};
+use otlp::proto::metrics::v1::Metric;
 use precompute::collector::CollectorViewOptions;
 use precompute::engine::PrecomputeMode;
 use precompute::ingestion::{IngestionOptions, RawMetrics};
 use prometheus_remote_write::{Label, Sample, TimeSeries};
 use serde_json::Value;
-use tower::ServiceExt;
 
 const QUERY: &str = "quantile_over_time(0.99, data[5m])";
 const JOBS: [&str; 2] = ["a", "b"];
@@ -246,146 +241,6 @@ fn sketch_state(alpha: f64, samples: &[(i64, f64)]) -> Vec<u8> {
     sketch.to_asapv1().unwrap()
 }
 
-fn text(key: &str, value: &str) -> KeyValue {
-    KeyValue {
-        key: key.into(),
-        value: Some(AnyValue {
-            value: Some(any_value::Value::StringValue(value.into())),
-        }),
-    }
-}
-
-/// One state: `job`'s state `asapv1` of the window ending at `end_ms`,
-/// record `sequence` of its state sequence from collector instance `instance_id`: a
-/// full when 0, else a delta on the record before.
-struct State {
-    job: &'static str,
-    end_ms: i64,
-    asapv1: Vec<u8>,
-    instance_id: u64,
-    sequence: u64,
-}
-
-/// The OTLP body of `states` of view `node` of `plan`, with the view
-/// identity as the collector reads it from its copy of the plan.
-fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) -> Vec<u8> {
-    let view = plan
-        .materialized_views()
-        .unwrap()
-        .into_iter()
-        .find(|view| view.node_id == node)
-        .unwrap();
-    let key = serde_json::to_value(view.view_state_key()).unwrap();
-    // One metric per collector instance: the instance id is metric metadata.
-    let mut instance_ids: Vec<u64> = Vec::new();
-    for state in states {
-        if !instance_ids.contains(&state.instance_id) {
-            instance_ids.push(state.instance_id);
-        }
-    }
-    let metrics = instance_ids
-        .into_iter()
-        .map(|instance_id| {
-            let metadata = vec![
-                text("asap.plan_id", view.plan_id()),
-                KeyValue {
-                    key: "asap.node_id".into(),
-                    value: Some(AnyValue {
-                        value: Some(any_value::Value::IntValue(node as i64)),
-                    }),
-                },
-                text("asap.view_state_key", &key.to_string()),
-                text("asap.collector_instance_id", &instance_id.to_string()),
-            ];
-            let data_points = states
-                .iter()
-                .filter(|state| state.instance_id == instance_id)
-                .map(|state| SummaryDataPoint {
-                    attributes: [
-                        text("job", state.job),
-                        KeyValue {
-                            key: "asap.state".into(),
-                            value: Some(AnyValue {
-                                value: Some(any_value::Value::BytesValue(
-                                    asap_collector_contract::StateSequence {
-                                        collector_instance_id: state.instance_id,
-                                        sequence: state.sequence,
-                                    }
-                                    .frame(&state.asapv1),
-                                )),
-                            }),
-                        },
-                    ]
-                    .into_iter()
-                    .collect(),
-                    start_time_unix_nano: ((state.end_ms - width_ms) * 1_000_000) as u64,
-                    time_unix_nano: (state.end_ms * 1_000_000) as u64,
-                    count: 1,
-                    ..Default::default()
-                })
-                .collect();
-            Metric {
-                name: format!("data.asap_view.{node}"),
-                metadata,
-                data: Some(Data::Summary(Summary { data_points })),
-                ..Default::default()
-            }
-        })
-        .collect();
-    let request = ExportMetricsServiceRequest {
-        resource_metrics: vec![ResourceMetrics {
-            scope_metrics: vec![ScopeMetrics {
-                metrics,
-                ..Default::default()
-            }],
-            ..Default::default()
-        }],
-    };
-    prost::Message::encode_to_vec(&request)
-}
-
-/// Posts an OTLP body; returns the reply's rejected points.
-async fn post(app: &Router, body: Vec<u8>) -> i64 {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::post("/v1/metrics")
-                .header(header::CONTENT_TYPE, "application/x-protobuf")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let reply: ExportMetricsServiceResponse = prost::Message::decode(&bytes[..]).unwrap();
-    reply.partial_success.map_or(0, |p| p.rejected_data_points)
-}
-
-/// The value of `/metrics` line `line` (exactly that series), 0 if absent.
-fn metric(state: &DataPlane, line: &str) -> f64 {
-    state
-        .engine
-        .render_metrics()
-        .lines()
-        .find_map(|l| l.strip_prefix(line)?.strip_prefix(' ')?.parse().ok())
-        .unwrap_or(0.0)
-}
-
-/// Waits until `/metrics` line `line` reaches `at_least`.
-async fn wait_for(state: &DataPlane, line: &str, at_least: f64) {
-    for _ in 0..200 {
-        if metric(state, line) >= at_least {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!(
-        "{line} stayed below {at_least}:\n{}",
-        state.engine.render_metrics()
-    );
-}
-
 /// Each job's state per window of `(time_ms − 5 m, time_ms]`.
 fn states(alpha: f64, width_ms: i64, time_ms: i64) -> Vec<State> {
     let mut states = Vec::new();
@@ -395,7 +250,7 @@ fn states(alpha: f64, width_ms: i64, time_ms: i64) -> Vec<State> {
             states.push(State {
                 job,
                 end_ms,
-                asapv1: sketch_state(alpha, &samples(job, end_ms - width_ms, end_ms)),
+                state_bytes: sketch_state(alpha, &samples(job, end_ms - width_ms, end_ms)),
                 instance_id: 1,
                 sequence: 0,
             });
@@ -571,32 +426,32 @@ async fn partials_merge_repeats_are_duplicates_late_states_drop() {
         .unwrap();
     let whole = samples("a", time_ms - width_ms, time_ms);
     let (first, second) = whole.split_at(whole.len() / 2);
-    all[newest].asapv1 = sketch_state(alpha, first);
+    all[newest].state_bytes = sketch_state(alpha, first);
     let second = State {
         job: "a",
         end_ms: time_ms,
-        asapv1: sketch_state(alpha, second),
+        state_bytes: sketch_state(alpha, second),
         instance_id: 2,
         sequence: 0,
     };
     let first_again = State {
         job: "a",
         end_ms: time_ms,
-        asapv1: all[newest].asapv1.clone(),
+        state_bytes: all[newest].state_bytes.clone(),
         instance_id: 1,
         sequence: 0,
     };
     all.push(State {
         job: "a",
         end_ms: time_ms,
-        asapv1: all[newest].asapv1.clone(),
+        state_bytes: all[newest].state_bytes.clone(),
         instance_id: 1,
         sequence: 0,
     });
     let second_again = State {
         job: "a",
         end_ms: time_ms,
-        asapv1: second.asapv1.clone(),
+        state_bytes: second.state_bytes.clone(),
         instance_id: 2,
         sequence: 0,
     };
@@ -624,7 +479,7 @@ async fn partials_merge_repeats_are_duplicates_late_states_drop() {
     let past_retention = State {
         job: "b",
         end_ms: time_ms - 3_600_000,
-        asapv1: sketch_state(alpha, &[(time_ms, 1.0)]),
+        state_bytes: sketch_state(alpha, &[(time_ms, 1.0)]),
         instance_id: 1,
         sequence: 0,
     };
@@ -755,12 +610,12 @@ async fn a_late_state_merges_into_its_emitted_window() {
         .unwrap();
     let whole = samples("a", time_ms - width_ms, time_ms);
     let (on_time, late) = whole.split_at(whole.len() * 2 / 3);
-    emitted[newest].asapv1 = sketch_state(alpha, on_time);
+    emitted[newest].state_bytes = sketch_state(alpha, on_time);
     assert_eq!(post(&app, body(&plan, node, width_ms, &emitted)).await, 0);
     let late_state = || State {
         job: "a",
         end_ms: time_ms,
-        asapv1: sketch_state(alpha, late),
+        state_bytes: sketch_state(alpha, late),
         instance_id: 1,
         sequence: 1,
     };
@@ -853,10 +708,10 @@ async fn bad_states_are_rejected_and_a_window_without_states_is_counted() {
     let (plan, node, width_ms, alpha) = plan();
     let time_ms = query_time_ms();
     let (app, state) = collector_data_plane(&plan, node);
-    let one = |end_ms: i64, asapv1: Vec<u8>| State {
+    let one = |end_ms: i64, state_bytes: Vec<u8>| State {
         job: "a",
         end_ms,
-        asapv1,
+        state_bytes,
         instance_id: 1,
         sequence: 0,
     };
@@ -1063,7 +918,7 @@ fn record(
     State {
         job,
         end_ms,
-        asapv1: sketch_state(alpha, samples),
+        state_bytes: sketch_state(alpha, samples),
         instance_id,
         sequence,
     }
@@ -1102,7 +957,7 @@ async fn late_states_with_equal_bytes_both_merge() {
         .position(|s| s.job == "a" && s.end_ms == time_ms)
         .unwrap();
     let with_late: Vec<(i64, f64)> = whole.iter().chain(&late).chain(&late).copied().collect();
-    all[newest].asapv1 = sketch_state(alpha, &with_late);
+    all[newest].state_bytes = sketch_state(alpha, &with_late);
     assert_eq!(post(&one_app, body(&plan, node, width_ms, &all)).await, 0);
     let (status, _, expected) =
         common::get(&one_app, &common::instant_uri(QUERY, time_ms / 1000)).await;
@@ -1203,9 +1058,9 @@ async fn a_gap_leaves_the_window_unanswered() {
     let newest = common::instant_uri(QUERY, time_ms / 1000);
     let (status, _, body_text) = common::get(&app, &newest).await;
     assert_ne!(status, StatusCode::OK, "{body_text}");
-    let other_epoch = record(alpha, "a", time_ms, &late, 2, 0);
+    let other_instance = record(alpha, "a", time_ms, &late, 2, 0);
     assert_eq!(
-        post(&app, body(&plan, node, width_ms, &[other_epoch])).await,
+        post(&app, body(&plan, node, width_ms, &[other_instance])).await,
         0
     );
     assert_eq!(metric(&state, &outcome_line(node, "incomplete")), 2.0);
@@ -1526,13 +1381,7 @@ async fn two_views_differing_only_by_a_label_matcher_keep_their_own_states() {
         let own: Vec<State> = all
             .iter()
             .filter(|state| state.job == *job)
-            .map(|state| State {
-                job: state.job,
-                end_ms: state.end_ms,
-                asapv1: state.asapv1.clone(),
-                instance_id: state.instance_id,
-                sequence: state.sequence,
-            })
+            .cloned()
             .collect();
         assert_eq!(post(&app, body(&plan, *node, width_ms, &own)).await, 0);
     }

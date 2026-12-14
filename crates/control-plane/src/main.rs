@@ -26,7 +26,7 @@ struct Args {
         ]
     )]
     plan: Option<PathBuf>,
-    /// What the collector runs (`asap_sketches --print-capabilities`):
+    /// What the collector runs (`asap-collector --print-capabilities`):
     /// the views it can build in place of the data plane.
     #[arg(long, requires = "emit_collector_views")]
     collector_capabilities: Option<PathBuf>,

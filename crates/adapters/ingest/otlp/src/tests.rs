@@ -1175,11 +1175,10 @@ fn a_bad_view_identity_refuses_the_request() {
     );
     let misnamed = view_metric("data", 2, view_metadata(1, VIEW_KEY), point());
     assert!(refused(misnamed).contains("asap_view.1"));
-    let mut no_epoch = view_metadata(1, VIEW_KEY);
-    no_epoch.pop();
-    assert!(
-        refused(view_metric("data", 1, no_epoch, point())).contains("asap.collector_instance_id")
-    );
+    let mut no_instance_id = view_metadata(1, VIEW_KEY);
+    no_instance_id.pop();
+    assert!(refused(view_metric("data", 1, no_instance_id, point()))
+        .contains("asap.collector_instance_id"));
 }
 
 /// A state point's sequence frame: a delta carries its sequence and base,
