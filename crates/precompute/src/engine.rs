@@ -1317,7 +1317,7 @@ fn serve_ingest(
             }
             collector_committed.push(committed);
         }
-        // Records held past the reorder wait without their base: their
+        // Records held past the base wait without their base: their
         // windows are incomplete.
         collector_incomplete.extend(staging.expire_held(
             &ingestion,
