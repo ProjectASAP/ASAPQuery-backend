@@ -1475,6 +1475,42 @@ mod tests {
         );
     }
 
+    /// With collector views, the metrics read raw are those the
+    /// collector-views file says the backend reads raw, not recomputed
+    /// from the plan: `data`, read only by the collector's chain, is read
+    /// raw when the file says so, and not when it does not.
+    #[test]
+    fn the_metrics_read_raw_are_the_files() {
+        let plan = one_query_plan("sum_over_time(data[1m])", false);
+        let views = plan.materialized_views().unwrap();
+        let chain = views[0].node_id;
+        for read_raw in [true, false] {
+            let file = common::CollectorViewsFile {
+                planner_wire_version: 16,
+                plan_id: plan.dag.plan_id(),
+                backend_reads_raw: BTreeMap::from([
+                    ("data".to_string(), read_raw),
+                    ("other".to_string(), false),
+                ]),
+                window_close_delay_ms: 3_000,
+                outputs: vec![chain],
+                dag: plan.dag.clone(),
+            };
+            let options = CollectorViewOptions::from(&file);
+            let (ingestion, _) = Ingestion::new(
+                &plan.dag,
+                &views,
+                plan.ingestion_refresh_groups().unwrap(),
+                IngestionOptions::default(),
+                asap_executor::runtime::Limits { max_bytes: 1 << 30 },
+                &options,
+            )
+            .unwrap();
+            assert_eq!(ingestion.late_raw_data().reads("data"), read_raw);
+            assert!(!ingestion.late_raw_data().reads("other"));
+        }
+    }
+
     /// An exact collector view (`sum_over_time`'s `Sum` chain) is
     /// installed; its states are decoded from the executor's view layout
     /// (sum, compensation, seen as little-endian words), merge by addition,
@@ -1500,16 +1536,34 @@ mod tests {
         .unwrap();
         let collector = CollectorViews::new(&plan.dag, &ingestion, &precompute, 0).unwrap();
         let view = &collector.views[&chain];
-        let sum = |value: f64| -> Vec<u8> {
+        let record = |value: f64| -> Vec<u8> {
             [value.to_bits(), 0, 1]
                 .iter()
                 .flat_map(|w: &u64| w.to_le_bytes())
                 .collect()
         };
+        // The wire form: format version 1, kind 0 (`Sum`), the record.
+        let framed = |version: u8, kind: u8, record: &[u8]| -> Vec<u8> {
+            [&[version, kind][..], record].concat()
+        };
+        let sum = |value: f64| framed(1, 0, &record(value));
         let first = view.decoder.decode(&sum(7.5)).expect("a Sum record");
         let second = view.decoder.decode(&sum(2.5)).expect("a Sum record");
-        assert!(view.decoder.decode(&sum(1.0)[..16]).is_none());
+        assert!(view.decoder.decode(&sum(1.0)[..18]).is_none());
         assert!(view.decoder.decode(&[1, 2, 3]).is_none());
+        assert!(view.decoder.decode(&record(1.0)).is_none(), "no header");
+        assert!(
+            view.decoder.decode(&framed(2, 0, &record(1.0))).is_none(),
+            "version 2"
+        );
+        for kind in [1, 2, 3, 4] {
+            assert!(
+                view.decoder
+                    .decode(&framed(1, kind, &record(1.0)))
+                    .is_none(),
+                "kind {kind}"
+            );
+        }
         let merged: Arc<dyn AggregateCore> = Arc::from(first.merge_with(&*second).unwrap());
         let staged = vec![Staged {
             series: intern_pairs(&[("__name__", "data"), ("job", "exact-unit")]),
@@ -1525,7 +1579,10 @@ mod tests {
         };
         let batch = ran.remove(0).1.remove(0);
         let states = batch.state_column(view.state_column).unwrap();
-        assert_eq!(states.view_bytes(0).unwrap().as_ref(), sum(10.0).as_slice());
+        assert_eq!(
+            states.view_bytes(0).unwrap().as_ref(),
+            record(10.0).as_slice()
+        );
     }
 
     /// A grouped query's chain keeps the grouping labels beside the series
