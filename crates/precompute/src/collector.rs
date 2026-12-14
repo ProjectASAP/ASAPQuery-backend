@@ -104,22 +104,20 @@ impl TryFrom<&common::CollectorViewsFile> for CollectorViewOptions {
     /// The collector views a collector-views file lists, of its plan;
     /// windows close on the clock after the collector's declared close
     /// delay plus the skew allowance, and a record is held for its base
-    /// as long. Errs for a file without `window_close_delay_ms` (the
-    /// collector reads such a file; the control plane always writes it).
+    /// as long.
     fn try_from(file: &common::CollectorViewsFile) -> anyhow::Result<Self> {
-        let window_close_delay_ms = file.window_close_delay_ms.ok_or_else(|| {
-            anyhow::anyhow!("the collector-views file has no window_close_delay_ms")
-        })?;
         Ok(Self {
             plan_id: Some(file.plan_id.clone()),
-            views: file.outputs.iter().copied().collect(),
+            views: file.dag.roots.iter().copied().collect(),
             backend_reads_raw: file
                 .backend_reads_raw
                 .iter()
                 .filter(|(_, read_raw)| **read_raw)
                 .map(|(metric, _)| metric.clone())
                 .collect(),
-            close_wait_ms: window_close_delay_ms.saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
+            close_wait_ms: file
+                .window_close_delay_ms
+                .saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
         })
     }
 }
@@ -1545,11 +1543,10 @@ mod tests {
     fn the_idle_close_is_the_files_close_delay_plus_skew() {
         let plan = one_query_plan("sum_over_time(data[1m])", false);
         let file = common::CollectorViewsFile {
-            planner_wire_version: 16,
+            installable_plan_wire_version: 16,
             plan_id: plan.dag.plan_id(),
             backend_reads_raw: BTreeMap::new(),
-            window_close_delay_ms: Some(3_000),
-            outputs: Vec::new(),
+            window_close_delay_ms: 3_000,
             dag: plan.dag.clone(),
         };
         let options = CollectorViewOptions::try_from(&file).unwrap();
@@ -1568,15 +1565,18 @@ mod tests {
         let chain = views[0].node_id;
         for read_raw in [true, false] {
             let file = common::CollectorViewsFile {
-                planner_wire_version: 16,
+                installable_plan_wire_version: 16,
                 plan_id: plan.dag.plan_id(),
                 backend_reads_raw: BTreeMap::from([
                     ("data".to_string(), read_raw),
                     ("other".to_string(), false),
                 ]),
-                window_close_delay_ms: Some(3_000),
-                outputs: vec![chain],
-                dag: plan.dag.clone(),
+                window_close_delay_ms: 3_000,
+                dag: {
+                    let mut dag = plan.dag.clone();
+                    dag.roots = vec![chain];
+                    dag
+                },
             };
             let options = CollectorViewOptions::try_from(&file).unwrap();
             let (ingestion, _) = Ingestion::new(

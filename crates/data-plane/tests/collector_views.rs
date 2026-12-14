@@ -879,7 +879,7 @@ async fn the_collector_views_file_makes_the_chain_a_collector_view() {
     let (file, _) = collector_sub_dag(&plan, &capabilities).unwrap();
     let file: ::common::CollectorViewsFile =
         serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
-    assert_eq!(file.outputs, [node]);
+    assert_eq!(file.dag.roots, [node]);
     let collector = CollectorViewOptions::try_from(&file).unwrap();
     let time_ms = query_time_ms();
     let expected = built_here(&plan, time_ms).await;
@@ -1185,7 +1185,7 @@ async fn windows_of_a_stopped_collector_close_after_the_declared_delay() {
     let (file, _) = collector_sub_dag(&plan, &capabilities).unwrap();
     let file: ::common::CollectorViewsFile =
         serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
-    assert_eq!(file.window_close_delay_ms, Some(1_000));
+    assert_eq!(file.window_close_delay_ms, 1_000);
 
     let stopped_at = query_time_ms() - 30_000;
     let at = stopped_at + 30_000;
