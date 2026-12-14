@@ -1409,3 +1409,149 @@ async fn an_incomplete_window_stays_incomplete_after_a_restart() {
     assert_ne!(status, StatusCode::OK, "still incomplete: {body_text}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The plan of `quantile_over_time(0.99, data{job="<job>"}[5m])` for both
+/// [`JOBS`]: two DDSketch chains that differ only by the label matcher
+/// pushed into their `Scan`, so equal view state keys. Returns the plan,
+/// each job's query and chain node, the width and α.
+fn plan_of_two_matchers() -> (
+    InstallablePlan,
+    [(&'static str, String, usize); 2],
+    i64,
+    f64,
+) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/workloads/sketch-plan-quantile-single.json");
+    let mut workload: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let query = |job: &str| format!("quantile_over_time(0.99, data{{job=\"{job}\"}}[5m])");
+    let entry = workload["query_workload"]["repeating_queries"][0].clone();
+    workload["query_workload"]["repeating_queries"] = JOBS
+        .iter()
+        .map(|job| {
+            let mut entry = entry.clone();
+            entry["query"] = query(job).into();
+            entry
+        })
+        .collect();
+    let workload = serde_json::from_value(workload).unwrap();
+    let plan = plan_workload(&workload, &common::inputs_without_levels(false))
+        .unwrap()
+        .0;
+    let chains: Vec<Value> = plan
+        .dag
+        .nodes
+        .iter()
+        .map(|node| serde_json::to_value(node).unwrap())
+        .filter(|node| !node["payload"]["ASAP"]["SummaryTumblingWindowChain"].is_null())
+        .collect();
+    assert_eq!(chains.len(), 2);
+    let chain_of = |job: &str| {
+        let selected = serde_json::json!({"in": [{"Utf8": job}]});
+        chains
+            .iter()
+            .find(|chain| {
+                chain["view_coverage"]["selection"][0]["columns"][0]["constraint"] == selected
+            })
+            .unwrap_or_else(|| panic!("no chain selects job {job}"))
+    };
+    let payload = &chain_of("a")["payload"]["ASAP"]["SummaryTumblingWindowChain"];
+    let width_ms = payload["tumbling_window_width_ms"].as_i64().unwrap();
+    let alpha = chain_of("a")["parameters"]["DDSketch"]["alpha"]
+        .as_f64()
+        .unwrap();
+    let views = JOBS.map(|job| {
+        (
+            job,
+            query(job),
+            chain_of(job)["id"].as_u64().unwrap() as usize,
+        )
+    });
+    let keys: Vec<_> = plan
+        .materialized_views()
+        .unwrap()
+        .into_iter()
+        .filter(|view| views.iter().any(|(_, _, node)| *node == view.node_id))
+        .map(|view| view.view_state_key().clone())
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1], "the two chains share a view state key");
+    (plan, views, width_ms, alpha)
+}
+
+/// Two collector views that differ only by a label matcher (equal view
+/// state keys, different selections): each one's states go to that view,
+/// and each query answers as the data plane building both views from the
+/// samples does.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_views_differing_only_by_a_label_matcher_keep_their_own_states() {
+    let (plan, views, width_ms, alpha) = plan_of_two_matchers();
+    let time_ms = query_time_ms();
+
+    let (built, _built_state) = data_plane(&plan, no_forward(time_ms - RANGE_MS));
+    let timeseries = JOBS
+        .iter()
+        .map(|job| TimeSeries {
+            labels: vec![
+                Label {
+                    name: "__name__".into(),
+                    value: "data".into(),
+                },
+                Label {
+                    name: "job".into(),
+                    value: (*job).into(),
+                },
+            ],
+            samples: samples(job, time_ms - RANGE_MS, time_ms)
+                .into_iter()
+                .map(|(timestamp, value)| Sample { timestamp, value })
+                .collect(),
+        })
+        .collect();
+    common::remote_write(&built, timeseries).await;
+    common::barrier(&built, time_ms).await;
+
+    let options = EngineOptions {
+        precompute_mode: PrecomputeMode::Push,
+        collector: CollectorViewOptions {
+            plan_id: Some(plan.dag.plan_id()),
+            views: views.iter().map(|(_, _, node)| *node).collect(),
+            ..CollectorViewOptions::default()
+        },
+        ..no_forward(0)
+    };
+    let (app, state) = data_plane(&plan, options);
+    let all = states(alpha, width_ms, time_ms);
+    for (job, _, node) in &views {
+        let own: Vec<State> = all
+            .iter()
+            .filter(|state| state.job == *job)
+            .map(|state| State {
+                job: state.job,
+                end_ms: state.end_ms,
+                asapv1: state.asapv1.clone(),
+                instance_id: state.instance_id,
+                sequence: state.sequence,
+            })
+            .collect();
+        assert_eq!(post(&app, body(&plan, *node, width_ms, &own)).await, 0);
+    }
+    let windows = (RANGE_MS / width_ms) as f64;
+    for (_, _, node) in &views {
+        let committed = format!(
+            "asap_collector_view_windows_total{{node_id=\"{node}\",outcome=\"committed\"}}"
+        );
+        wait_for(&state, &committed, windows).await;
+    }
+    for (job, query, _) in &views {
+        let uri = common::instant_uri(query, time_ms / 1000);
+        let (status, _, expected) = common::get(&built, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{expected}");
+        let result = expected["data"]["result"].as_array().unwrap();
+        assert_eq!(result.len(), 1, "{expected}");
+        assert_eq!(result[0]["metric"]["job"], *job);
+        let (status, _, answer) = common::get(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK, "job {job}: {answer}");
+        assert_eq!(answer, expected, "job {job}");
+    }
+}
