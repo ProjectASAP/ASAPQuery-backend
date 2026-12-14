@@ -1193,6 +1193,56 @@ fn a_state_point_without_a_view_is_rejected_alone() {
     assert!(decoded.rejection_message().unwrap().contains("asap.state"));
 }
 
+/// A sender still on the state attribute's name before `asap.state`
+/// (`sketch.envelope`): its points are rejected and counted as stray
+/// states, not ingested as raw series with the bytes as a label.
+#[test]
+fn a_legacy_sketch_envelope_point_is_rejected_as_a_stray_state() {
+    let point = SummaryDataPoint {
+        attributes: vec![
+            text("region", "a"),
+            attribute(
+                "sketch.envelope",
+                any_value::Value::BytesValue(vec![0xA1, 0, 0, 1]),
+            ),
+        ],
+        time_unix_nano: WINDOW_END_MS * 1_000_000,
+        count: 1,
+        ..Default::default()
+    };
+    let legacy = metric(
+        "data",
+        Data::Summary(Summary {
+            data_points: vec![point],
+        }),
+    );
+    let decoded = decoded(&encode(&request(vec![legacy]))).unwrap();
+    assert!(decoded.samples.is_empty());
+    assert_eq!(decoded.rejected_points, 1);
+    assert_eq!(decoded.state_points_without_view, 1);
+}
+
+/// A point attribute whose label name escapes to `__name__` does not give
+/// the series a second `__name__`: the metric's name wins.
+#[test]
+fn the_metric_name_wins_over_an_attribute_named_name() {
+    let body = encode(&request_with(
+        vec![],
+        vec![gauge(
+            "data",
+            vec![number_point(
+                vec![text("__name__", "evil"), text("region", "a")],
+                NANOS,
+                number_data_point::Value::AsDouble(1.0),
+            )],
+        )],
+    ));
+    assert_eq!(
+        decode(&body)[0].labels,
+        labels(&[("__name__", "data"), ("region", "a")])
+    );
+}
+
 /// The label set each OTLP point gets, over the shared contract crate's
 /// golden table, which the collector's test reads too: the raw path's
 /// decoding around the shared rules keeps them.
