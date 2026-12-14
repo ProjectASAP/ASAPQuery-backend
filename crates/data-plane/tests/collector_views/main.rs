@@ -190,7 +190,7 @@ fn collector_data_plane_on(
 /// The default collector's close delay plus the skew allowance (8 s): how
 /// long a record waits for its base before its window is incomplete.
 fn reorder_wait_ms() -> i64 {
-    CollectorViewOptions::default().reorder_wait_ms as i64
+    CollectorViewOptions::default().close_wait_ms as i64
 }
 
 /// One second's samples of each job in `(from_ms, to_ms]`.

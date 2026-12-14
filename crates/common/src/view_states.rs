@@ -16,12 +16,6 @@ pub struct ViewStateBatch {
     pub views: Vec<CollectorViewStates>,
 }
 
-impl ViewStateBatch {
-    pub fn is_empty(&self) -> bool {
-        self.views.is_empty()
-    }
-}
-
 /// One collector view's states (Schema tier): the view identity its
 /// metric's metadata carries.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,11 +48,11 @@ pub struct CollectorSeriesStates {
 pub struct ViewStateRecord {
     pub window_start_ms: i64,
     pub window_end_ms: i64,
-    /// `asap_sketchlib`'s ASAPv1 bytes: for a full, the lineage's state so
-    /// far; for a delta, the state of the samples since its base.
-    pub asapv1: Vec<u8>,
-    /// Samples folded into the state, as the collector counted them.
-    pub sample_count: u64,
+    /// The view's state encoding: ASAPv1 for a sketch, `[version][kind]`
+    /// then the executor's one-record view layout for an exact accumulator.
+    /// For a full, the lineage's state so far; for a delta, the state of
+    /// the samples since its base.
+    pub state_bytes: Vec<u8>,
     /// Its place in its lineage: 0 for a full.
     pub sequence: u64,
     /// Full or delta, with a delta's base.
@@ -83,11 +77,11 @@ pub mod view_identity {
     pub const VIEW_STATE_KEY: &str = "asap.view_state_key";
     /// A collector view's metric is `<source metric>.asap_view.<node_id>`.
     pub const NAME_INFIX: &str = ".asap_view.";
-    /// The data point attribute holding a state's ASAPv1 bytes.
+    /// The data point attribute holding a state's lineage frame and bytes.
     pub const ENVELOPE_ATTRIBUTE: &str = "sketch.envelope";
     /// Metric metadata: the sending collector instance, decimal text. The
     /// rest of a record's lineage is in the lineage frame in front of its
-    /// ASAPv1 bytes ([`super::unframe_lineage`]).
+    /// state bytes ([`super::unframe_lineage`]).
     pub const PRODUCER_EPOCH: &str = "asap.producer_epoch";
 }
 
@@ -98,15 +92,15 @@ pub const LINEAGE_FRAME_V1: u8 = 0xA1;
 /// The frame's flags bit of a delta; the other bits are 0.
 const LINEAGE_FRAME_DELTA: u8 = 0x01;
 
-/// A record's sequence, kind and ASAPv1 bytes from its `sketch.envelope`
+/// A record's sequence, kind and state bytes from its `sketch.envelope`
 /// bytes, the collector's lineage frame (§8):
 ///
 /// ```text
 /// [ 0xA1 | flags:u8 (bit 0: delta) | sequence:uleb128
-///        | base_sequence:uleb128 (deltas only) | ASAPv1 bytes ]
+///        | base_sequence:uleb128 (deltas only) | state bytes ]
 /// ```
 ///
-/// A full is `A1 00 00` and its ASAPv1 bytes. Errs, saying why, for bytes
+/// A full is `A1 00 00` and its state bytes. Errs, saying why, for bytes
 /// that are no version 1 frame (a bare ASAPv1 state from a collector
 /// without lineage frames, or another frame version), with unknown flags,
 /// a truncated or overflowing varint, or a kind that disagrees with its
@@ -147,11 +141,11 @@ pub fn unframe_lineage(bytes: &[u8]) -> Result<(u64, StateKind, &[u8]), String> 
     Ok((sequence, StateKind::Delta { base_sequence }, rest))
 }
 
-/// `asapv1` behind the lineage frame of record `sequence` (a full when 0,
+/// `state_bytes` behind the lineage frame of record `sequence` (a full when 0,
 /// else a delta on `sequence - 1`), as the collector sends it: the inverse
 /// of [`unframe_lineage`], for tests and tools.
-pub fn frame_lineage(sequence: u64, asapv1: &[u8]) -> Vec<u8> {
-    let mut framed = Vec::with_capacity(asapv1.len() + 22);
+pub fn frame_lineage(sequence: u64, state_bytes: &[u8]) -> Vec<u8> {
+    let mut framed = Vec::with_capacity(state_bytes.len() + 22);
     framed.push(LINEAGE_FRAME_V1);
     match sequence.checked_sub(1) {
         None => framed.extend([0, 0]),
@@ -161,7 +155,7 @@ pub fn frame_lineage(sequence: u64, asapv1: &[u8]) -> Vec<u8> {
             push_uleb128(&mut framed, base);
         }
     }
-    framed.extend_from_slice(asapv1);
+    framed.extend_from_slice(state_bytes);
     framed
 }
 
@@ -201,7 +195,7 @@ mod tests {
     /// `envelope::Lineage::frame` holds the same vectors.
     #[test]
     fn lineage_frames_are_these_bytes_and_round_trip() {
-        let asapv1 = b"ASAPv1\x01rest";
+        let state_bytes = b"ASAPv1\x01rest";
         let cases: [(u64, StateKind, &[u8]); 3] = [
             (0, StateKind::Full, &[0xA1, 0x00, 0x00]),
             (
@@ -216,12 +210,15 @@ mod tests {
             ),
         ];
         for (sequence, kind, head) in cases {
-            let framed = frame_lineage(sequence, asapv1);
+            let framed = frame_lineage(sequence, state_bytes);
             assert_eq!(&framed[..head.len()], head, "sequence {sequence}");
-            assert_eq!(&framed[head.len()..], asapv1);
-            assert_eq!(unframe_lineage(&framed), Ok((sequence, kind, &asapv1[..])));
+            assert_eq!(&framed[head.len()..], state_bytes);
+            assert_eq!(
+                unframe_lineage(&framed),
+                Ok((sequence, kind, &state_bytes[..]))
+            );
         }
-        let max = frame_lineage(u64::MAX, asapv1);
+        let max = frame_lineage(u64::MAX, state_bytes);
         assert_eq!(unframe_lineage(&max).unwrap().0, u64::MAX);
     }
 
