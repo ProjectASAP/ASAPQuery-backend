@@ -385,7 +385,7 @@ impl CollectorViews {
         let index = DagIndex::new(dag);
         let groups = precompute.views();
         let mut installed = HashMap::new();
-        for group in (0..groups.len()).filter(|&group| ingestion.is_collector(group)) {
+        for group in (0..groups.len()).filter(|&group| ingestion.is_collector_group(group)) {
             let [(view, schema)] = groups[group].as_slice() else {
                 unreachable!("a collector view's group holds that view alone")
             };
@@ -606,7 +606,7 @@ impl CollectorViews {
     }
 
     /// Whether group `group` is a collector view's.
-    pub fn builds(&self, group: usize) -> bool {
+    pub fn is_collector_group(&self, group: usize) -> bool {
         self.view_of_group.contains_key(&group)
     }
 
@@ -619,7 +619,7 @@ impl CollectorViews {
     /// one row per series, as the view's own run writes them: the states
     /// in their view layout, as a computed window seals its states, so a
     /// collector window takes the memory of a computed one.
-    pub fn rows(&self, window: ClosedWindow, states: Vec<Staged>) -> Result<Computed, String> {
+    pub fn rows(&self, window: ClosedWindow, states: Vec<StagedState>) -> Result<Computed, String> {
         let group = window.group;
         let view = &self.views[&self.view_of_group(group)];
         let family = view.schema.fields[view.state_column].dtype.clone();
@@ -650,7 +650,7 @@ impl CollectorViews {
 }
 
 /// One series' state of one window, staged until the window commits.
-pub(crate) struct Staged {
+pub(crate) struct StagedState {
     series: &'static Series,
     state: Arc<dyn AggregateCore>,
     /// The state sequences merged into it: a record already applied is a
@@ -664,7 +664,7 @@ pub(crate) struct Staged {
 #[derive(Default)]
 pub(crate) struct Staging {
     /// By `(group, window end)`, then by series id.
-    windows: BTreeMap<(usize, i64), BTreeMap<u32, Staged>>,
+    windows: BTreeMap<(usize, i64), BTreeMap<u32, StagedState>>,
     /// Per committed window still kept, by `(group, window end)`, its
     /// series' state sequences: `(series id, state_sequence)` sorted by series id, a
     /// series with several collector instance ids in adjacent entries (24 bytes a state sequence).
@@ -702,10 +702,10 @@ fn set_state_sequences(
 
 /// What [`Staging::stage`] did with a request's states.
 #[derive(Default)]
-pub(crate) struct StagedRequest {
+pub(crate) struct StageOutcome {
     pub report: CollectorStateIngestReport,
     /// States of closed windows still kept, by window, to merge into them.
-    pub late: BTreeMap<ClosedWindow, Vec<Staged>>,
+    pub late: BTreeMap<ClosedWindow, Vec<StagedState>>,
 }
 
 /// What applying one record needs of the ingestion, read once per request.
@@ -747,8 +747,8 @@ impl Staging {
         ingestion: &mut Ingestion,
         now: ClockReading,
         metrics: &Metrics,
-    ) -> StagedRequest {
-        let mut request = StagedRequest::default();
+    ) -> StageOutcome {
+        let mut request = StageOutcome::default();
         let mut oldest: BTreeMap<usize, i64> = BTreeMap::new();
         for state in &states {
             let end = oldest.entry(state.group).or_insert(state.end_ms);
@@ -799,7 +799,7 @@ impl Staging {
         arrived: ArrivedState,
         windows: &WindowsNow,
         now: ClockReading,
-        request: &mut StagedRequest,
+        request: &mut StageOutcome,
         metrics: &Metrics,
     ) -> Option<Applies> {
         let view = arrived.node_id;
@@ -880,7 +880,7 @@ impl Staging {
                         end_ms: arrived.end_ms,
                     })
                     .or_default()
-                    .push(Staged {
+                    .push(StagedState {
                         series: arrived.series,
                         state: arrived.state,
                         state_sequences: Vec::new(),
@@ -892,7 +892,7 @@ impl Staging {
                     None => {
                         series.insert(
                             arrived.series.id,
-                            Staged {
+                            StagedState {
                                 series: arrived.series,
                                 state: arrived.state,
                                 state_sequences: state_sequences_after,
@@ -984,9 +984,9 @@ impl Staging {
     /// when none is (it is then stored empty). Their state sequences are kept
     /// while the window is, so a record already applied is a duplicate and
     /// a delta finds its base.
-    pub fn take(&mut self, window: ClosedWindow) -> Vec<Staged> {
+    pub fn take(&mut self, window: ClosedWindow) -> Vec<StagedState> {
         let key = (window.group, window.end_ms);
-        let staged: Vec<Staged> = self
+        let staged: Vec<StagedState> = self
             .windows
             .remove(&key)
             .map(|series| series.into_values().collect())
@@ -1069,7 +1069,7 @@ mod tests {
             &collector,
         )
         .unwrap();
-        assert!(ingestion.is_collector(0));
+        assert!(ingestion.is_collector_group(0));
         (ingestion, precompute.width_ms(0))
     }
 
@@ -1151,7 +1151,7 @@ mod tests {
                 sketch.try_add(&value).unwrap();
             }
             let job = format!("job-{series}");
-            staged.push(Staged {
+            staged.push(StagedState {
                 series: intern_pairs(&[("__name__", "data"), ("job", &job)]),
                 state: view.decoder.decode(&sketch.to_asapv1().unwrap()).unwrap(),
                 state_sequences: Vec::new(),
@@ -1647,7 +1647,7 @@ mod tests {
             );
         }
         let merged: Arc<dyn AggregateCore> = Arc::from(first.merge_with(&*second).unwrap());
-        let staged = vec![Staged {
+        let staged = vec![StagedState {
             series: intern_pairs(&[("__name__", "data"), ("job", "exact-unit")]),
             state: merged,
             state_sequences: Vec::new(),
@@ -1711,7 +1711,7 @@ mod tests {
         let partial = intern_pairs(&[("__name__", "data"), ("region", "us")]);
         let staged = [full, partial]
             .into_iter()
-            .map(|series| Staged {
+            .map(|series| StagedState {
                 series,
                 state: state(),
                 state_sequences: Vec::new(),

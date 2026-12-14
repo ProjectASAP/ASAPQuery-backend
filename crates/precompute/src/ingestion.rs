@@ -849,7 +849,7 @@ impl Ingestion {
     }
 
     /// Whether group `group` is a collector view's.
-    pub(crate) fn is_collector(&self, group: usize) -> bool {
+    pub(crate) fn is_collector_group(&self, group: usize) -> bool {
         self.groups[group].collector
     }
 
