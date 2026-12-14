@@ -252,6 +252,7 @@ struct Shared {
     metrics: Arc<Metrics>,
     clock: WallClock,
     /// For tests ([`PrecomputeOptions::routing_delay_after_flush_ms`]).
+    #[cfg(feature = "test-hooks")]
     routing_delay_after_flush: std::time::Duration,
     /// Raw samples sent to the `raw-compress` thread and not yet encoded:
     /// past [`RAW_COMPRESS_QUEUE_SAMPLES`], shards encode their panes
@@ -294,6 +295,8 @@ pub struct PrecomputeOptions {
     pub shard_delay_ms: u64,
     /// For tests: how long the coordinator waits, after every shard
     /// answered a flush, before it closes windows and publishes the routing.
+    /// Only with the `test-hooks` feature, so production has no such wait.
+    #[cfg(feature = "test-hooks")]
     pub routing_delay_after_flush_ms: u64,
     /// How the views of a closed window are built.
     pub precompute_mode: PrecomputeMode,
@@ -556,6 +559,7 @@ impl InstalledPrecompute {
             metrics,
             clock: options.clock.clone(),
             raw_compress_queued: AtomicUsize::new(0),
+            #[cfg(feature = "test-hooks")]
             routing_delay_after_flush: std::time::Duration::from_millis(
                 options.routing_delay_after_flush_ms,
             ),
@@ -1275,6 +1279,7 @@ fn serve_ingest(
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'serve,
                 }
             }
+            #[cfg(feature = "test-hooks")]
             if !shared.routing_delay_after_flush.is_zero() {
                 std::thread::sleep(shared.routing_delay_after_flush);
             }
@@ -1353,8 +1358,9 @@ fn serve_ingest(
             collector_states.insert(window, states);
         }
         // States of windows skipped as past their view's retention.
+        let closed_through = ingestion.refreshed_through();
         for group in (0..pushed.len()).filter(|&g| ingestion.is_collector(g)) {
-            if let Some(through) = ingestion.closed_through(group) {
+            if let Some(through) = closed_through[group] {
                 let expired = staging.drop_through(group, through);
                 if expired > 0 {
                     let view = collector.view_of_group(group);
@@ -2094,9 +2100,8 @@ fn merge_late(
         states,
         samples,
     } = pending;
-    // A collector view's late states are its rows' change; its window
-    // closed without states (they came after a later window's) is stored
-    // with them.
+    // A collector view's late states are its rows' change; a window of it
+    // not stored (one before the group's first) is stored with them.
     let rows = if states.is_empty() {
         Ok(Vec::new())
     } else {
@@ -2787,6 +2792,7 @@ mod tests {
             slow_refreshes: Vec::new(),
             check_task_inputs: false,
             shard_delay_ms: 0,
+            #[cfg(feature = "test-hooks")]
             routing_delay_after_flush_ms: 0,
             precompute_mode: PrecomputeMode::Window,
             push_batching: crate::push::MorselBatching::default(),

@@ -32,8 +32,8 @@
 //!    ([`crate::ingestion`]): their staged states become the window's rows
 //!    ([`CollectorViews::rows`]), committed by the precompute committer as
 //!    a computed window is, and the request is answered once they are. A
-//!    window with no state is not stored, so a query reading it is not
-//!    answered from the plan.
+//!    window with no state is stored empty, and later states merge into
+//!    it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -69,17 +69,13 @@ pub struct CollectorViewOptions {
     /// are true. Read only when `views` is not empty; with no collector
     /// view, every metric a `Scan` reads is read raw.
     pub backend_reads_raw: BTreeSet<String>,
-    /// While no state arrives, a window closes once its end plus this has
-    /// passed on the monotonic clock, counted from the newest state's
-    /// window: the collector's window close delay and an allowance for
-    /// clock skew. States of it coming later merge in.
-    pub idle_close_ms: u64,
-    /// How long a record that came before its base (a collector exporting
-    /// concurrently) is held for its base, on the monotonic clock: the
-    /// collector's declared window close delay plus the skew allowance, as
-    /// the idle close. Its window is marked incomplete only once this has
-    /// passed with the base still missing.
-    pub reorder_wait_ms: u64,
+    /// The collector's declared window close delay plus the clock-skew
+    /// allowance, on the monotonic clock. While no state arrives, a window
+    /// closes once its end plus this has passed, counted from the newest
+    /// state's window (states of it coming later merge in); a record that
+    /// came before its base is held this long before its window is marked
+    /// incomplete.
+    pub close_wait_ms: u64,
 }
 
 /// The default collector's window close delay.
@@ -97,8 +93,7 @@ impl Default for CollectorViewOptions {
             plan_id: None,
             views: BTreeSet::new(),
             backend_reads_raw: BTreeSet::new(),
-            idle_close_ms: DEFAULT_WINDOW_CLOSE_DELAY_MS + CLOCK_SKEW_ALLOWANCE_MS,
-            reorder_wait_ms: DEFAULT_WINDOW_CLOSE_DELAY_MS + CLOCK_SKEW_ALLOWANCE_MS,
+            close_wait_ms: DEFAULT_WINDOW_CLOSE_DELAY_MS + CLOCK_SKEW_ALLOWANCE_MS,
         }
     }
 }
@@ -118,10 +113,7 @@ impl From<&common::CollectorViewsFile> for CollectorViewOptions {
                 .filter(|(_, read_raw)| **read_raw)
                 .map(|(metric, _)| metric.clone())
                 .collect(),
-            idle_close_ms: file
-                .window_close_delay_ms
-                .saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
-            reorder_wait_ms: file
+            close_wait_ms: file
                 .window_close_delay_ms
                 .saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
         }
@@ -150,19 +142,18 @@ pub mod reject {
 pub struct CollectorStateIngestReport {
     /// Staged: the first state of its series and window.
     pub staged: u64,
-    /// Ignored: equal to a state already staged for its series and window.
+    /// Ignored: its (epoch, sequence) was already applied or is already held.
     pub duplicate: u64,
     /// Merged into the state staged for its series and window.
     pub merged: u64,
-    /// Of a closed window still kept: merged into it, or stored with it
-    /// when it closed without states.
+    /// Of a closed window still kept: merged into it.
     pub late_merged: u64,
     /// Dropped: its window is past its view's retention.
     pub late_dropped: u64,
     /// Held for its base: a delta that came before its lineage's previous
     /// record (or before its lineage's full). It is applied when the base
     /// comes, or its window is marked incomplete once the reorder wait
-    /// passes ([`CollectorViewOptions::reorder_wait_ms`]); either is
+    /// passes ([`CollectorViewOptions::close_wait_ms`]); either is
     /// counted then, in the outcome metric.
     pub held: u64,
     /// Not applied: a record of a window already incomplete.
@@ -212,7 +203,7 @@ pub mod outcome {
     pub const EXPIRED: &str = "expired";
     /// A window committed with its staged states.
     pub const COMMITTED: &str = "committed";
-    /// A window with no state at commit: not stored.
+    /// A window with no state at commit: stored empty.
     pub const EMPTY: &str = "empty";
 }
 
@@ -569,7 +560,7 @@ impl CollectorViews {
                         });
                         continue;
                     }
-                    let Some(state) = view.decoder.decode(&record.asapv1) else {
+                    let Some(state) = view.decoder.decode(&record.state_bytes) else {
                         reject(reject::DECODE, 1, &|| {
                             "the bytes are not a state of the view's summary".into()
                         });
@@ -702,8 +693,7 @@ fn set_lineages(lineages: &mut Vec<(u32, Lineage)>, series: u32, of_series: &[Li
 #[derive(Default)]
 pub(crate) struct StagedRequest {
     pub report: CollectorStateIngestReport,
-    /// States of closed windows still kept, by window, to merge into them
-    /// (or to store them with, when they closed without states).
+    /// States of closed windows still kept, by window, to merge into them.
     pub late: BTreeMap<ClosedWindow, Vec<Staged>>,
 }
 
@@ -715,9 +705,15 @@ struct WindowsNow {
     closed_through: Vec<Option<i64>>,
 }
 
+/// Whether group `group`'s window ending `end_ms` is still kept, by
+/// [`Ingestion::kept_after_ms`]: every window is before the group's first.
+fn kept(kept_after: &[Option<i64>], group: usize, end_ms: i64) -> bool {
+    kept_after[group].is_none_or(|after| end_ms > after)
+}
+
 impl WindowsNow {
     fn kept(&self, &(group, end): &(usize, i64)) -> bool {
-        self.kept_after[group].is_none_or(|after| end > after)
+        kept(&self.kept_after, group, end)
     }
 
     fn closed(&self, group: usize, end_ms: i64) -> bool {
@@ -752,9 +748,7 @@ impl Staging {
         }
         let windows = WindowsNow {
             kept_after: ingestion.kept_after_ms(),
-            closed_through: (0..ingestion.group_count())
-                .map(|group| ingestion.closed_through(group))
-                .collect(),
+            closed_through: ingestion.refreshed_through(),
         };
         // Committed windows no longer kept take no more states.
         self.committed.retain(|window, _| windows.kept(window));
@@ -858,8 +852,7 @@ impl Staging {
                 }
             }
             Applies::Merged if closed => {
-                // A window closed without states (its first come after a
-                // later window's) is stored with them.
+                // A closed window still kept: merged in by the late path.
                 set_lineages(
                     self.committed.entry(key).or_default(),
                     series,
@@ -930,7 +923,7 @@ impl Staging {
         now: ClockReading,
         metrics: &Metrics,
     ) -> Vec<ClosedWindow> {
-        let wait_ms = ingestion.collector_reorder_wait_ms();
+        let wait_ms = ingestion.collector_close_wait_ms();
         let expired: BTreeSet<(usize, i64)> = self
             .held
             .iter()
@@ -946,7 +939,7 @@ impl Staging {
         let kept_after = ingestion.kept_after_ms();
         let mut marked = Vec::new();
         for (group, end_ms) in expired {
-            let kept = kept_after[group].is_none_or(|after| end_ms > after);
+            let kept = kept(&kept_after, group, end_ms);
             let keys: Vec<HeldKey> = self
                 .held
                 .range((group, end_ms, 0, 0)..=(group, end_ms, u32::MAX, u64::MAX))
@@ -1464,7 +1457,7 @@ mod tests {
     #[test]
     fn a_base_missing_past_the_reorder_wait_marks_its_window_incomplete() {
         let (mut ingestion, width) = ingestion();
-        let wait = CollectorViewOptions::default().reorder_wait_ms as i64;
+        let wait = CollectorViewOptions::default().close_wait_ms as i64;
         let metrics = Metrics::new(&[]);
         let mut staging = Staging::default();
         let (first, second, third) = (100 * width, 101 * width, 102 * width);
@@ -1543,15 +1536,8 @@ mod tests {
             dag: plan.dag.clone(),
         };
         let options = CollectorViewOptions::from(&file);
-        assert_eq!(
-            (options.idle_close_ms, options.reorder_wait_ms),
-            (5_000, 5_000)
-        );
-        let default = CollectorViewOptions::default();
-        assert_eq!(
-            (default.idle_close_ms, default.reorder_wait_ms),
-            (8_000, 8_000)
-        );
+        assert_eq!(options.close_wait_ms, 5_000);
+        assert_eq!(CollectorViewOptions::default().close_wait_ms, 8_000);
     }
 
     /// With collector views, the metrics read raw are those the
