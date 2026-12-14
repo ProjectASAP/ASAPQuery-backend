@@ -155,6 +155,12 @@ impl From<RemoteWriteError> for OtlpError {
     }
 }
 
+/// The largest decompression buffer a decoder keeps between requests
+/// (one per ingest thread): collector requests arrive every few seconds,
+/// so a larger one costs one allocation per request instead of memory
+/// held on every thread.
+pub const KEPT_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+
 /// A decoded request.
 #[derive(Debug, PartialEq)]
 pub struct Decoded<S> {
@@ -242,9 +248,9 @@ impl<B: SampleBuilder> Decoder<B> {
         } else {
             walk(body, series, builder, key_buffer, options, limits)
         };
-        // An unusually large request's buffer is not kept, whether or not it
-        // decoded, as the Remote Write decoder does.
-        if decompressed.capacity() > prometheus_remote_write::KEPT_DECOMPRESSED_BYTES {
+        // A buffer over [`KEPT_DECOMPRESSED_BYTES`] is not kept, whether or
+        // not it decoded.
+        if decompressed.capacity() > KEPT_DECOMPRESSED_BYTES {
             *decompressed = Vec::new();
         }
         decoded
