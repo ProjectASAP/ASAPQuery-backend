@@ -4,8 +4,10 @@
 //!
 //! A state goes through three steps:
 //!
-//! 1. [`CollectorViews::check`], on the HTTP thread: finds the view by
-//!    `(plan_id, node_id)`, checks its key, metric name and window, interns
+//! 1. [`CollectorViews::check`], on the HTTP thread: finds the view by its
+//!    view state key (stable across plans: a collector still on an earlier
+//!    plan feeds the views the installed plan kept; the state's plan id and
+//!    node id are not matched), checks its metric name and window, interns
 //!    the series as a raw sample's, and decodes the state bytes into the
 //!    view's kernel: a sketch's ASAPv1 bytes, or an exact accumulator's
 //!    record in the executor's view layout ([`StateDecoder`]). A state
@@ -117,12 +119,8 @@ impl From<&common::CollectorViewsFile> for CollectorViewOptions {
 /// Why a state was rejected, as `asap_collector_states_rejected_total`'s
 /// `reason`.
 pub mod reject {
-    /// Another plan's view.
-    pub const OTHER_PLAN: &str = "other_plan";
-    /// No collector view of the installed plan has this node id.
+    /// No collector view of the installed plan has this view state key.
     pub const UNKNOWN_VIEW: &str = "unknown_view";
-    /// The view's state key differs from the installed view's.
-    pub const KEY_MISMATCH: &str = "key_mismatch";
     /// The series' metric (`__name__`) is not the one the view's `Scan`
     /// reads.
     pub const NAME: &str = "name";
@@ -369,9 +367,10 @@ impl StateDecoder {
 /// The installed plan's collector views: what checks a state and turns
 /// staged states into a window's rows.
 pub(crate) struct CollectorViews {
-    /// `PhysicalASAPDAG::plan_id()` of the installed plan.
-    plan_id: String,
     views: HashMap<PhysicalASAPNodeId, CollectorView>,
+    /// Each collector view's node id, by its view state key: how a state
+    /// finds its view.
+    view_of_key: HashMap<ViewStateKey, PhysicalASAPNodeId>,
     /// Each collector view's group's view.
     view_of_group: HashMap<usize, PhysicalASAPNodeId>,
     max_future_ms: i64,
@@ -492,7 +491,10 @@ impl CollectorViews {
             );
         }
         Ok(Self {
-            plan_id: dag.plan_id(),
+            view_of_key: installed
+                .iter()
+                .map(|(&id, view)| (view.key.clone(), id))
+                .collect(),
             view_of_group: installed
                 .iter()
                 .map(|(&id, view)| (view.group, id))
@@ -515,46 +517,32 @@ impl CollectorViews {
         let mut report = CollectorStateIngestReport::default();
         let mut arrived = Vec::new();
         for states in batch.views {
-            let node_id = states.node_id;
+            // The installed view of the state's key; `None` (counted and
+            // logged as one view) when the installed plan has none.
+            let installed = self.view_of_key.get(&states.key).copied();
             let epoch = states.producer_epoch;
             let mut reject = |reason: &'static str, count: u64, detail: &dyn Fn() -> String| {
                 if count == 0 {
                     return;
                 }
                 *report.rejected.entry(reason).or_default() += count;
-                // A view the installed plan has not is counted and logged
-                // as one, whatever node id it names.
-                let view = self.views.contains_key(&node_id).then_some(node_id);
-                metrics.collector_states.rejected(view, reason, count);
-                self.log_rejection(view, reason, detail);
+                metrics.collector_states.rejected(installed, reason, count);
+                self.log_rejection(installed, reason, detail);
             };
             let count = |series: &[common::CollectorSeriesStates]| -> u64 {
                 series.iter().map(|s| s.records.len() as u64).sum()
             };
-            let view = match self.views.get(&node_id) {
-                _ if states.plan_id != self.plan_id => {
-                    reject(reject::OTHER_PLAN, count(&states.series), &|| {
-                        format!("plan {} is not the installed plan", states.plan_id)
-                    });
-                    continue;
-                }
-                None => {
-                    reject(reject::UNKNOWN_VIEW, count(&states.series), &|| {
-                        "no collector view of the installed plan has this node id".into()
-                    });
-                    continue;
-                }
-                Some(view) if view.key != states.key => {
-                    reject(reject::KEY_MISMATCH, count(&states.series), &|| {
-                        format!(
-                            "view state key {:?} differs from the installed view's",
-                            states.key
-                        )
-                    });
-                    continue;
-                }
-                Some(view) => view,
+            let Some(node_id) = installed else {
+                reject(reject::UNKNOWN_VIEW, count(&states.series), &|| {
+                    format!(
+                        "no collector view of the installed plan has view state key {:?} \
+                         (sent as node {} of plan {})",
+                        states.key, states.node_id, states.plan_id
+                    )
+                });
+                continue;
             };
+            let view = &self.views[&node_id];
             for series in states.series {
                 if series.labels.get("__name__") != Some(&view.source_metric) {
                     reject(reject::NAME, series.records.len() as u64, &|| {
