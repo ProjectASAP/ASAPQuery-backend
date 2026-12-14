@@ -99,9 +99,7 @@ use asap_collector_contract::metadata::{
 use asap_collector_contract::prometheus_labels::{self, AttributeValue};
 use asap_collector_contract::state_sequence::unframe_sequence;
 use asap_collector_contract::view_match::ViewMatchKey;
-use common::{
-    CollectorSeriesStates, CollectorViewStates, ViewStateBatch, WindowState,
-};
+use common::{CollectorSeriesStates, CollectorViewStates, ViewStateBatch, WindowState};
 use prometheus_remote_write::series_cache::SeriesCache;
 use prometheus_remote_write::wire::{Reader, Value};
 use prometheus_remote_write::RemoteWriteError;
