@@ -30,9 +30,9 @@ pub struct CollectorViewStates {
     /// The view's `MaterializedView::view_state_key()`, as the collector
     /// read it from its copy of the plan: what finds the installed view.
     pub key: ViewStateKey,
-    /// The collector instance that sent the states (`asap.producer_epoch`):
-    /// a restarted collector has a new epoch, and new state sequences (§8).
-    pub producer_epoch: u64,
+    /// The collector instance that sent the states (`asap.collector_instance_id`):
+    /// a restarted collector has a new instance id, and new state sequences (§8).
+    pub collector_instance_id: u64,
     pub series: Vec<CollectorSeriesStates>,
 }
 

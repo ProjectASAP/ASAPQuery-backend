@@ -249,18 +249,18 @@ fn text(key: &str, value: &str) -> KeyValue {
 }
 
 /// One state: `job`'s state `bytes` of the window ending at `end_ms`,
-/// record `sequence` of its state sequence from collector instance `epoch`: a
+/// record `sequence` of its state sequence from collector instance `instance_id`: a
 /// full when 0, else a delta on the record before.
 struct State {
     job: &'static str,
     end_ms: i64,
     bytes: Vec<u8>,
-    epoch: u64,
+    instance_id: u64,
     sequence: u64,
 }
 
 /// The OTLP body of `states` of view `node`, as the collector's codec
-/// writes it: one metric per collector instance (the epoch is metric
+/// writes it: one metric per collector instance (the instance id is metric
 /// metadata), each state behind its sequence frame.
 fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) -> Vec<u8> {
     let view = plan
@@ -270,10 +270,10 @@ fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) ->
         .find(|view| view.node_id == node)
         .unwrap();
     let key = serde_json::to_value(view.view_state_key()).unwrap();
-    let epochs: BTreeSet<u64> = states.iter().map(|state| state.epoch).collect();
-    let metrics = epochs
+    let instance_ids: BTreeSet<u64> = states.iter().map(|state| state.instance_id).collect();
+    let metrics = instance_ids
         .into_iter()
-        .map(|epoch| {
+        .map(|instance_id| {
             let metadata = vec![
                 text("asap.plan_id", view.plan_id()),
                 KeyValue {
@@ -283,11 +283,11 @@ fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) ->
                     }),
                 },
                 text("asap.view_state_key", &key.to_string()),
-                text("asap.producer_epoch", &epoch.to_string()),
+                text("asap.collector_instance_id", &instance_id.to_string()),
             ];
             let data_points = states
                 .iter()
-                .filter(|state| state.epoch == epoch)
+                .filter(|state| state.instance_id == instance_id)
                 .map(|state| SummaryDataPoint {
                     attributes: vec![
                         text("job", state.job),
@@ -296,7 +296,7 @@ fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) ->
                             value: Some(AnyValue {
                                 value: Some(any_value::Value::BytesValue(
                                     asap_collector_contract::StateSequence {
-                                        producer_epoch: state.epoch,
+                                        collector_instance_id: state.instance_id,
                                         sequence: state.sequence,
                                     }
                                     .frame(&state.bytes),
@@ -400,7 +400,7 @@ fn states(
                 job,
                 end_ms,
                 bytes: record(kind, &window),
-                epoch: 1,
+                instance_id: 1,
                 sequence: 0,
             });
             end_ms += width_ms;
@@ -475,11 +475,11 @@ async fn exact_partials_and_corrections_merge_and_repeats_are_duplicates() {
             .find(|s| s.job == "a" && s.end_ms == before)
             .unwrap()
             .bytes = record(kind, on_time);
-        let full = |epoch: u64, samples: &[(i64, f64)]| State {
+        let full = |instance_id: u64, samples: &[(i64, f64)]| State {
             job: "a",
             end_ms: time_ms,
             bytes: record(kind, samples),
-            epoch,
+            instance_id,
             sequence: 0,
         };
         all.push(full(2, second));
@@ -492,7 +492,7 @@ async fn exact_partials_and_corrections_merge_and_repeats_are_duplicates() {
             job: "a",
             end_ms: before,
             bytes: record(kind, late),
-            epoch: 1,
+            instance_id: 1,
             sequence: 1,
         };
         for _ in 0..2 {
@@ -544,7 +544,7 @@ async fn equal_bytes_corrections_with_distinct_sequences_both_merge() {
             job: "a",
             end_ms: before,
             bytes: record(kind, &[(before, late_value)]),
-            epoch: 1,
+            instance_id: 1,
             sequence,
         };
         assert_eq!(correction(1).bytes, correction(2).bytes);
@@ -607,7 +607,7 @@ async fn bytes_that_are_not_the_views_record_are_rejected() {
         job: "a",
         end_ms: time_ms,
         bytes: max_state,
-        epoch: 6,
+        instance_id: 6,
         sequence: 0,
     };
     assert_eq!(post(&app, body(&plan, min, width_ms, &[one])).await, 1);
@@ -618,7 +618,7 @@ async fn bytes_that_are_not_the_views_record_are_rejected() {
         ),
         1.0
     );
-    for (epoch, bytes) in [
+    for (instance_id, bytes) in [
         (1, record(Kind::Min, &[(time_ms, 1.0)])),
         (2, vec![1, 2, 3]),
         (3, sum_record.clone()),
@@ -629,7 +629,7 @@ async fn bytes_that_are_not_the_views_record_are_rejected() {
             job: "a",
             end_ms: time_ms,
             bytes,
-            epoch,
+            instance_id,
             sequence: 0,
         };
         assert_eq!(post(&app, body(&plan, sum, width_ms, &[one])).await, 1);

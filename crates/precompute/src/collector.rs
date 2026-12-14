@@ -14,7 +14,7 @@
 //!    failing a check is rejected with a reason.
 //! 2. [`Staging::stage`], on the ingest coordinator: each record is
 //!    checked against its `(view, series, window)` state sequences (§8): a full
-//!    of a new producer epoch starts a state sequence, a delta onto its state sequence's
+//!    of a new collector instance id starts a state sequence, a delta onto its state sequence's
 //!    last applied record continues it, and either is merged into the
 //!    series' state (staged, or, for a committed window still kept, merged
 //!    into it later: [`crate::ingestion::Precompute::merge_late`]). A
@@ -146,7 +146,7 @@ pub mod reject {
 pub struct CollectorStateIngestReport {
     /// Staged: the first state of its series and window.
     pub staged: u64,
-    /// Ignored: its (epoch, sequence) was already applied or is already held.
+    /// Ignored: its (instance id, sequence) was already applied or is already held.
     pub duplicate: u64,
     /// Merged into the state staged for its series and window.
     pub merged: u64,
@@ -218,7 +218,7 @@ pub(crate) struct ArrivedState {
     pub series: &'static Series,
     pub end_ms: i64,
     /// The collector instance that sent it.
-    pub epoch: u64,
+    pub instance_id: u64,
     /// Its place in its state sequence.
     pub sequence: u64,
     pub kind: StateKind,
@@ -229,19 +229,19 @@ pub(crate) struct ArrivedState {
 /// records of it, applied through `last_sequence`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StateSequence {
-    epoch: u64,
+    instance_id: u64,
     last_sequence: u64,
 }
 
 /// What a record does to its `(view, series, window)`'s state sequences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Applies {
-    /// A full of a new epoch, or a delta onto its state sequence's last applied
+    /// A full of a new instance id, or a delta onto its state sequence's last applied
     /// record: its state is merged in.
     Merged,
-    /// Its `(epoch, sequence)` was applied already.
+    /// Its `(instance id, sequence)` was applied already.
     Duplicate,
-    /// A delta past its state sequence's next record, or of an epoch with no
+    /// A delta past its state sequence's next record, or of an instance id with no
     /// state sequence yet: its base has not come, so it waits for it.
     Ahead,
 }
@@ -250,7 +250,7 @@ impl ArrivedState {
     /// Applies this record to `state_sequences` (the series' state sequences in its
     /// window), §8's receiver rules.
     fn apply_to(&self, state_sequences: &mut Vec<StateSequence>) -> Applies {
-        match state_sequences.iter_mut().find(|l| l.epoch == self.epoch) {
+        match state_sequences.iter_mut().find(|l| l.instance_id == self.instance_id) {
             Some(state_sequence) if self.sequence <= state_sequence.last_sequence => {
                 Applies::Duplicate
             }
@@ -266,7 +266,7 @@ impl ArrivedState {
             None => match self.kind {
                 StateKind::Full => {
                     let state_sequence = StateSequence {
-                        epoch: self.epoch,
+                        instance_id: self.instance_id,
                         last_sequence: self.sequence,
                     };
                     // Almost always the series' one state sequence: exact
@@ -285,11 +285,11 @@ impl ArrivedState {
 
     /// Where it is held while it waits for its base.
     fn held_key(&self) -> HeldKey {
-        (self.group, self.end_ms, self.series.id, self.epoch)
+        (self.group, self.end_ms, self.series.id, self.instance_id)
     }
 }
 
-/// A held record's state sequence: `(group, window end, series id, epoch)`.
+/// A held record's state sequence: `(group, window end, series id, instance id)`.
 type HeldKey = (usize, i64, u32, u64);
 
 /// A record held for its base, since monotonic `since_ms`.
@@ -513,7 +513,7 @@ impl CollectorViews {
             // The installed view of the state's key; `None` (counted and
             // logged as one view) when the installed plan has none.
             let installed = self.view_of_key.get(&states.key).copied();
-            let epoch = states.producer_epoch;
+            let instance_id = states.collector_instance_id;
             let mut reject = |reason: &'static str, count: u64, detail: &dyn Fn() -> String| {
                 if count == 0 {
                     return;
@@ -578,7 +578,7 @@ impl CollectorViews {
                         node_id,
                         series: interned,
                         end_ms,
-                        epoch,
+                        instance_id,
                         sequence: record.sequence,
                         kind: record.kind,
                         state,
@@ -669,7 +669,7 @@ pub(crate) struct Staging {
     windows: BTreeMap<(usize, i64), BTreeMap<u32, Staged>>,
     /// Per committed window still kept, by `(group, window end)`, its
     /// series' state sequences: `(series id, state_sequence)` sorted by series id, a
-    /// series with several epochs in adjacent entries (24 bytes a state sequence).
+    /// series with several collector instance ids in adjacent entries (24 bytes a state sequence).
     committed: BTreeMap<(usize, i64), Vec<(u32, StateSequence)>>,
     /// The windows a broken state sequence made incomplete, while kept: their
     /// records are no longer applied.
@@ -1191,15 +1191,15 @@ mod tests {
         assert_eq!(charge(collected), charge(computed));
     }
 
-    /// A record of the one series' state sequence of epoch `epoch` in the window
+    /// A record of the one series' state sequence of instance id `instance_id` in the window
     /// ending `end_ms` of group `group`: sequence `sequence`, a full when 0,
     /// else a delta on the record before.
     /// A committed window's state sequences stay sorted by series, each series'
-    /// state sequences adjacent, as series and epochs are added and replaced.
+    /// state sequences adjacent, as series and collector instance ids are added and replaced.
     #[test]
     fn committed_state_sequences_stay_sorted_by_series() {
-        let state_sequence = |epoch, last_sequence| StateSequence {
-            epoch,
+        let state_sequence = |instance_id, last_sequence| StateSequence {
+            instance_id,
             last_sequence,
         };
         let mut state_sequences = vec![(3, state_sequence(1, 0)), (7, state_sequence(1, 2))];
@@ -1225,13 +1225,13 @@ mod tests {
         assert_eq!(series_range(&state_sequences, 9), 4..5);
     }
 
-    fn record(group: usize, end_ms: i64, epoch: u64, sequence: u64) -> ArrivedState {
+    fn record(group: usize, end_ms: i64, instance_id: u64, sequence: u64) -> ArrivedState {
         ArrivedState {
             group,
             node_id: 0,
             series: intern_pairs(&[("__name__", "data"), ("job", "collector-unit")]),
             end_ms,
-            epoch,
+            instance_id,
             sequence,
             kind: match sequence {
                 0 => StateKind::Full,
@@ -1254,7 +1254,7 @@ mod tests {
         let mut staging = Staging::default();
         let earlier = 100 * width;
         let newest = earlier + width;
-        // The newest window first, then the earlier one, a second epoch's
+        // The newest window first, then the earlier one, a second instance id's
         // full of the newest (a restarted collector) and a repeat.
         let request = staging.stage(
             vec![
@@ -1379,7 +1379,7 @@ mod tests {
     }
 
     /// A collector exporting concurrently: a delta that comes before its
-    /// state sequence's previous record, and a new epoch's delta before its full,
+    /// state sequence's previous record, and a new instance id's delta before its full,
     /// are held, then applied in order once their bases come (in a closed
     /// window through the late merge path, in an open one staged). A
     /// repeat of a held record is a duplicate. Nothing is incomplete.
@@ -1442,11 +1442,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 StateSequence {
-                    epoch: 1,
+                    instance_id: 1,
                     last_sequence: 3
                 },
                 StateSequence {
-                    epoch: 2,
+                    instance_id: 2,
                     last_sequence: 1
                 }
             ]
@@ -1487,7 +1487,7 @@ mod tests {
         for window in ingestion.close() {
             staging.take(window);
         }
-        // A gap in the first window (sequence 1 lost), and a new epoch's
+        // A gap in the first window (sequence 1 lost), and a new instance id's
         // delta whose full was lost.
         let request = staging.stage(
             vec![record(0, first, 1, 2), record(0, first, 2, 1)],

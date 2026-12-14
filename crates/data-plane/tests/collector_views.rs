@@ -5,7 +5,7 @@
 //! queries as the view the data plane builds from the same samples does.
 //!
 //! The OTLP bodies are built as the collector's OTAP codec writes a
-//! summary point, with the view identity and producer epoch in the
+//! summary point, with the view identity and collector instance id in the
 //! metric's metadata and the state as `asap_sketchlib`'s ASAPv1 bytes of a
 //! `DdSketch` fed the samples of one series and window, as the collector's
 //! processor builds it, behind its sequence frame.
@@ -220,13 +220,13 @@ fn text(key: &str, value: &str) -> KeyValue {
 }
 
 /// One state: `job`'s state `asapv1` of the window ending at `end_ms`,
-/// record `sequence` of its state sequence from collector instance `epoch`: a
+/// record `sequence` of its state sequence from collector instance `instance_id`: a
 /// full when 0, else a delta on the record before.
 struct State {
     job: &'static str,
     end_ms: i64,
     asapv1: Vec<u8>,
-    epoch: u64,
+    instance_id: u64,
     sequence: u64,
 }
 
@@ -240,16 +240,16 @@ fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) ->
         .find(|view| view.node_id == node)
         .unwrap();
     let key = serde_json::to_value(view.view_state_key()).unwrap();
-    // One metric per collector instance: the epoch is metric metadata.
-    let mut epochs: Vec<u64> = Vec::new();
+    // One metric per collector instance: the instance id is metric metadata.
+    let mut instance_ids: Vec<u64> = Vec::new();
     for state in states {
-        if !epochs.contains(&state.epoch) {
-            epochs.push(state.epoch);
+        if !instance_ids.contains(&state.instance_id) {
+            instance_ids.push(state.instance_id);
         }
     }
-    let metrics = epochs
+    let metrics = instance_ids
         .into_iter()
-        .map(|epoch| {
+        .map(|instance_id| {
             let metadata = vec![
                 text("asap.plan_id", view.plan_id()),
                 KeyValue {
@@ -259,11 +259,11 @@ fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) ->
                     }),
                 },
                 text("asap.view_state_key", &key.to_string()),
-                text("asap.producer_epoch", &epoch.to_string()),
+                text("asap.collector_instance_id", &instance_id.to_string()),
             ];
             let data_points = states
                 .iter()
-                .filter(|state| state.epoch == epoch)
+                .filter(|state| state.instance_id == instance_id)
                 .map(|state| SummaryDataPoint {
                     attributes: [
                         text("job", state.job),
@@ -272,7 +272,7 @@ fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) ->
                             value: Some(AnyValue {
                                 value: Some(any_value::Value::BytesValue(
                                     asap_collector_contract::StateSequence {
-                                        producer_epoch: state.epoch,
+                                        collector_instance_id: state.instance_id,
                                         sequence: state.sequence,
                                     }
                                     .frame(&state.asapv1),
@@ -360,7 +360,7 @@ fn states(alpha: f64, width_ms: i64, time_ms: i64) -> Vec<State> {
                 job,
                 end_ms,
                 asapv1: sketch_state(alpha, &samples(job, end_ms - width_ms, end_ms)),
-                epoch: 1,
+                instance_id: 1,
                 sequence: 0,
             });
             end_ms += width_ms;
@@ -455,7 +455,7 @@ async fn a_view_reading_a_collector_view_is_built_from_its_states() {
 }
 
 /// A window's two partial states (a collector restarted inside it: each
-/// instance's full, of its own epoch) are merged into the window's state:
+/// instance's full, of its own instance id) are merged into the window's state:
 /// it answers as the state of all its samples does. A repeat of either
 /// partial, before or after the merge, and after the window committed, is
 /// a duplicate; a state of a window past its view's retention is dropped
@@ -481,28 +481,28 @@ async fn partials_merge_repeats_are_duplicates_late_states_drop() {
         job: "a",
         end_ms: time_ms,
         asapv1: sketch_state(alpha, second),
-        epoch: 2,
+        instance_id: 2,
         sequence: 0,
     };
     let first_again = State {
         job: "a",
         end_ms: time_ms,
         asapv1: all[newest].asapv1.clone(),
-        epoch: 1,
+        instance_id: 1,
         sequence: 0,
     };
     all.push(State {
         job: "a",
         end_ms: time_ms,
         asapv1: all[newest].asapv1.clone(),
-        epoch: 1,
+        instance_id: 1,
         sequence: 0,
     });
     let second_again = State {
         job: "a",
         end_ms: time_ms,
         asapv1: second.asapv1.clone(),
-        epoch: 2,
+        instance_id: 2,
         sequence: 0,
     };
     all.push(second);
@@ -530,7 +530,7 @@ async fn partials_merge_repeats_are_duplicates_late_states_drop() {
         job: "b",
         end_ms: time_ms - 3_600_000,
         asapv1: sketch_state(alpha, &[(time_ms, 1.0)]),
-        epoch: 1,
+        instance_id: 1,
         sequence: 0,
     };
     assert_eq!(
@@ -666,7 +666,7 @@ async fn a_correction_state_merges_into_its_emitted_window() {
         job: "a",
         end_ms: time_ms,
         asapv1: sketch_state(alpha, late),
-        epoch: 1,
+        instance_id: 1,
         sequence: 1,
     };
     assert_eq!(
@@ -761,7 +761,7 @@ async fn bad_states_are_rejected_and_a_window_without_states_is_counted() {
         job: "a",
         end_ms,
         asapv1,
-        epoch: 1,
+        instance_id: 1,
         sequence: 0,
     };
     let good = sketch_state(alpha, &[(time_ms, 1.0)]);
@@ -947,21 +947,21 @@ fn a_collector_views_file_of_another_plan_is_refused() {
 // Sequence numbers and delta transmission
 // (docs/design/collector-sketch-ingest.md, §8).
 
-/// `job`'s record `sequence` of epoch `epoch` in the window ending
+/// `job`'s record `sequence` of instance id `instance_id` in the window ending
 /// `end_ms`, the DDSketch of `samples`.
 fn record(
     alpha: f64,
     job: &'static str,
     end_ms: i64,
     samples: &[(i64, f64)],
-    epoch: u64,
+    instance_id: u64,
     sequence: u64,
 ) -> State {
     State {
         job,
         end_ms,
         asapv1: sketch_state(alpha, samples),
-        epoch,
+        instance_id,
         sequence,
     }
 }
@@ -1063,7 +1063,7 @@ async fn open_window_deltas_answer_and_end_at_the_close_answer() {
 /// A delta whose base never came (sequence 2 after 0) is held for it; once
 /// the collector's close delay passes without it, it is not applied: the
 /// window is incomplete, and a query reading it is not answered from the
-/// plan, nor after a later full of another epoch; a query that does not
+/// plan, nor after a later full of another instance id; a query that does not
 /// read it still answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gap_leaves_the_window_unanswered() {
@@ -1113,10 +1113,10 @@ async fn a_gap_leaves_the_window_unanswered() {
     assert_eq!(status, StatusCode::OK, "{earlier}");
 }
 
-/// A restarted collector (a new epoch) starts each window it emits with a
+/// A restarted collector (a new instance id) starts each window it emits with a
 /// full: it merges with the previous instance's records of the window,
 /// and its deltas apply onto it, so the window answers as all its samples
-/// do. A new epoch's delta whose full was lost is never applied to the
+/// do. A new instance id's delta whose full was lost is never applied to the
 /// previous instance's state: the window is incomplete.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_collector_resynchronizes_with_a_full() {
