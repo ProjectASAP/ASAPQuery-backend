@@ -71,7 +71,7 @@ fn decode_with(
             })
             .collect(),
         delta_sum_points_rejected: decoded.delta_sum_points_rejected,
-        sketch_points_without_view: decoded.sketch_points_without_view,
+        state_points_without_view: decoded.state_points_without_view,
         view_states: decoded.view_states,
     })
 }
@@ -969,7 +969,7 @@ fn view_metadata(node: i64, key: &str) -> Vec<KeyValue> {
 }
 
 /// A state point of the window ending at `WINDOW_END_MS`, as the collector
-/// exports one: the series' attributes and `sketch.envelope`, the state
+/// exports one: the series' attributes and `asap.state`, the state
 /// `state_bytes` behind a full's sequence frame (sequence 0).
 fn state_point(attributes: Vec<KeyValue>, state_bytes: &[u8], count: u64) -> SummaryDataPoint {
     framed_point(
@@ -983,12 +983,12 @@ fn state_point(attributes: Vec<KeyValue>, state_bytes: &[u8], count: u64) -> Sum
     )
 }
 
-/// [`state_point`] with `envelope` as the `sketch.envelope` bytes as is.
-fn framed_point(attributes: Vec<KeyValue>, envelope: &[u8], count: u64) -> SummaryDataPoint {
+/// [`state_point`] with `state` as the `asap.state` bytes as is.
+fn framed_point(attributes: Vec<KeyValue>, state: &[u8], count: u64) -> SummaryDataPoint {
     let mut attributes = attributes;
     attributes.push(attribute(
-        "sketch.envelope",
-        any_value::Value::BytesValue(envelope.to_vec()),
+        "asap.state",
+        any_value::Value::BytesValue(state.to_vec()),
     ));
     SummaryDataPoint {
         attributes,
@@ -1021,7 +1021,7 @@ fn decoded(body: &[u8]) -> Result<Decoded<Point>, OtlpError> {
 }
 
 /// A view metric's points become states of their view, by series, with
-/// the window from the point's times, the envelope's bytes and the count;
+/// the window from the point's times, the state bytes and the count;
 /// the series' labels are those a raw sample of the same attributes gets
 /// (`job` from the resource, `__name__` the source metric), and a raw
 /// gauge in the same request is still a sample.
@@ -1131,7 +1131,7 @@ fn states_group_by_view_then_series() {
 }
 
 /// A view identity missing in part or not parsing, and a view point
-/// without `sketch.envelope`, refuse the whole request.
+/// without `asap.state`, refuse the whole request.
 #[test]
 fn a_bad_view_identity_refuses_the_request() {
     let point = || vec![state_point(vec![text("region", "a")], &[1], 1)];
@@ -1146,17 +1146,17 @@ fn a_bad_view_identity_refuses_the_request() {
         refused(view_metric("data", 1, view_metadata(1, "{"), point()))
             .contains("asap.view_state_key")
     );
-    let mut no_envelope = point();
-    no_envelope[0]
+    let mut no_state = point();
+    no_state[0]
         .attributes
-        .retain(|attribute| attribute.key != "sketch.envelope");
+        .retain(|attribute| attribute.key != "asap.state");
     assert!(refused(view_metric(
         "data",
         1,
         view_metadata(1, VIEW_KEY),
-        no_envelope
+        no_state
     ))
-    .contains("sketch.envelope"));
+    .contains("asap.state"));
     let misnamed = view_metric("data", 2, view_metadata(1, VIEW_KEY), point());
     assert!(refused(misnamed).contains("asap_view.1"));
     let mut no_epoch = view_metadata(1, VIEW_KEY);
@@ -1170,12 +1170,12 @@ fn a_bad_view_identity_refuses_the_request() {
 /// and a frame that disagrees with itself refuse the request.
 #[test]
 fn sequence_frames_are_decoded_and_checked() {
-    let with_envelope = |envelope: Vec<u8>| {
-        let point = framed_point(vec![text("region", "a")], &envelope, 1);
+    let with_state = |state: Vec<u8>| {
+        let point = framed_point(vec![text("region", "a")], &state, 1);
         view_metric("data", 1, view_metadata(1, VIEW_KEY), vec![point])
     };
     let state_bytes = b"ASAPv1\x01state".to_vec();
-    let views = decoded(&encode(&request(vec![with_envelope(
+    let views = decoded(&encode(&request(vec![with_state(
         StateSequence {
             collector_instance_id: 0,
             sequence: 3,
@@ -1198,10 +1198,10 @@ fn sequence_frames_are_decoded_and_checked() {
         Err(OtlpError::ViewIdentity { reason, .. }) => reason,
         other => panic!("not refused: {other:?}"),
     };
-    assert!(refused(with_envelope(state_bytes.clone())).contains("without a sequence frame"));
-    assert!(refused(with_envelope(vec![0xA2, 0, 0])).contains("version 2"));
-    assert!(refused(with_envelope(vec![0xA1, 0x01, 0x03, 0x01])).contains("base 1"));
-    assert!(refused(with_envelope(vec![0xA1, 0x00, 0x02])).contains("a full has sequence 2"));
+    assert!(refused(with_state(state_bytes.clone())).contains("without a sequence frame"));
+    assert!(refused(with_state(vec![0xA2, 0, 0])).contains("version 2"));
+    assert!(refused(with_state(vec![0xA1, 0x01, 0x03, 0x01])).contains("base 1"));
+    assert!(refused(with_state(vec![0xA1, 0x00, 0x02])).contains("a full has sequence 2"));
 }
 
 /// The label sets of the collector's series-key vectors
@@ -1302,11 +1302,11 @@ fn samples_whose_values_hold_separators_are_different_series() {
     assert_eq!(got, want);
 }
 
-/// A `sketch.envelope` point under a metric naming no view (a sketch
+/// A `asap.state` point under a metric naming no view (a sketch
 /// exporter sent here by mistake) is rejected alone and counted; the raw
 /// samples of the same request are ingested.
 #[test]
-fn an_envelope_point_without_a_view_is_rejected_alone() {
+fn a_state_point_without_a_view_is_rejected_alone() {
     let point = || vec![state_point(vec![text("region", "a")], &[1], 1)];
     let unnamed = metric(
         "data",
@@ -1326,12 +1326,12 @@ fn an_envelope_point_without_a_view_is_rejected_alone() {
     assert_eq!(decoded.samples.len(), 1);
     assert_eq!(decoded.samples[0].value, 1.5);
     assert_eq!(decoded.rejected_points(), 2);
-    assert_eq!(decoded.sketch_points_without_view, 2);
+    assert_eq!(decoded.state_points_without_view, 2);
     assert!(decoded.view_states.views.is_empty());
     assert!(decoded
         .rejection_message()
         .unwrap()
-        .contains("sketch.envelope"));
+        .contains("asap.state"));
 }
 
 /// The label set each OTLP point gets, over the shared contract crate's

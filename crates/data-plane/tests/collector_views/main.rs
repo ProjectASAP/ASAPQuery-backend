@@ -304,7 +304,7 @@ fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) ->
                     attributes: [
                         text("job", state.job),
                         KeyValue {
-                            key: "sketch.envelope".into(),
+                            key: "asap.state".into(),
                             value: Some(AnyValue {
                                 value: Some(any_value::Value::BytesValue(
                                     asap_collector_contract::StateSequence {
@@ -737,12 +737,12 @@ async fn a_window_whose_first_states_come_after_a_later_windows_is_stored() {
 }
 
 /// A collector that got late samples of a window it already emitted sends
-/// a correction: a delta of the late samples alone, the next record of the
+/// a late state: a delta of the late samples alone, the next record of the
 /// series' state sequence in that window. It merges into the committed window,
-/// which then answers as if every sample had come on time; the correction
+/// which then answers as if every sample had come on time; the late state
 /// sent again is a duplicate.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_correction_state_merges_into_its_emitted_window() {
+async fn a_late_state_merges_into_its_emitted_window() {
     let (plan, node, width_ms, alpha) = plan();
     let time_ms = query_time_ms();
     let expected = built_here(&plan, time_ms).await;
@@ -757,7 +757,7 @@ async fn a_correction_state_merges_into_its_emitted_window() {
     let (on_time, late) = whole.split_at(whole.len() * 2 / 3);
     emitted[newest].asapv1 = sketch_state(alpha, on_time);
     assert_eq!(post(&app, body(&plan, node, width_ms, &emitted)).await, 0);
-    let correction = || State {
+    let late_state = || State {
         job: "a",
         end_ms: time_ms,
         asapv1: sketch_state(alpha, late),
@@ -765,11 +765,11 @@ async fn a_correction_state_merges_into_its_emitted_window() {
         sequence: 1,
     };
     assert_eq!(
-        post(&app, body(&plan, node, width_ms, &[correction()])).await,
+        post(&app, body(&plan, node, width_ms, &[late_state()])).await,
         0
     );
     assert_eq!(
-        post(&app, body(&plan, node, width_ms, &[correction()])).await,
+        post(&app, body(&plan, node, width_ms, &[late_state()])).await,
         0
     );
     let line = |outcome: &str| {
@@ -1082,11 +1082,11 @@ fn outcome_line(node: usize, outcome: &str) -> String {
     format!("asap_collector_states_total{{node_id=\"{node}\",outcome=\"{outcome}\"}}")
 }
 
-/// Two corrections of one window with equal bytes (two late samples of
+/// Two late states of one window with equal bytes (two late samples of
 /// equal value) are two records, sequences 1 and 2: both merge, and the
 /// window answers as the one full of all its samples does.
 #[tokio::test(flavor = "multi_thread")]
-async fn corrections_with_equal_bytes_both_merge() {
+async fn late_states_with_equal_bytes_both_merge() {
     let (plan, node, width_ms, alpha) = plan();
     let time_ms = query_time_ms();
     let late = [(time_ms - 1, 1.0e6)];
@@ -1106,14 +1106,14 @@ async fn corrections_with_equal_bytes_both_merge() {
         common::get(&one_app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(status, StatusCode::OK, "{expected}");
 
-    // The on-time full, then the two corrections in two requests.
+    // The on-time full, then the two late states in two requests.
     let (app, state) = collector_data_plane(&plan, node);
     let emitted = states(alpha, width_ms, time_ms);
     assert_eq!(post(&app, body(&plan, node, width_ms, &emitted)).await, 0);
     for sequence in [1, 2] {
-        let correction = record(alpha, "a", time_ms, &late, 1, sequence);
+        let late_state = record(alpha, "a", time_ms, &late, 1, sequence);
         assert_eq!(
-            post(&app, body(&plan, node, width_ms, &[correction])).await,
+            post(&app, body(&plan, node, width_ms, &[late_state])).await,
             0
         );
     }
