@@ -49,7 +49,7 @@ use asap_executor::planner::summary_type::ExactKind;
 use asap_executor::summary_kernels::factory::create_planner_accumulator;
 use asap_executor::values::{Batch, SchemaRef, StateColumn, Value};
 use asap_executor::AggregateCore;
-use common::{StateKind, ViewStateBatch, MAX_TIME_MS};
+use common::{FullOrDelta, ViewStateBatch, MAX_TIME_MS};
 use internal_metrics::Metrics;
 use storage::persist::Asapv1Decoder;
 use storage::series_ids::{intern_pairs, Series};
@@ -219,7 +219,7 @@ pub(crate) struct ArrivedState {
     pub instance_id: u64,
     /// Its place in its state sequence.
     pub sequence: u64,
-    pub kind: StateKind,
+    pub full_or_delta: FullOrDelta,
     pub state: Arc<dyn AggregateCore>,
 }
 
@@ -252,8 +252,8 @@ impl ArrivedState {
             Some(state_sequence) if self.sequence <= state_sequence.last_sequence => {
                 Applies::Duplicate
             }
-            Some(state_sequence) => match self.kind {
-                StateKind::Delta { base_sequence }
+            Some(state_sequence) => match self.full_or_delta {
+                FullOrDelta::Delta { base_sequence }
                     if base_sequence == state_sequence.last_sequence =>
                 {
                     state_sequence.last_sequence = self.sequence;
@@ -261,8 +261,8 @@ impl ArrivedState {
                 }
                 _ => Applies::Ahead,
             },
-            None => match self.kind {
-                StateKind::Full => {
+            None => match self.full_or_delta {
+                FullOrDelta::Full => {
                     let state_sequence = StateSequence {
                         instance_id: self.instance_id,
                         last_sequence: self.sequence,
@@ -276,7 +276,7 @@ impl ArrivedState {
                     }
                     Applies::Merged
                 }
-                StateKind::Delta { .. } => Applies::Ahead,
+                FullOrDelta::Delta { .. } => Applies::Ahead,
             },
         }
     }
@@ -299,7 +299,7 @@ struct Held {
 /// One installed collector view.
 struct CollectorView {
     group: usize,
-    key: ViewStateKey,
+    view_state_key: ViewStateKey,
     /// The metric its `Scan` reads: its rows' `__name__`.
     source_metric: String,
     width_ms: i64,
@@ -469,7 +469,7 @@ impl CollectorViews {
                 id,
                 CollectorView {
                     group,
-                    key: view.view_state_key().clone(),
+                    view_state_key: view.view_state_key().clone(),
                     source_metric,
                     width_ms,
                     decoder,
@@ -484,7 +484,7 @@ impl CollectorViews {
         Ok(Self {
             view_of_key: installed
                 .iter()
-                .map(|(&id, view)| (view.key.clone(), id))
+                .map(|(&id, view)| (view.view_state_key.clone(), id))
                 .collect(),
             view_of_group: installed
                 .iter()
@@ -510,7 +510,7 @@ impl CollectorViews {
         for states in batch.views {
             // The installed view of the state's key; `None` (counted and
             // logged as one view) when the installed plan has none.
-            let installed = self.view_of_key.get(&states.key).copied();
+            let installed = self.view_of_key.get(&states.view_state_key).copied();
             let instance_id = states.collector_instance_id;
             let mut reject = |reason: &'static str, count: u64, detail: &dyn Fn() -> String| {
                 if count == 0 {
@@ -521,14 +521,14 @@ impl CollectorViews {
                 self.log_rejection(installed, reason, detail);
             };
             let count = |series: &[common::CollectorSeriesStates]| -> u64 {
-                series.iter().map(|s| s.records.len() as u64).sum()
+                series.iter().map(|s| s.states.len() as u64).sum()
             };
             let Some(node_id) = installed else {
                 reject(reject::UNKNOWN_VIEW, count(&states.series), &|| {
                     format!(
                         "no collector view of the installed plan has view state key {:?} \
                          (sent as node {} of plan {})",
-                        states.key, states.node_id, states.plan_id
+                        states.view_state_key, states.node_id, states.plan_id
                     )
                 });
                 continue;
@@ -536,7 +536,7 @@ impl CollectorViews {
             let view = &self.views[&node_id];
             for series in states.series {
                 if series.labels.get("__name__") != Some(&view.source_metric) {
-                    reject(reject::NAME, series.records.len() as u64, &|| {
+                    reject(reject::NAME, series.states.len() as u64, &|| {
                         format!("a series' __name__ is not {}", view.source_metric)
                     });
                     continue;
@@ -547,7 +547,7 @@ impl CollectorViews {
                     .map(|(name, value)| (name.as_str(), value.as_str()))
                     .collect();
                 let interned = intern_pairs(&labels);
-                for record in series.records {
+                for record in series.states {
                     let end_ms = record.window_end_ms;
                     if end_ms.rem_euclid(view.width_ms) != 0
                         || record.window_start_ms != end_ms - view.width_ms
@@ -578,7 +578,7 @@ impl CollectorViews {
                         end_ms,
                         instance_id,
                         sequence: record.sequence,
-                        kind: record.kind,
+                        full_or_delta: record.full_or_delta,
                         state,
                     });
                 }
@@ -1231,9 +1231,9 @@ mod tests {
             end_ms,
             instance_id,
             sequence,
-            kind: match sequence {
-                0 => StateKind::Full,
-                n => StateKind::Delta {
+            full_or_delta: match sequence {
+                0 => FullOrDelta::Full,
+                n => FullOrDelta::Delta {
                     base_sequence: n - 1,
                 },
             },
