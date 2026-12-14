@@ -60,18 +60,18 @@ Terms, as in ASAPPlanner (`asap-types`):
   and `node_id` are logged only.
 - **Collector sub-DAG**: the nodes of the installed plan assigned to the
   collector (§1) and the edges between them, as a `PhysicalASAPDAG` whose
-  `roots` are its outputs.
+  `roots` are the collector views.
 - **Cut edge**: an edge whose producer is in the collector sub-DAG and whose
-  consumer is not. Its producer is an **output** of the sub-DAG.
+  consumer is not. Its producer is a **root** of the sub-DAG.
 - **Leaf view**: a view whose only inputs, down to a raw `Scan`, are
   per-series filters; v1's collector sub-DAGs are leaf views.
 - **Tumbling window**: a window of fixed width `w` on multiples of `w`; the
   window ending at `e` covers `(e − w, e]`.
 - **State**: the summary of one series in one window; a sketch state is
   `asap_sketchlib`'s ASAPv1 bytes, an exact accumulator's is framed (§1).
-- **Collector view**: an output of the collector sub-DAG that is not a
+- **Collector view**: a root of the collector sub-DAG that is not a
   `Scan`: a materialized view the collector builds instead of the backend;
-  the backend only stores and reads it. A `Scan` output is the raw path.
+  the backend only stores and reads it. A cut `Scan` is the raw path.
 
 Scope:
 
@@ -92,15 +92,15 @@ Scope:
 
 ```text
                       ┌───────────────────────────────── collector ─────────────────────────────────┐
- application ─ OTLP ─▶│ receiver ─┬─▶ collector_views (planner_views) ─────────────────▶ OTLP exporter│─┐ sketch path
+ application ─ OTLP ─▶│ receiver ─┬─▶ collector_views (collector-views.json) ──────────────▶ OTLP exporter│─┐ sketch path
                       │           └─▶ raw_forward (drops metrics with backend_reads_raw = false) ─▶ ...│─┤ raw path
                       └─────────────────────────────────────────────────────────────────────────────┘ │
    collector --print-capabilities ─▶ capabilities.json            ▲ collector-views.json          │
                                                │                      │                               ▼
  workload ─▶ control-plane ─▶ InstallablePlan ─┼──────────────────────┼──────▶ data-plane  POST /v1/metrics
               │ (asap-planner)                 ▼                      │         otlp: one walk, Schema + Dictionary decoded once; branch at the Record:
-              └─ collector view rule (reads capabilities.json) ───────┘         ├─ point without sketch.envelope ─▶ Point ─▶ PrecomputeEngine::try_ingest
-                 (same collector-views.json) ────────────────────────────▶      └─ point with sketch.envelope ─▶ ViewStateBatch
+              └─ collector view rule (reads capabilities.json) ───────┘         ├─ point without asap.state ─▶ Point ─▶ PrecomputeEngine::try_ingest
+                 (same collector-views.json) ────────────────────────────▶      └─ point with asap.state ─▶ ViewStateBatch
                                                                                     ─▶ InstalledPrecompute::ingest_collector_states ─▶ committer ─▶ storage::ViewStore
 ```
 
@@ -108,10 +108,10 @@ Scope:
 |---|---|---|
 | Capabilities | ASAPCollector-public (`asap_sketches --print-capabilities`) | Declares, in the planner's vocabulary, what the collector can run and how series are placed on its instances (§1) |
 | Collector view rule | `crates/control-plane` | Assigns nodes of the installed plan to the collector bottom-up against the capabilities and cuts the collector sub-DAG; the only copy of the rule |
-| Collector-views file | `CollectorViewsFile` in `crates/common` (the data plane reads it); written by `crates/control-plane` (`--emit-collector-views`) | The collector sub-DAG, its outputs, the plan id, which metrics the backend still reads raw |
-| `collector_views` processor | ASAPCollector-public | Config `planner_views: <path>`. Loads the file at start, runs the sub-DAG on the embedded executor (v1: each leaf view's per-series states), writes the view identity into metric metadata (`asap.plan_id`, `asap.node_id`, `asap.view_state_key`), exports summary points with `sketch.envelope` |
-| `raw_forward` processor | ASAPCollector-public | Config `planner_views: <path>`. Forwards raw samples to the backend, except metrics the file marks `backend_reads_raw: false` |
-| OTLP adapter | `crates/adapters/ingest/otlp` | Decodes Schema and Dictionary as for raw samples; a point with `sketch.envelope` becomes a `common::ViewStateBatch` record; never reads the sketch bytes |
+| Collector-views file | `CollectorViewsFile` in `crates/common` (the data plane reads it); written by `crates/control-plane` (`--emit-collector-views`) | The collector sub-DAG (its roots are the collector views), the plan id, which metrics the backend still reads raw |
+| `collector_views` processor | ASAPCollector-public | Config `collector_views: <path>`. Loads the file at start, runs the sub-DAG on the embedded executor (v1: each leaf view's per-series states), writes the view identity into metric metadata (`asap.plan_id`, `asap.node_id`, `asap.view_state_key`), exports summary points with `asap.state` |
+| `raw_forward` processor | ASAPCollector-public | Config `collector_views: <path>`. Forwards raw samples to the backend, except metrics the file marks `backend_reads_raw: false` |
+| OTLP adapter | `crates/adapters/ingest/otlp` | Decodes Schema and Dictionary as for raw samples; a point with `asap.state` becomes a `common::ViewStateBatch` record; never reads the sketch bytes |
 | Collector-state ingest | `crates/precompute` | Finds the view by `(plan_id, node_id)`, checks the key, stages, deduplicates and merges a request's states, commits their windows when the request ends, and merges later states into committed windows within retention (beyond it, drops them). The precompute skip of collector views is an engine option (`PrecomputeOptions::collector`), set from the file by the data plane's `--collector-views` |
 
 **Raw path.** The raw path stays (decision 3) for every metric the backend
@@ -220,7 +220,7 @@ the limits that belong to one operator. Version 3 is the first with
   `{"labels": ["service"]}`: all series with equal values of those labels
   reach one instance.
 - `window_close_delay_ms`: the longest time after a window's end before the
-  collector emits it: the 5 s idle-close grace plus the 1 s timer period.
+  collector emits it: the 5 s wait for points still queued upstream plus the 1 s timer period.
   The backend commits a window when its states arrive (§6), so it does not
   wait this long to commit; it uses the delay, which the control plane
   copies into the collector-views file, to close a stopped collector's
@@ -255,13 +255,13 @@ assigned if and only if all of these hold:
    (`backend_reads_raw: true`).
 
 The assigned nodes form the maximal collector sub-DAG. Each cut edge's
-producer is an output: a `Scan` output is the raw path (its metric is
-`backend_reads_raw: true`); any other output must be a materialized view
+producer is a root of the sub-DAG: a `Scan` is the raw path (its metric is
+`backend_reads_raw: true`); any other root must be a materialized view
 whose result has a wire encoding, a state (ASAPv1 for a sketch) or an exact
-value. An output that is not a materialized view would have to feed a
+value. A root that is not a materialized view would have to feed a
 backend run at ingestion time, which is future work with partial
 aggregation; v1 unassigns it and the nodes above it, and repeats until every
-output is a `Scan` or a view.
+root is a `Scan` or a view.
 
 With today's capabilities the rule gives back the leaf rule: the only
 operators are `Scan`, `Filter` and a `PerEntity` chain, and the chain is a
@@ -321,57 +321,56 @@ does it start from the collector view's windows.
 
 The control plane copies the collector sub-DAG from the installed `dag`
 (nodes unchanged, node ids included, and the edges between them; a `Scan`
-that feeds no collector node is left out), lists its collector views as
-`outputs`, and sets `roots = outputs`, `scalar_roots = []`. It writes one JSON file, with the planner types'
+that feeds no collector node is left out), sets its `roots` to the
+collector views and `scalar_roots = []`. It writes one JSON file, with the planner types'
 own serde:
 
 ```json
-{"planner_wire_version": 16,
+{"installable_plan_wire_version": 16,
  "plan_id": "<PhysicalASAPDAG::plan_id() of the installed plan>",
  "backend_reads_raw": {"data": true, "data_total": true},
  "window_close_delay_ms": 6000,
- "outputs": [<node id>, ...],
  "dag": <PhysicalASAPDAG>}
 ```
 
-- `outputs` are the collector views, named explicitly rather than assumed
-  to be a chain at the root: the backend ingests exactly these nodes'
-  results, and nothing else in `dag` leaves the collector.
+- `dag.roots` are the collector views: the backend ingests exactly these
+  nodes' results, and nothing else in `dag` leaves the collector.
 - `backend_reads_raw` lists every metric a `Scan` of the plan reads.
-- `window_close_delay_ms` is the capabilities' value, copied unchanged.
+- `window_close_delay_ms` is the capabilities' value, copied unchanged;
+  it is required.
   The data plane closes a stopped collector's windows on its clock after
   it plus a skew allowance (§6, Idle close); the collector accepts the
   field and ignores it.
 
 The collector loads the file once at start (a plan change is a collector
 restart, decision 14). The data plane takes the same file with
-`--collector-views`: its `outputs` become the
+`--collector-views`: its `dag.roots` become the
 precompute engine's collector-view option (the skip lives in the ingest
 engine, not in the data plane), and the engine refuses the file, at start and
 on each install, when its `plan_id` differs from the installed plan's. The
 engine then compiles each refresh group without the collector sub-DAG's nodes
 (and without a `Scan` only they read). The data plane reads neither
-`planner_wire_version` (the collector checks it); it takes the metrics it
+`installable_plan_wire_version` (the collector checks it); it takes the metrics it
 still reads raw from `backend_reads_raw` (the collector's raw forward uses
 the same field), so the two sides cannot disagree. The query engine is unchanged; it reads a collector view
 from the store like any other.
 
 ### 3. The collector: load, check, build, stamp
 
-At start, with `planner_views: <path>` in its processor config, the
+At start, with `collector_views: <path>` in its processor config, the
 `collector_views` processor:
 
-1. **Loads** the file into the planner types. A `planner_wire_version`
+1. **Loads** the file into the planner types. An `installable_plan_wire_version`
    other than its pinned `asap-types` writes is a load error.
 2. **Checks that it can execute the sub-DAG**, and refuses to start,
    naming the node and the first failing field, unless every node and its
    arguments are within the collector's own capabilities (the same table
-   `--print-capabilities` prints). In v1 that means each output is a
+   `--print-capabilities` prints). In v1 that means each root is a
    `SummaryTumblingWindowChain` over a `Scan` of `TimeSeries { metric }`,
    with only label `Filter`s between them. It does not check *whether* a
    node should be on the collector (timing, placement): that is the control
    plane's rule, written once.
-3. **Reads each output's key** with `materialized_views()` on the sub-DAG
+3. **Reads each root's key** with `materialized_views()` on the sub-DAG
    and `view_state_key()`: the key depends only on the view node, so it
    equals the installed plan's.
 4. **Builds** each view on the embedded executor (§7): sketch and parameters from θ (an out-of-range
@@ -384,12 +383,12 @@ At start, with `planner_views: <path>` in its processor config, the
    Resource and Scope, whose `metadata` carries `(plan_id, node_id, key)`
    and whose name is `<metric>.asap_view.<node_id>` (§4). The series'
    Resource, Scope and point attributes are copied unchanged, so the
-   Dictionary entries are the raw forward's. `SketchEnvelope` carries the
+   Dictionary entries are the raw forward's. `StateEnvelope` carries the
    view identity in place of `agg_id`; the OTAP codec writes it through
    `MetricView::metadata` (empty today) and reads it back, and
    `window_merge` keys series by it.
 
-Lateness is tracked per run group, one group per (metric, window width), not
+Lateness is tracked per refresh group, one group per (metric, window width), not
 per view: a sample that a view's matchers exclude still moves its group's
 watermark, and a sample of a window the group has closed is dropped and
 counted. A value that one view's sketch refuses (for example a NaN, or a
@@ -397,7 +396,7 @@ value a DDSketch cannot index) is dropped for the whole group, so the views
 of a group stay equal on the samples they fold.
 
 `asap_sketches` keeps serving hand-written configs only and does not take
-`planner_views`; the file is the only source of truth for `collector_views`.
+`collector_views`; the file is the only source of truth for `collector_views`.
 The pipeline YAML names one `collector_views` node and one `raw_forward`
 node and does not change with the plan.
 
@@ -409,9 +408,9 @@ plan does not read).
 
 OTAP splits a metrics stream into three tiers by rate of change: **Schema**
 (per metric), **Dictionary** (per series), **Record** (per point). For any
-collector view (any output of the collector sub-DAG) the tiers map as:
+collector view (any non-`Scan` root of the collector sub-DAG) the tiers map as:
 
-- **Schema** = the output node's identity: `(plan_id, node_id,
+- **Schema** = the view node's identity: `(plan_id, node_id,
   ViewStateKey)`.
 - **Dictionary** = the key columns of the node's `output_schema`. For a
   per-series view they are the series labels, identical to the raw
@@ -424,15 +423,15 @@ structure of raw samples; only the Record content differs:
 
 | Tier | Raw samples | Collector view states | `ViewStateBatch` | Backend handling |
 |---|---|---|---|---|
-| Schema (per metric) | `Metric`: name, type, unit | the source metric's unit and description; name `<metric>.asap_view.<node_id>`, type Summary; `metadata`: `asap.plan_id`, `asap.node_id`, `asap.view_state_key`, `asap.producer_epoch` | `views[]`: `plan_id`, `node_id`, `key`, `producer_epoch` | Find the view by the key, check the name |
+| Schema (per metric) | `Metric`: name, type, unit | the source metric's unit and description; name `<metric>.asap_view.<node_id>`, type Summary; `metadata`: `asap.plan_id`, `asap.node_id`, `asap.view_state_key`, `asap.collector_instance_id` | `views[]`: `plan_id`, `node_id`, `view_state_key`, `collector_instance_id` | Find the view by the key, check the name |
 | Dictionary (per series) | Resource + Scope + point attributes → labels | identical: the source samples' Resource, Scope and point attributes, as received | `views[].series[].labels` | The raw path's label function; interned as the raw path interns |
-| Record (per point) | `time_unix_nano` + value | window `(start_time_unix_nano, time_unix_nano]`; point attribute `sketch.envelope` (the state bytes behind the record's sequence frame: sequence, full or delta, base) | `series[].records[]`: `window_end_ms`, `state_bytes`, `sequence`, `kind` | Stage, apply by state sequence, merge, commit (§6, §8) |
+| Record (per point) | `time_unix_nano` + value | window `(start_time_unix_nano, time_unix_nano]`; point attribute `asap.state` (the state bytes behind the record's sequence frame: sequence, full or delta, base) | `series[].states[]`: `window_end_ms`, `state_bytes`, `sequence`, `full_or_delta` | Stage, apply by state sequence, merge, commit (§6, §8) |
 
 **Which view.** A record belongs to its Metric entry, whose metadata
 carries the view identity, so every record names its view through its
 metric, with no per-record identity attribute. Two views over one source
 metric (DDSketch α 0.05 and KLL, or two window widths) are two Metric
-entries. A state adds to its point `sketch.envelope`, which holds its place
+entries. A state adds to its point `asap.state`, which holds its place
 in its state sequence in a binary frame in front of its state bytes (§8); it is
 no label.
 
@@ -476,7 +475,7 @@ Where each planner field travels:
 | `view_coverage.selection` | not sent: the collector applies the `Scan`'s predicates; the backend knows the view's selection from `(plan_id, node_id)` |
 | `Scan` `TimeSeries.metric` | Schema: the name prefix; `__name__` of the stored labels |
 | `$promql_series_identity` | Dictionary: built by the label function |
-| the view's `state` column | Record: `sketch.envelope` |
+| the view's `state` column | Record: `asap.state` |
 
 A chain view's selection carries no time column: its rows are indexed by
 `window_end`, and the time part appears only on the `TimeRange` above it.
@@ -492,16 +491,16 @@ erDiagram
         node_id PhysicalASAPNodeId "the output node (collector view)"
         key ViewStateKey "definition_id, window, logical_properties"
         name string "metric.asap_view.node_id"
-        producer_epoch u64 "asap.producer_epoch (section 8)"
+        collector_instance_id u64 "asap.collector_instance_id (section 8)"
     }
     KEY{
         labels LabelSet "key columns of output_schema; per-series view: series labels, __name__ = Scan metric"
     }
     RECORD{
         window_end_ms i64 "inclusive; start = end - width"
-        state_bytes bytes "sketch.envelope behind its sequence frame: a full or a delta state"
+        state_bytes bytes "asap.state behind its sequence frame: a full or a delta state"
         sequence u64 "sequence frame; 0 for a full (section 8)"
-        kind StateKind "sequence frame: full, or delta with its base"
+        full_or_delta FullOrDelta "sequence frame: full, or delta with its base"
     }
 ```
 
@@ -536,7 +535,7 @@ planner's selection algebra writes PromQL `m[5m]` the same way: lower
   `ViewInstanceKey::window_ms` is `(start, end]`.
 - **Collector: must change.** `WindowState::init_window` and
   `advance_window` put a sample at `t` in `[⌊t / w⌋ · w, ⌊t / w⌋ · w + w)`,
-  and `SketchEnvelope` documents `window_start_ms` as inclusive and
+  and `StateEnvelope` documents `window_start_ms` as inclusive and
   `window_end_ms` as exclusive. At 10 Hz with 5 s windows every 50th sample
   lies on a boundary, and the two sides put it in different windows.
 
@@ -549,7 +548,7 @@ The collector change:
    (today an out-of-order sample lands in the active window). It goes to its
    own window while that window is open, and is dropped and counted once it
    is closed.
-3. `SketchEnvelope` and the OTLP point times use `(start, end]`; the
+3. `StateEnvelope` and the OTLP point times use `(start, end]`; the
    `sketch.window_start_ms` / `sketch.window_end_ms` attributes are removed.
 4. Matchers (name, `=` or `!=`, value; `__name__` for the metric) go to
    `PrecomputeConfig::matchers`, which the runtime already evaluates.
@@ -559,17 +558,17 @@ The collector change:
 `POST /v1/metrics` decodes the request once, in the `otlp` adapter's one
 walk: Resource, Scope and Metric (Schema) and the point attributes
 (Dictionary) are read by the raw path's code. The walk branches only at the
-Record: a data point with a `sketch.envelope` bytes attribute is a
+Record: a data point with an `asap.state` bytes attribute is a
 collector state, every other point a raw sample, as today. A request may
 carry both.
 
 For a state, the adapter reads the view identity from its Metric's
 `metadata` and refuses the request (400) when one of `asap.plan_id`,
 `asap.node_id`, `asap.view_state_key` is missing or does not parse. Labels
-come from the raw path's label function (§4), without `sketch.envelope`,
+come from the raw path's label function (§4), without `asap.state`,
 with `__name__` = the source metric (the name before `.asap_view.`). States
 are grouped by view metric, then by labels, into one `ViewStateBatch` per
-request. A `sketch.envelope` point outside a view metric is rejected and
+request. An `asap.state` point outside a view metric is rejected and
 counted alone; the rest of the request is ingested.
 
 The ingest engine then, per view and record:
@@ -592,9 +591,9 @@ The ingest engine then, per view and record:
    already staged is rejected (`reason="merge"`).
 5. **Stage, dedup, merge, commit**, below.
 
-Every rejection increments `asap_collector_states_rejected_total{view,
+Every rejection increments `asap_collector_states_rejected_total{node_id,
 reason}` (a node id the plan has no collector view for is counted under
-`view="unknown"`) and logs once per view and reason per minute; the request still
+`node_id="unknown"`) and logs once per view and reason per minute; the request still
 returns 200 with the counts, as the raw OTLP route reports `rejected`.
 
 **Request order.** `POST /v1/metrics` stages a request's states before it
@@ -609,22 +608,22 @@ touch through the precompute committer, the same path that commits a
 window it built (readers, `RefreshTaskGraph` ordering, persistence and the
 memory budget all apply). The request is answered once those windows are
 committed, so a window is queryable as soon as its first states arrive:
-no commit grace (states arrive within a second of the window's end).
+no extra commit wait (states arrive within a second of the window's end).
 
 - **Duplicates.** While a window is within its view's retention, committed
   or not, the engine keeps, per `(view, series, window)`, each state sequence's
-  producer epoch and last applied sequence (§8). A record whose
-  `(epoch, sequence)` was already applied is ignored and counted
+  collector instance id and last applied sequence (§8). A record whose
+  `(instance id, sequence)` was already applied is ignored and counted
   (`duplicate`), so a request sent twice merges nothing twice. Two records
   with equal bytes but different sequences are two records.
-- **Second states.** A full of a new epoch for a `(view, series, window)`
+- **Second states.** A full of a new instance id for a `(view, series, window)`
   is merged into the staged one (sketch merge): a collector that restarted
   inside a window, or two collectors that each saw part of one series.
   Each state sequence covers other samples. A delta is merged only onto its base
   (§8).
-- **Corrections.** A collector that gets late samples of a window it
+- **Late states.** A collector that gets late samples of a window it
   already emitted sends, while the window is within the view's retention,
-  a correction: a delta built from the late samples alone, on the same
+  a late state: a delta built from the late samples alone, on the same
   view metric, series and window, with the state sequence's next sequence (§8).
   It merges into the window through the later-states path below, and the
   window ends as if every sample had come on time.
@@ -635,7 +634,7 @@ no commit grace (states arrive within a second of the window's end).
   retention they are merged into the committed window, which is replaced
   in the view store and in its file, the change is merged into the windows
   of the groups reading the view, and cached query results that read it
-  become stale (`late_merged`). The window so converges to the state one
+  become stale (`merged_late`). The window so converges to the state one
   request with every state would give.
 - **Idle close.** While no state arrives, a view's windows also close on
   the engine's monotonic clock, as decision 5 of the repo layout closes an
@@ -649,14 +648,14 @@ no commit grace (states arrive within a second of the window's end).
   stopped collector) is stored
   empty, as ASAPQuery-backend stores an idle window it builds itself, so a
   query over the gap answers from the samples there were; states or
-  corrections coming later merge into it (decision 20).
+  late states coming later merge into it (decision 20).
 - **Order.** A window that gets its first states after a later window of
   its view was committed (a collector lagging more than a window behind
   another) is stored behind the newest, within the view's retention, and
   the windows of the groups reading the view that cover it are computed
-  again from the views as they then stand (`late_merged`). States of a
+  again from the views as they then stand (`merged_late`). States of a
   window past the view's retention are dropped and counted
-  (`late_dropped`). A histogram of arrival delay (`end` to arrival) per
+  (`dropped_late`). A histogram of arrival delay (`end` to arrival) per
   view shows how late states come.
 
 A group of views that reads a collector view closes a window only behind
@@ -664,9 +663,9 @@ every group it reads; a view started by no metric starts with the collector
 view, and one started earlier skips to the collector view's first window.
 
 **Duplicates do not depend on bytes.** The duplicate check reads the
-record's `(epoch, sequence)`, not its bytes: the executor shrinks sealed
+record's `(instance id, sequence)`, not its bytes: the executor shrinks sealed
 states, so two implementations give different bytes for equal states, and
-two different corrections can have equal bytes (two late samples of equal
+two different late states can have equal bytes (two late samples of equal
 value). Neither changes what is applied.
 
 ### 7. The collector runs `asap-executor`
@@ -729,23 +728,23 @@ section maps it onto collector views.
 
 **State sequence.** A state sequence is the sequence of records one collector instance
 sends for one `(view, series, window)`. The instance is named by its
-**producer epoch**, a random 64-bit number drawn when the collector starts;
-a restarted collector has a new epoch and new state sequences. Within a state sequence
+**collector instance id**, a random 64-bit number drawn when the collector starts;
+a restarted collector has a new instance id and new state sequences. Within a state sequence
 the records are numbered 0, 1, 2, …: record 0 is a **full** (the state of
 the samples the instance had folded into that window when it sent it) and
 every later record is a **delta** on the record before it.
 
 | Reference tier | Required information | Collector views |
 |---|---|---|
-| Schema | aggregation kind, parameters, encoding, policy | `asap.plan_id`, `asap.node_id`, `asap.view_state_key` (§4), and `asap.producer_epoch` (decimal text): one epoch per collector instance, so per view metric |
+| Schema | aggregation kind, parameters, encoding, policy | `asap.plan_id`, `asap.node_id`, `asap.view_state_key` (§4), and `asap.collector_instance_id` (decimal text): one instance id per collector instance, so per view metric |
 | Dictionary | series | the received Resource, Scope and point attributes (§4) |
-| Record | window, full/delta, payload, producer/epoch, sequence, base for deltas | window times and `sketch.envelope`: the sequence frame (kind, sequence, base for deltas) in front of the state bytes (ASAPv1 for a sketch, framed for an exact accumulator) |
+| Record | window, full/delta, payload, collector instance id, sequence, base for deltas | window times and `asap.state`: the sequence frame (kind, sequence, base for deltas) in front of the state bytes (ASAPv1 for a sketch, framed for an exact accumulator) |
 
 A full has sequence 0 and no base; a delta has sequence `n ≥ 1` and base
 `n − 1`.
 
 **Sequence frame.** The kind, sequence and base travel in a binary frame in
-front of the record's state bytes, in `sketch.envelope`:
+front of the record's state bytes, in `asap.state`:
 
 ```text
 [ 0xA1 | flags:u8 (bit 0: delta) | sequence:uleb128
@@ -755,34 +754,34 @@ front of the record's state bytes, in `sketch.envelope`:
 `0xA1` is the frame's marker (high nibble `0xA`) and version (low nibble,
 1). An ASAPv1 envelope starts with `b'A'` (`0x41`), so a bare ASAPv1 state
 is never read as a frame. A full costs 3 bytes (`A1 00 00`), a delta below
-sequence 128 costs 4. The producer epoch stays metric metadata: it is the
+sequence 128 costs 4. The collector instance id stays metric metadata: it is the
 same for every point of a metric, so it is sent once per metric (about 40
 bytes) rather than once per record (a random `u64` is a 10-byte varint);
 the frame would be cheaper only for metrics of fewer than about four
-records. A record whose `sketch.envelope` is a bare ASAPv1 state (a
+records. A record whose `asap.state` is a bare ASAPv1 state (a
 collector from before the frame), a frame of another version, unknown
 flags, or a kind that does not match its sequence and base, is refused with
-the request (400), as a record without `sketch.envelope` is. A later frame
+the request (400), as a record without `asap.state` is. A later frame
 version is a new low nibble; a reader refuses versions it does not know.
 
 On the golden test's on-time states (three messages of 80 DDSketch states,
 OTLP protobuf), the state sequence as three point attributes cost 48.7 bytes per
 state over no state sequence (215.9 to 264.6 bytes, +22.6%); as the frame plus the
-metric's epoch it costs 3.8 (219.7 bytes, +1.8%).
+metric's instance id it costs 3.8 (219.7 bytes, +1.8%).
 
-**Example.** The collector, epoch `9241…`, emits the window `(0 s, 5 s]` of
+**Example.** The collector, instance id `9241…`, emits the window `(0 s, 5 s]` of
 series `{job="a"}` of view 1 three times:
 
 | Record | Kind | Sequence | Base | Payload |
 |---|---|---|---|---|
 | open-window emission at 2 s | full | 0 | – | state of the samples in `(0 s, 2 s]` |
 | emission at close, 5 s | delta | 1 | 0 | state of the samples in `(2 s, 5 s]` |
-| correction, 7 s (late sample at 4.5 s) | delta | 2 | 1 | state of that sample |
+| late state, 7 s (late sample at 4.5 s) | delta | 2 | 1 | state of that sample |
 
 **What a delta holds.** A delta is the state of the samples the state sequence
 folded since its previous record, in the view's own ASAPv1 encoding, and
 the receiver applies it with the view kernel's merge. The collector keeps
-no closed window's state to diff against: each emission seals the window's
+no closed window's state to diff against: each emission finishes the window's
 current run, and the next sample starts a new one.
 
 - **DDSketch.** A DDSketch of the new samples is exactly their bucket-count
@@ -801,10 +800,10 @@ current run, and the next sample starts a new one.
   have sent at close, but its quantiles are within the view's bound. The
   alternative, a full KLL replacing the state sequence at each emission, would
   make the collector keep every closed window's KLL for the view's
-  retention (to resend it with a correction), and the backend keep each
+  retention (to resend it with a late state), and the backend keep each
   state sequence's state apart from the others of its series and window (to
   replace one state sequence when a series' window has states from several
-  epochs). Both cost memory on both sides for no accuracy gain, and the
+  instance ids). Both cost memory on both sides for no accuracy gain, and the
   receiver would need a second apply rule.
 
 **When the collector emits.**
@@ -812,7 +811,7 @@ current run, and the next sample starts a new one.
 - **At close** (the default, as today): a window's first emission is at
   its close, a full with sequence 0. With no late samples, every state sequence is
   that one full: the on-time records are today's, plus the three
-  attributes and the epoch.
+  attributes and the instance id.
 - **Open windows** (collector option `open_window_emit_interval_ms`, off by
   default): every interval, the collector also emits each open window that
   folded samples since its last emission. A window's first emission is a
@@ -820,37 +819,37 @@ current run, and the next sample starts a new one.
   the window on the first record (§6), so a query sees the window's samples
   up to the last emission; the final answer equals the one emission at
   close would give (byte-equal for DDSketch, within the bound for KLL).
-- **Corrections**: a late sample of a window still within retention is a
+- **Late states**: a late sample of a window still within retention is a
   delta of that window's state sequence, with its next sequence. The collector
   keeps each window's next sequence per series while the window is within
   the view's retention.
 
 **Receiver rules.** The backend keeps, per `(view, series, window)` while
-the window is within retention, each state sequence's epoch and last applied
+the window is within retention, each state sequence's instance id and last applied
 sequence (per committed window one list sorted by series, 24 bytes per
 state sequence; the states themselves are only the window's merged ones).
 
-**State sequence horizon.** The collector sends a correction for any window
+**State sequence horizon.** The collector sends a late state for any window
 within the view's `retention_ms`, counted back from its newest window, and
 keeps each window's next sequence as long. So the latest time it may still
 send for a window is bounded only by the retention, and the backend keeps
 a window's state sequences for the whole retention too; dropping them sooner would
-apply a correction's delta with no base (held, then incomplete) or a
+apply a late state's delta with no base (held, then incomplete) or a
 repeated full twice. A state of a window past retention is dropped
-(`late_dropped`) before any state sequence rule. For a record of epoch `e` and sequence `n`:
+(`dropped_late`) before any state sequence rule. For a record of instance id `e` and sequence `n`:
 
 | Record | State sequence `e` | Outcome |
 |---|---|---|
 | full, `n = 0` | none | a new state sequence; merged into the window (staged, or the late merge path once committed) |
 | any | last applied ≥ `n` | duplicate: ignored and counted (`duplicate`) |
 | delta, base `n − 1` | last applied = `n − 1` | applied: merged into the window |
-| delta | none (its full has not come: a new epoch, or a backend restart) | **held** for its base |
+| delta | none (its full has not come: a new instance id, or a backend restart) | **held** for its base |
 | delta | last applied < `n − 1` (its base has not come) | **held** for its base |
-| held delta | its base not applied within the reorder wait | **incomplete** |
+| held delta | its base not applied within the base wait | **incomplete** |
 
-A delta is never merged onto a plausible base of another epoch or sequence.
+A delta is never merged onto a plausible base of another instance id or sequence.
 
-**Reorder buffer.** A collector may export concurrently (several requests
+**Base wait.** A collector may export concurrently (several requests
 in flight, and retries), so a state sequence's records can arrive out of order. A
 delta whose base has not been applied is held, per state sequence and sequence,
 and is applied as soon as its base is, followed by the records held after
@@ -890,15 +889,15 @@ collector sends a full checkpoint at these points, and no other:
 1. **Every window.** Each window's state sequence starts with a full, so a lost
    record breaks at most one `(view, series, window)`; the next window is
    complete again.
-2. **Every restart.** A restarted collector has a new epoch, and its first
+2. **Every restart.** A restarted collector has a new instance id, and its first
    record of every window it emits is a full. Its state sequences are new ones:
-   they merge with those of the previous epoch (each covers other samples),
-   and a delta of the new epoch whose full was lost is incomplete, never
-   applied to the previous epoch's state.
+   they merge with those of the previous instance id (each covers other samples),
+   and a delta of the new instance id whose full was lost is incomplete, never
+   applied to the previous instance id's state.
 
 **Delivery.** v1 delivery is at-least-once: the collector's OTLP exporter
 retries a request that failed (a timeout, a 5xx or 429 reply) and the
-backend drops the repeats by `(epoch, sequence)`; the reorder buffer holds
+backend drops the repeats by `(instance id, sequence)`; the base wait holds
 a retried request's successors until it arrives. The backend never asks
 the collector for a full state: there is no resync request (decision 32).
 
@@ -912,9 +911,9 @@ state for the view's retention; it is future work.
 **Composition with the other paths.** A full of a window the idle clock
 closed empty (§6, No states) is a new state sequence and merges in through the
 late merge path; a delta for it with no full is held, and its window is
-incomplete if no full comes within the reorder wait. A
+incomplete if no full comes within the base wait. A
 window stored behind the newest (§6, Order) keeps its state sequences like any
-other. States past retention are dropped (`late_dropped`) before any
+other. States past retention are dropped (`dropped_late`) before any
 state sequence rule.
 
 ## Code interface
@@ -940,9 +939,9 @@ pub struct CollectorViewStates {
     /// `PhysicalASAPDAG::plan_id()` of the plan the collector loaded.
     pub plan_id: String,
     pub node_id: PhysicalASAPNodeId,
-    pub key: ViewStateKey,
-    /// `asap.producer_epoch`: the collector instance that sent the states (§8).
-    pub producer_epoch: u64,
+    pub view_state_key: ViewStateKey,
+    /// `asap.collector_instance_id`: the collector instance that sent the states (§8).
+    pub collector_instance_id: u64,
     pub series: Vec<CollectorSeriesStates>,
 }
 
@@ -952,12 +951,12 @@ pub struct CollectorSeriesStates {
     /// Built by the raw OTLP path's label function; `__name__` is the
     /// source metric.
     pub labels: LabelSet,
-    pub records: Vec<ViewStateRecord>,
+    pub states: Vec<WindowState>,
 }
 
 /// One state in one window `(window_end_ms − width, window_end_ms]` (Record tier).
 #[derive(Debug, Clone, PartialEq)]
-pub struct ViewStateRecord {
+pub struct WindowState {
     /// A state whose start is not `window_end_ms − width` is rejected.
     pub window_start_ms: i64,
     pub window_end_ms: i64,
@@ -968,12 +967,12 @@ pub struct ViewStateRecord {
     /// Its place in its state sequence (sequence frame), 0 for a full.
     pub sequence: u64,
     /// Full, or delta with its base (sequence frame).
-    pub kind: StateKind,
+    pub full_or_delta: FullOrDelta,
 }
 
 /// Whether a record starts its state sequence or applies onto its base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StateKind {
+pub enum FullOrDelta {
     /// Sequence 0: the state sequence's state so far.
     Full,
     /// The state of the samples since `base_sequence` (`sequence − 1`).
@@ -986,10 +985,10 @@ pub struct CollectorStateIngestReport {
     pub staged: u64,
     pub duplicate: u64,
     pub merged: u64,
-    pub late_merged: u64,
-    pub late_dropped: u64,
-    /// Deltas held for their base (§8, reorder buffer): applied when it
-    /// comes, or their window is marked incomplete after the reorder wait.
+    pub merged_late: u64,
+    pub dropped_late: u64,
+    /// Deltas held for their base (§8, base wait): applied when it
+    /// comes, or their window is marked incomplete after the base wait.
     pub held: u64,
     /// Records of a window already incomplete (§8).
     pub incomplete: u64,
@@ -1012,7 +1011,7 @@ impl InstalledPrecompute {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CollectorViewsFile {
-    pub planner_wire_version: u32,
+    pub installable_plan_wire_version: u32,
     /// `PhysicalASAPDAG::plan_id()` of the installed plan.
     pub plan_id: String,
     /// Per metric a `Scan` reads: whether a node off the collector, or a
@@ -1021,9 +1020,8 @@ pub struct CollectorViewsFile {
     /// The capabilities' `window_close_delay_ms`, copied: the data plane
     /// closes a stopped collector's windows after it plus a skew allowance.
     pub window_close_delay_ms: u64,
-    /// The collector views: the cut nodes whose results the backend ingests.
-    pub outputs: Vec<PhysicalASAPNodeId>,
-    /// The collector sub-DAG; `roots = outputs`.
+    /// The collector sub-DAG; its `roots` are the collector views, the cut
+    /// nodes whose results the backend ingests.
     pub dag: PhysicalASAPDAG,
 }
 ```
@@ -1049,10 +1047,10 @@ pub(crate) const FORMAT_VERSION: u32 = 6;
 ```
 
 `common` gains the sequence frame's reader: `unframe_sequence(bytes) ->
-Result<(sequence, StateKind, state_bytes), String>` (and `frame_sequence` for
+Result<(sequence, FullOrDelta, state_bytes), String>` (and `frame_sequence` for
 tests). `CollectorViewOptions` gains `close_wait_ms`, the file's
 `window_close_delay_ms` plus the 2 s skew allowance (the idle close and the
-reorder wait), and `backend_reads_raw`, the file's metrics marked `true`.
+base wait), and `backend_reads_raw`, the file's metrics marked `true`.
 
 ### `crates/adapters/ingest/otlp`
 
@@ -1068,7 +1066,7 @@ pub fn decode(body: &[u8], content_encoding: Option<&str>, limits: &Limits)
 
 pub enum OtlpError {
     // ... existing variants ...
-    /// A point with `sketch.envelope` under a Metric whose metadata lacks
+    /// A point with `asap.state` under a Metric whose metadata lacks
     /// or misstates the view identity; the whole request is refused (400).
     #[error("metric {metric}: view identity: {reason}")]
     ViewIdentity { metric: String, reason: String },
@@ -1077,7 +1075,7 @@ pub enum OtlpError {
 
 The raw points' label function is the one states use, and it follows the
 resource-attribute convention of §4. The raw decoder's skip list of sketch
-payload attributes learns `sketch.envelope`, which now selects the Record
+payload attributes learns `asap.state`, which now selects the Record
 branch.
 
 ### `crates/control-plane`
@@ -1193,15 +1191,15 @@ n5  Project                       (root)
 
 n0 and n1 are assigned (n0 a raw `Scan`; n1 a `PerEntity` chain within
 the capabilities, at ingestion); n2 runs at query time, so the edge n1 → n2
-is cut and n1 is the one output. n0 also feeds q02's and q03's chains,
+is cut and n1 is the one root. n0 also feeds q02's and q03's chains,
 which are not in the capabilities, so the edges from n0 to them are cut
 too and `data` stays raw. The sub-DAG in `collector-views.json` (schemas
 shortened to their field names; the file carries them in full):
 
 ```json
-{"planner_wire_version": 16, "plan_id": "…",
+{"installable_plan_wire_version": 16, "plan_id": "…",
  "backend_reads_raw": {"data": true, "data_total": true},
- "outputs": [1],
+ "window_close_delay_ms": 6000,
  "dag": {
   "nodes": [
     {"id": 0,
@@ -1247,7 +1245,7 @@ per series. Its pipeline config names only the file:
 sketch:
   type: urn:asap:processor:asap_sketches
   config:
-    planner_views: /etc/asap/collector-views.json
+    collector_views: /etc/asap/collector-views.json
 ```
 
 For one series, received with Resource `service.name = "j0"` and point
@@ -1269,7 +1267,7 @@ shortened):
      {"key": "region",          "value": {"stringValue": "r0"}},
      {"key": "service",         "value": {"stringValue": "s0"}},
      {"key": "label_0",         "value": {"stringValue": "l0"}},
-     {"key": "sketch.envelope", "value": {"bytesValue": "<ASAPv1 bytes>"}}],
+     {"key": "asap.state", "value": {"bytesValue": "<ASAPv1 bytes>"}}],
    "startTimeUnixNano": "<T − 5 s>",
    "timeUnixNano": "<T>",
    "count": "50"}]}}
@@ -1339,17 +1337,17 @@ Backend:
    another plan id, one duplicate after a merge, one late state, and one
    series sent raw and as a state that gets equal labels.
 4. The control plane's bottom-up rule with `--collector-capabilities`
-   (the four conditions, the cut, the view check on outputs),
-   `--emit-collector-views` (sub-DAG, `outputs`, `plan_id`,
+   (the four conditions, the cut, the view check on roots),
+   `--emit-collector-views` (sub-DAG, its `roots`, `plan_id`,
    `backend_reads_raw`); the data plane's
    `--collector-views` with the plan-id check; precompute skips the
-   collector sub-DAG. Tests: the benchmark plan gives exactly `outputs =
+   collector sub-DAG. Tests: the benchmark plan gives exactly `dag.roots =
    [n1]` and marks both metrics raw; a q01-only plan marks `data` `false`; a
    regex matcher, a `Reduce` leaf or an `ExactAggregate` leaf gives no
    collector view; with capabilities that list `Aggregate`, a `Reduce(G)`
    is assigned under `{"labels": L}` with `L ⊆ G` and not under `"series"`;
    a file of another plan id is refused; the written file deserializes and
-   `materialized_views()` on its sub-DAG gives each output's installed
+   `materialized_views()` on its sub-DAG gives each root's installed
    key.
 5. End-to-end comparison, collector + backend against backend only, on the
    same feed, for two workloads: the five-query benchmark set (expected
@@ -1357,20 +1355,20 @@ Backend:
    readers, so its raw samples stay at the collector). Answers equal
    (exact views) or within the plan's error (sketch views) at every
    evaluation; backend ingest CPU, network bytes between collector and
-   backend, collector CPU, `late_dropped`; including a sparse-series case.
+   backend, collector CPU, `dropped_late`; including a sparse-series case.
 
 Collector (ASAPCollector-public):
 
 6. `--print-capabilities`, printed from the config validation code.
 7. `asap-types` as a pinned git dependency (the backend's planner pin); the
-   `planner_views` loader with the executability check; the view identity
-   in `SketchEnvelope` (replacing `agg_id`), written as metric metadata and
+   `views_file` loader with the executability check; the view identity
+   in `StateEnvelope` (replacing `agg_id`), written as metric metadata and
    the view name by the OTAP codec, read back on decode, and keyed on by
    `window_merge`; each series' received Resource, Scope and point
    attributes kept and emitted unchanged (the Resource-level `sketch.*`
    attributes and `sketch.series_id` removed); config errors for the
    per-sketch fields when it is set.
-8. The window boundary `(e − w, e]` in `SketchEnvelope` and the point
+8. The window boundary `(e − w, e]` in `StateEnvelope` and the point
    times (window attributes removed), placement by sample timestamp with
    drop-and-count after close, and matchers (§5). For planner views the
    executor supplies the window boundary, the placement by timestamp and the
@@ -1391,22 +1389,22 @@ Collector (ASAPCollector-public):
 Both repositories:
 
 11. Sequence numbers and delta transmission (§8, decision 28), one change
-    in each repository. Collector: the producer epoch, per-state sequence
-    sequences, corrections as deltas, and `open_window_emit_interval_ms`;
+    in each repository. Collector: the collector instance id, per-state sequence
+    sequences, late states as deltas, and `open_window_emit_interval_ms`;
     it accepts `window_close_delay_ms` in the file. Backend: the state sequence
     attributes in the `otlp` adapter, the receiver rules in place of the
     hash set, the incomplete marks in the view store and the view files,
-    the reorder buffer, the sequence frame, and the idle close
+    the base wait, the sequence frame, and the idle close
     from the file's `window_close_delay_ms` (decision 29). Tests: a full
     and its deltas equal the full (DDSketch byte-equal, KLL within its
-    bound), a repeated sequence is a duplicate, two corrections with equal
+    bound), a repeated sequence is a duplicate, two late states with equal
     bytes both apply, a gap leaves the window unanswered, a restart's full
     starts a new state sequence, open-window deltas answer and end at the
     at-close answer, the delay round-trips through the file, and the
     on-time states with open-window emission off are today's bytes apart
-    from the epoch and the full's 3-byte sequence frame. Records out of
+    from the instance id and the full's 3-byte sequence frame. Records out of
     order in separate requests answer as in-order ones, a base still
-    missing after the reorder wait marks the window incomplete, and an
+    missing after the base wait marks the window incomplete, and an
     incomplete window stays incomplete after a backend restart.
 
 **Future work.** Partial aggregation (collector partial states of a
@@ -1426,20 +1424,20 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
    the same window are deltas (decision 28).
 3. **Two paths.** The raw path stays for every metric the backend still
    reads raw. The sketch path carries collector states on the same
-   `/v1/metrics` route; a point with `sketch.envelope` takes it.
+   `/v1/metrics` route; a point with `asap.state` takes it.
 4. **Prometheus window semantics on both sides**: `(t − range, t]`. The
    backend already uses it; the collector changes in its own PR. The window
    travels as the OTLP point times; its width comes from the key.
-5. **Dedup and merge before commit.** A record whose `(epoch, sequence)`
+5. **Dedup and merge before commit.** A record whose `(instance id, sequence)`
    was already applied for its view, series and window is ignored and
-   counted; a full of a new epoch, or a delta on its base, is merged
-   (decision 28). Bytes play no part: two corrections with equal bytes are
+   counted; a full of a new instance id, or a delta on its base, is merged
+   (decision 28). Bytes play no part: two late states with equal bytes are
    two records.
 6. **Rule-based choice of collector views first**, against the collector's declared
    capabilities. No cost comparison. Exact aggregates stay in the backend
    until the collector declares them.
 7. **The collector receives the planner's own view definitions**: the
-   collector sub-DAG and its `outputs`, in the planner's serde; the collector depends on
+   collector sub-DAG, whose `roots` are the views, in the planner's serde; the collector depends on
    the planner's types crate, pinned. This replaces a numeric `agg_id` and
    a hand-written collector config. The backend's precompute skips the
    collector sub-DAG. The data plane refuses a collector-views file of another `plan_id`.
@@ -1454,7 +1452,7 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     samples to the backend for metrics marked `false`.
 11. **The raw samples' OTAP structure.** Collector view states use the
     Schema, Dictionary and Record tiers exactly as raw samples do; only the
-    Record differs (window times, `sketch.envelope`, `count`). The view
+    Record differs (window times, `asap.state`, `count`). The view
     identity is metric metadata (`asap.plan_id`, `asap.node_id`,
     `asap.view_state_key`); the Dictionary entries are the received ones.
     No Resource-level `sketch.*` attributes (`definition_id`, `selection`,
@@ -1470,7 +1468,7 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     revision, the latest main. All three are bumped together. Both sides
     read the same JSON with `deny_unknown_fields`, versioned by
     `INSTALLABLE_PLAN_WIRE_VERSION`, and the collector refuses a
-    collector-views file with another `planner_wire_version`. Step 3's
+    collector-views file with another `installable_plan_wire_version`. Step 3's
     captured records stay the compatibility test, one per sketch type, and
     step 4 checks in the benchmark's `collector-views.json` and tests that it
     deserializes, so a format change fails a test. No sketch type, HLL
@@ -1511,7 +1509,7 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     they merge in as late states. (Not storing it made every range over a
     feed gap unanswerable.)
 21. **Commit on arrival.** A window commits when the request carrying its
-    first states ends, not after a grace (6 s close delay plus 2 s skew
+    first states ends, not after a further wait (6 s close delay plus 2 s skew
     allowance cost every window about 6 s of freshness, while states
     arrive within half a second of the window's end); later states merge
     in (decision 9).
@@ -1524,7 +1522,7 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     the `Scan`s when their operator and arguments are in the capabilities,
     every input is a raw `Scan` or an assigned node, they run at ingestion,
     and they are correct on one instance's partition. The maximal such
-    sub-DAG is cut; its outputs are listed in the file. Today's leaf rule is
+    sub-DAG is cut; its roots are the collector views. Today's leaf rule is
     the case of today's capabilities, so v1's scope is unchanged.
 24. **Capabilities in the planner's vocabulary, each stated once.**
     `executor` is the planner's `DeploymentCapabilities`, each sketch once
@@ -1560,14 +1558,14 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     requires weight 1 (count) for a label-input sketch. Today's collector
     loader refuses label-input sketches anyway, so no current cut changes.
 28. **Sequence numbers and delta transmission (§8).** Each record carries
-    its producer epoch (Schema metadata), sequence, kind and base (Record:
-    the sequence frame in `sketch.envelope`, decision 34); a state sequence is one instance's records of one
+    its collector instance id (Schema metadata), sequence, kind and base (Record:
+    the sequence frame in `asap.state`, decision 34); a state sequence is one instance's records of one
     `(view, series, window)`, starting with a full. A delta is the state of
     the samples since its base, merged by the view's kernel: bucket-count
     increments for DDSketch (byte-equal to the full), a mergeable partial
     sketch for KLL (within its rank-error bound). The backend applies a
     delta only on its exact base, holding one that comes early (decision
-    31); a base still missing after the reorder wait marks the window
+    31); a base still missing after the base wait marks the window
     incomplete, and queries reading it are forwarded. Resynchronization is a full at every window and at
     every collector restart; there is no backend-to-collector signal. Open
     windows are emitted every `open_window_emit_interval_ms` when the
@@ -1588,7 +1586,7 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     first one, so the bump makes it set version 6 segments aside instead.
     Version 6 reads version 5 segments (their heads have no marks), so an
     upgrade keeps its persisted windows.
-31. **A receiver reorder buffer.** A delta that comes before its base is
+31. **A receiver base wait.** A delta that comes before its base is
     held until the base comes, and its window is marked incomplete only
     once the collector-declared close delay (`window_close_delay_ms`) plus
     the 2 s clock-skew allowance has passed with the base still missing
@@ -1606,7 +1604,7 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     buffer is not worth it for a wait of seconds.
 32. **v1 delivery is at-least-once, with no resync request.** The
     collector's exporter retries failed requests; the backend drops repeats
-    by `(epoch, sequence)` and never asks the collector for a full state.
+    by `(instance id, sequence)` and never asks the collector for a full state.
     Why: the collector has no channel from the backend back to the
     processor (§8, Resynchronization), and a resync would need it to keep
     every window's state for the view's retention. A full at every window
@@ -1619,12 +1617,12 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     KLL replacements would need the collector to keep every closed
     window's KLL and the backend to keep each state sequence's state apart (§8,
     What a delta holds).
-34. **The state sequence travels in a binary frame in `sketch.envelope`, not in
+34. **The state sequence travels in a binary frame in `asap.state`, not in
     OTLP string attributes.** Sequence and base are unsigned LEB128
     varints and the kind a flag bit, behind a version byte (`0xA1`); the
-    producer epoch stays metric metadata. Why: the three attributes cost
+    collector instance id stays metric metadata. Why: the three attributes cost
     48.7 bytes per state (+22.6%) on the golden on-time states, the frame
-    and epoch 3.8 bytes (+1.8%); the epoch is per collector instance, so
+    and instance id 3.8 bytes (+1.8%); the instance id is per collector instance, so
     per metric it is sent once instead of per state. The version byte
     makes a bare ASAPv1 state (a collector from before the frame) or an
     unknown frame version an explicit refusal, not a misread. The frame is
@@ -1633,7 +1631,7 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     belongs to one transmission.
     The collector's frame and the backend's decoder are deployed
     together: a backend that reads the frame refuses an unframed state
-    under a producer epoch, and an older backend refuses framed states.
+    under a collector instance id, and an older backend refuses framed states.
 
 ## Open questions
 
