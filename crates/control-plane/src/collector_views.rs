@@ -28,14 +28,14 @@ use asap_types::ir::schema::FieldDataType;
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator, ScalarExpr};
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode;
 use asap_types::stages::PhysicalProperties;
-use asap_types::summary_type::{SketchAlgorithm, SummaryInputExpr, SummaryUpdate};
+use asap_types::summary_type::{ExactKind, SketchAlgorithm, SummaryInputExpr, SummaryUpdate};
 use common::CollectorViewsFile;
 use serde::Deserialize;
 
-/// The `capabilities_version` this control plane reads. Version 2 reads
-/// `executor` with the planner's semantics in full, exact accumulators
-/// included; version 1 meant sketches only, with the same JSON.
-const CAPABILITIES_VERSION: u32 = 2;
+/// The `capabilities_version` this control plane reads (3: exact
+/// accumulators are placeable only when listed in `exact_accumulators`;
+/// see docs/design/collector-sketch-ingest.md §1).
+const CAPABILITIES_VERSION: u32 = 3;
 
 /// What `asap_sketches --print-capabilities` prints: what the collector can
 /// run, in the planner's vocabulary, each capability stated once.
@@ -47,6 +47,10 @@ pub struct CollectorCapabilities {
     /// Comparisons of a label column with a `Utf8` literal the collector
     /// evaluates, for every operator that takes a predicate.
     pub predicate_ops: Vec<CompareOpKind>,
+    /// The exact accumulators a collector view builds, by the planner's
+    /// kind names (`Sum`, `Count`, `Min`, `Max`). Absent: none.
+    #[serde(default)]
+    pub exact_accumulators: Vec<ExactKind>,
     pub operators: Vec<OperatorCapability>,
     pub placement: Placement,
     /// The longest time after a window's end before the collector emits it.
@@ -204,18 +208,12 @@ pub enum NotOnCollector {
 }
 
 /// Whether `node`'s output holds a state whose value depends on the order
-/// of its samples (`rate`/`increase`'s counter, `irate`'s last two).
+/// of its samples ([`common::order_sensitive`]).
 fn order_sensitive(node: &PhysicalASAPDAGNode) -> bool {
-    node.output_schema.fields.iter().any(|field| {
-        matches!(
-            field.dtype,
-            FieldDataType::ExactAggregate(
-                asap_types::summary_type::ExactKind::Counter
-                    | asap_types::summary_type::ExactKind::IRate,
-                _
-            )
-        )
-    })
+    node.output_schema
+        .fields
+        .iter()
+        .any(|field| common::order_sensitive(&field.dtype))
 }
 
 /// Errors reading the capabilities.
@@ -651,19 +649,26 @@ fn within_summaries(
 }
 
 /// An exact accumulator build (`Sum`, `Count`, `Min`, ...) within the
-/// capabilities. The planner's `DeploymentCapabilities` lists no exact
-/// family: every one is supported unless an exclusion its fields expand
-/// into rules it out (`counter_semantics` rules out the counter states,
-/// `state_not_mergeable_across_windows` a family's chains, and
-/// `excluded_candidates` anything). So the build is within them when none
-/// of those exclusions matches the node, and it reads each sample's value,
-/// the one input the collector folds into an exact state.
+/// capabilities: its kind is in `exact_accumulators`, it reads each
+/// sample's value (the one input the collector folds into an exact state),
+/// and none of the exclusions the planner's `DeploymentCapabilities`
+/// expands into (`counter_semantics`, `state_not_mergeable_across_windows`,
+/// `excluded_candidates`) matches the node.
 fn within_exact(
     summary_type: &FieldDataType,
     input: &SummaryUpdate,
     node: &PhysicalASAPDAGNode,
     capabilities: &CollectorCapabilities,
 ) -> Result<(), String> {
+    let declared = matches!(
+        summary_type,
+        FieldDataType::ExactAggregate(kind, _) if capabilities.exact_accumulators.contains(kind)
+    );
+    if !declared {
+        return Err(format!(
+            "summary {summary_type:?}, not in exact_accumulators"
+        ));
+    }
     let sample_value = SummaryUpdate {
         item: None,
         weight: SummaryInputExpr::Column(ColumnRef::SampleValue),

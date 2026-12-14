@@ -6,6 +6,9 @@
 
 pub use asap_types::plan::materialized_view::ViewStateKey;
 
+use asap_types::ir::schema::FieldDataType;
+use asap_types::summary_type::ExactKind;
+
 use crate::{LabelSet, PhysicalASAPNodeId};
 
 /// The collector states of one request: what an ingest adapter hands the
@@ -244,4 +247,32 @@ mod tests {
         ];
         assert!(refused(&overflow).contains("overflows"));
     }
+}
+
+/// The format version an exact state's bytes start with:
+/// `[version][kind][record]`, the record in the executor's view layout
+/// (`StateColumn::view_bytes`).
+pub const EXACT_STATE_FORMAT_V1: u8 = 1;
+
+/// The kind byte of an exact state's bytes: 0 `Sum`, 1 `Count`, 2 `Min`,
+/// 3 `Max`; `None` for a kind a collector does not build (order
+/// sensitive, [`order_sensitive`]).
+pub fn exact_state_kind_byte(kind: ExactKind) -> Option<u8> {
+    match kind {
+        ExactKind::Sum => Some(0),
+        ExactKind::Count => Some(1),
+        ExactKind::Min => Some(2),
+        ExactKind::Max => Some(3),
+        _ => None,
+    }
+}
+
+/// Whether a state of `dtype` depends on the order of its samples (a
+/// counter's resets, an instant rate's last two samples, or any exact
+/// family not merged by addition or comparison): it is not built from
+/// collector partials, and its windows are computed again from raw
+/// samples when late ones come. The one rule the control plane's
+/// placement, the data plane's late merges and its collector views use.
+pub fn order_sensitive(dtype: &FieldDataType) -> bool {
+    matches!(dtype, FieldDataType::ExactAggregate(kind, _) if exact_state_kind_byte(*kind).is_none())
 }

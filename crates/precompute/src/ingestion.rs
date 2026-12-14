@@ -46,13 +46,11 @@ use std::sync::Arc;
 
 use asap_executor::physical_planner::{compile, CompiledPhysicalDAG};
 use asap_executor::planner::ir::operator::Source;
-use asap_executor::planner::ir::schema::FieldDataType;
 use asap_executor::planner::ir::{NonASAPOp, Operator};
 use asap_executor::planner::plan::materialized_view::{
     IngestionRefreshGroup, MaterializedView, MaterializedViewRefresh,
 };
 use asap_executor::planner::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
-use asap_executor::planner::summary_type::ExactKind;
 use asap_executor::runtime::{Limits, RunContext, Scope};
 use asap_executor::values::{Batch, SchemaRef};
 use futures::executor::block_on;
@@ -178,16 +176,14 @@ struct RefreshGroupRun {
 }
 
 /// Whether a view of `schema` holds a state whose merge depends on the
-/// order of the samples merged (a counter's resets, an instant rate's last
-/// two samples): merging a late sample's state into it would differ from
-/// the state of the samples in time order.
+/// order of the samples merged ([`common::order_sensitive`]): merging a
+/// late sample's state into it would differ from the state of the samples
+/// in time order.
 fn order_sensitive(schema: &asap_executor::values::SchemaRef) -> bool {
-    schema.fields.iter().any(|field| {
-        matches!(
-            field.dtype,
-            FieldDataType::ExactAggregate(ExactKind::Counter | ExactKind::IRate, _)
-        )
-    })
+    schema
+        .fields
+        .iter()
+        .any(|field| common::order_sensitive(&field.dtype))
 }
 
 /// One refresh group's windows.
@@ -434,7 +430,13 @@ impl Ingestion {
             .fold(MAX_PANE_WIDTH_MS, gcd);
         // The `Scan`s the query run reads: below the roots, outside views.
         let view_ids: HashSet<PhysicalASAPNodeId> = views.iter().map(|v| v.node_id).collect();
-        let scanned_metrics = index.scanned_metrics_here(dag, &collector.views);
+        // With collector views, the metrics still read raw are those the
+        // control plane wrote in the collector-views file.
+        let scanned_metrics = if collector.views.is_empty() {
+            storage::store::scanned_metrics(&dag.nodes)
+        } else {
+            collector.backend_reads_raw.clone()
+        };
         let mut query_time_lookback_ms: HashMap<String, Option<i64>> = HashMap::new();
         for scan in index.below(&dag.roots, &view_ids) {
             let node = index.nodes[&scan];
@@ -1967,31 +1969,6 @@ impl<'a> DagIndex<'a> {
             pending.extend(self.inputs.get(&id).into_iter().flatten().copied());
         }
         seen
-    }
-
-    /// The metrics a `Scan` of `dag` reads that a node not built by a
-    /// collector reads: not those only `collector_views` (and the nodes
-    /// below them) read.
-    fn scanned_metrics_here(
-        &self,
-        dag: &PhysicalASAPDAG,
-        collector_views: &BTreeSet<PhysicalASAPNodeId>,
-    ) -> BTreeSet<String> {
-        if collector_views.is_empty() {
-            return storage::store::scanned_metrics(&dag.nodes);
-        }
-        let on_collector = self.below(
-            &collector_views.iter().copied().collect::<Vec<_>>(),
-            &HashSet::new(),
-        );
-        let here: Vec<PhysicalASAPNodeId> = dag
-            .nodes
-            .iter()
-            .map(|node| node.id)
-            .filter(|id| !on_collector.contains(id))
-            .collect();
-        let stop: HashSet<PhysicalASAPNodeId> = collector_views.iter().copied().collect();
-        storage::store::scanned_metrics(self.below(&here, &stop).iter().map(|id| self.nodes[id]))
     }
 
     /// The metrics scanned below `views`, not reading through `read_views`.

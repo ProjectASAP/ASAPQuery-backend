@@ -42,11 +42,12 @@ use asap_executor::planner::ir::schema::{DataType, FieldDataType, PROMQL_SERIES_
 use asap_executor::planner::ir::{ASAPOp, NonASAPOp, Operator};
 use asap_executor::planner::plan::materialized_view::ViewStateKey;
 use asap_executor::planner::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
-use asap_executor::planner::summary_type::ExactKind;
 use asap_executor::summary_kernels::factory::create_planner_accumulator;
 use asap_executor::values::{Batch, SchemaRef, StateColumn, Value};
 use asap_executor::AggregateCore;
-use common::{StateKind, ViewStateBatch, MAX_TIME_MS};
+use common::{
+    exact_state_kind_byte, StateKind, ViewStateBatch, EXACT_STATE_FORMAT_V1, MAX_TIME_MS,
+};
 use internal_metrics::Metrics;
 use storage::persist::Asapv1Decoder;
 use storage::series_ids::{intern_pairs, Series};
@@ -61,6 +62,11 @@ pub struct CollectorViewOptions {
     /// installing another plan is refused. `None`: not checked.
     pub plan_id: Option<String>,
     pub views: BTreeSet<PhysicalASAPNodeId>,
+    /// The metrics the data plane still reads raw while a collector builds
+    /// `views`: the collector-views file's `backend_reads_raw` entries that
+    /// are true. Read only when `views` is not empty; with no collector
+    /// view, every metric a `Scan` reads is read raw.
+    pub backend_reads_raw: BTreeSet<String>,
     /// While no state arrives, a window closes once its end plus this has
     /// passed on the monotonic clock, counted from the newest state's
     /// window: the collector's window close delay and an allowance for
@@ -88,6 +94,7 @@ impl Default for CollectorViewOptions {
         Self {
             plan_id: None,
             views: BTreeSet::new(),
+            backend_reads_raw: BTreeSet::new(),
             idle_close_ms: DEFAULT_WINDOW_CLOSE_DELAY_MS + CLOCK_SKEW_ALLOWANCE_MS,
             reorder_wait_ms: DEFAULT_WINDOW_CLOSE_DELAY_MS + CLOCK_SKEW_ALLOWANCE_MS,
         }
@@ -103,6 +110,12 @@ impl From<&common::CollectorViewsFile> for CollectorViewOptions {
         Self {
             plan_id: Some(file.plan_id.clone()),
             views: file.outputs.iter().copied().collect(),
+            backend_reads_raw: file
+                .backend_reads_raw
+                .iter()
+                .filter(|(_, read_raw)| **read_raw)
+                .map(|(metric, _)| metric.clone())
+                .collect(),
             idle_close_ms: file
                 .window_close_delay_ms
                 .saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
@@ -304,25 +317,32 @@ struct CollectorView {
 enum StateDecoder {
     /// A sketch: `asap_sketchlib`'s ASAPv1 bytes.
     Asapv1(Asapv1Decoder),
-    /// An exact accumulator (`Sum`, `Count`, `Min`, `Max`) of this family:
-    /// its one record in the executor's view layout
-    /// (`StateColumn::view_bytes`), the bytes this data plane stores the
-    /// state as.
-    ViewLayout(FieldDataType),
+    /// An exact accumulator (`Sum`, `Count`, `Min`, `Max`) of `family`:
+    /// format version [`EXACT_STATE_FORMAT_V1`], the kind byte
+    /// ([`common::exact_state_kind_byte`]), then its one record in the
+    /// executor's view layout (`StateColumn::view_bytes`).
+    ViewLayout { family: FieldDataType, kind: u8 },
 }
 
 impl StateDecoder {
     /// The state `bytes` encode; `None` when they are not one state of the
-    /// view's kernel (another sketch, a record of another size, a presence
-    /// word other than 0 or 1).
+    /// view's kernel (another sketch; for an exact state, another format
+    /// version or kind, a record of another size, a presence word other
+    /// than 0 or 1).
     fn decode(&self, bytes: &[u8]) -> Option<Arc<dyn AggregateCore>> {
         match self {
             Self::Asapv1(decoder) => decoder.decode(bytes),
-            Self::ViewLayout(family) => {
-                let end = u32::try_from(bytes.len()).ok()?;
+            Self::ViewLayout { family, kind } => {
+                let [EXACT_STATE_FORMAT_V1, found, ref record @ ..] = *bytes else {
+                    return None;
+                };
+                if found != *kind {
+                    return None;
+                }
+                let end = u32::try_from(record.len()).ok()?;
                 let column = StateColumn::from_views(
                     family.clone(),
-                    Buffer::from(bytes.to_vec()),
+                    Buffer::from(record.to_vec()),
                     ScalarBuffer::from(vec![0, end]),
                 )
                 .ok()?;
@@ -396,13 +416,15 @@ impl CollectorViews {
             let decoder = match summary_type {
                 // An order-sensitive state (a counter's, an instant
                 // rate's) is not merged from collector partials.
-                FieldDataType::ExactAggregate(
-                    ExactKind::Sum | ExactKind::Count | ExactKind::Min | ExactKind::Max,
-                    _,
-                ) => StateDecoder::ViewLayout(summary_type.clone()),
-                FieldDataType::ExactAggregate(kind, _) => {
-                    return Err(fail(format!("its {kind:?} state depends on sample order")))
-                }
+                FieldDataType::ExactAggregate(kind, _) => match exact_state_kind_byte(*kind) {
+                    Some(byte) => StateDecoder::ViewLayout {
+                        family: summary_type.clone(),
+                        kind: byte,
+                    },
+                    None => {
+                        return Err(fail(format!("its {kind:?} state depends on sample order")))
+                    }
+                },
                 _ => StateDecoder::Asapv1(
                     Asapv1Decoder::of_state(&*template)
                         .ok_or_else(|| fail("its state has no ASAPv1 encoding".into()))?,
