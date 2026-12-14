@@ -220,8 +220,10 @@ summaries), labeled as Prometheus' OTLP receiver labels it by default: the
 point's attributes, their names escaped (`http.method` is `http_method`),
 plus `job` from the resource's `service.namespace`/`service.name` and
 `instance` from its `service.instance.id`. Other resource attributes are
-labels only when named by `--otlp-promote-resource-attributes a,b` (as
-Prometheus' `promote_resource_attributes`); scope attributes are not labels.
+labels only when the collector-views file names them
+(`promote_resource_attributes`, written by `control_plane
+--otlp-promote-resource-attributes a,b`, as Prometheus'
+`promote_resource_attributes`); scope attributes are not labels.
 Sums with DELTA temporality are rejected, counted on `/metrics`
 (`asap_otlp_rejected_points_total`); a point flagged "no recorded value"
 gives Prometheus' stale marker, as Prometheus writes it and as Remote Write

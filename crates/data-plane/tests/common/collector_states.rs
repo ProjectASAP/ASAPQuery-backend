@@ -5,6 +5,8 @@
 
 use std::time::Duration;
 
+use asap_collector_contract::state_sequence::frame_sequence;
+use asap_collector_contract::view_match::ViewMatchKey;
 use asap_planner::InstallablePlan;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -42,7 +44,8 @@ pub struct State {
 }
 
 /// The OTLP body of `states` of view `node` of `plan`, with the view
-/// identity as the collector reads it from its copy of the plan: one
+/// identity (plan id, node id, view state key and selection) as the
+/// collector reads it from its copy of the plan: one
 /// metric per collector instance (the instance id is metric metadata),
 /// each state behind its sequence frame.
 pub fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]) -> Vec<u8> {
@@ -52,7 +55,7 @@ pub fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]
         .into_iter()
         .find(|view| view.node_id == node)
         .unwrap();
-    let key = serde_json::to_value(view.view_state_key()).unwrap();
+    let (key, selection) = ViewMatchKey::of_view(&view).to_metadata_texts().unwrap();
     let mut instance_ids: Vec<u64> = Vec::new();
     for state in states {
         if !instance_ids.contains(&state.instance_id) {
@@ -70,7 +73,8 @@ pub fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]
                         value: Some(any_value::Value::IntValue(node as i64)),
                     }),
                 },
-                text("asap.view_state_key", &key.to_string()),
+                text("asap.view_state_key", &key),
+                text("asap.view_selection", &selection),
                 text("asap.collector_instance_id", &instance_id.to_string()),
             ];
             let data_points = states
@@ -82,13 +86,10 @@ pub fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]
                         KeyValue {
                             key: "asap.state".into(),
                             value: Some(AnyValue {
-                                value: Some(any_value::Value::BytesValue(
-                                    asap_collector_contract::StateSequence {
-                                        collector_instance_id: state.instance_id,
-                                        sequence: state.sequence,
-                                    }
-                                    .frame(&state.state_bytes),
-                                )),
+                                value: Some(any_value::Value::BytesValue(frame_sequence(
+                                    state.sequence,
+                                    &state.state_bytes,
+                                ))),
                             }),
                         },
                     ],

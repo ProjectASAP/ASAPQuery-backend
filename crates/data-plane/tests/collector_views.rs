@@ -733,8 +733,8 @@ async fn the_collector_views_file_makes_the_chain_a_collector_view() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../control-plane/tests/data/collector-capabilities.json");
     let capabilities = capabilities_from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let (file, _) = collector_sub_dag(&plan, &capabilities).unwrap();
-    let file: asap_collector_contract::CollectorViewsFile =
+    let (file, _) = collector_sub_dag(&plan, &capabilities, &[]).unwrap();
+    let file: asap_collector_contract::views_file::CollectorViewsFile =
         serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
     assert_eq!(file.dag.roots, [node]);
     let collector = CollectorViewOptions::from(&file);
@@ -1039,8 +1039,8 @@ async fn windows_of_a_stopped_collector_close_after_the_declared_delay() {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     capabilities["window_close_delay_ms"] = 1_000.into();
     let capabilities = capabilities_from_json(&capabilities.to_string()).unwrap();
-    let (file, _) = collector_sub_dag(&plan, &capabilities).unwrap();
-    let file: asap_collector_contract::CollectorViewsFile =
+    let (file, _) = collector_sub_dag(&plan, &capabilities, &[]).unwrap();
+    let file: asap_collector_contract::views_file::CollectorViewsFile =
         serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
     assert_eq!(file.window_close_delay_ms, 1_000);
 

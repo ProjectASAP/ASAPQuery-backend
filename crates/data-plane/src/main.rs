@@ -126,13 +126,6 @@ struct Args {
     /// does not answer to it. Cannot be used with `--no-forward`.
     #[arg(long, conflicts_with = "no_forward")]
     clickhouse_url: Option<String>,
-    /// OTLP resource attributes, by their OTLP names, that are labels of
-    /// every series of their resource (comma-separated), as Prometheus'
-    /// `otlp.promote_resource_attributes`. Without it, a resource gives only
-    /// `job` (from `service.namespace` and `service.name`) and `instance`
-    /// (from `service.instance.id`).
-    #[arg(long, value_delimiter = ',')]
-    otlp_promote_resource_attributes: Vec<String>,
     /// The database forwarded ClickHouse queries run in.
     #[arg(long, default_value = "default")]
     clickhouse_database: String,
@@ -215,15 +208,25 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
     let plan = std::fs::read_to_string(&args.plan)?;
-    let collector = match &args.collector_views {
+    // The collector-views file's promoted resource attributes label OTLP
+    // series here as the collector labels its states' series. Without the
+    // file, a resource gives only `job` and `instance`.
+    let (collector, otlp_label_options) = match &args.collector_views {
         Some(path) => {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("reading {}", path.display()))?;
-            let file: asap_collector_contract::CollectorViewsFile = serde_json::from_str(&text)
-                .with_context(|| format!("parsing {}", path.display()))?;
-            CollectorViewOptions::from(&file)
+            let file: asap_collector_contract::views_file::CollectorViewsFile =
+                serde_json::from_str(&text)
+                    .with_context(|| format!("parsing {}", path.display()))?;
+            let labels = otlp::LabelOptions {
+                promote_resource_attributes: file.promote_resource_attributes.clone(),
+            };
+            (CollectorViewOptions::from(&file), labels)
         }
-        None => CollectorViewOptions::default(),
+        None => (
+            CollectorViewOptions::default(),
+            otlp::LabelOptions::default(),
+        ),
     };
     let forward_timeout = Duration::from_secs(args.forward_timeout_seconds);
     let mut state = DataPlane::with_options(
@@ -267,14 +270,7 @@ async fn main() -> anyhow::Result<()> {
         },
     )?
     .with_forward_timeout(forward_timeout)
-    .with_otlp_label_options(otlp::LabelOptions {
-        promote_resource_attributes: args
-            .otlp_promote_resource_attributes
-            .iter()
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .collect(),
-    });
+    .with_otlp_label_options(otlp_label_options);
     if let Some(url) = &args.clickhouse_url {
         let fallback = clickhouse_http::fallback::ClickHouseHttpFallback::new(
             url,

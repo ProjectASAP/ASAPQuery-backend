@@ -4,7 +4,7 @@
 //! contract crate's), the bottom-up rule
 //! that assigns plan nodes to it ([`collector_sub_dag`]), and the
 //! collector-views file both the collector and the data plane load
-//! ([`asap_collector_contract::CollectorViewsFile`]).
+//! ([`asap_collector_contract::views_file::CollectorViewsFile`]).
 //!
 //! A node is assigned to the collector if and only if (e) its states do not
 //! depend on the order of their samples, (a) its operator and arguments are
@@ -19,19 +19,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use asap_collector_contract::CollectorViewsFile;
+use asap_collector_contract::views_file::CollectorViewsFile;
 use asap_planner::{
     ExecutionTiming, InstallablePlan, InstallablePlanError, PhysicalASAPDAG, PhysicalASAPNodeId,
     INSTALLABLE_PLAN_WIRE_VERSION,
 };
-use asap_types::deployment_capabilities::CandidateDescription;
 use asap_types::ir::operator::arguments::{Reduction, Source};
 use asap_types::ir::operator::kind::OperatorKind;
 use asap_types::ir::scalar::{ColumnRef, CompareOpKind, ScalarValue};
 use asap_types::ir::schema::FieldDataType;
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator, ScalarExpr};
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode;
-use asap_types::stages::PhysicalProperties;
 use asap_types::summary_type::{SketchAlgorithm, SummaryInputExpr, SummaryUpdate};
 
 /// What the collector declares it can run (`--print-capabilities`), as the
@@ -145,12 +143,15 @@ fn operator(
 
 /// The installed plan's collector sub-DAG, as the collector-views file
 /// carries it, and why each other node is not on the collector (in node
-/// order; the first rule it fails, in the order (e), (a)–(d)). Errs for a plan
+/// order; the first rule it fails, in the order (e), (a)–(d)). The file
+/// carries `promote_resource_attributes`, the resource attributes both the
+/// collector and the data plane's OTLP path make labels. Errs for a plan
 /// whose views do not derive, or whose cut does not stand as a DAG of its
 /// own.
 pub fn collector_sub_dag(
     plan: &InstallablePlan,
     capabilities: &CollectorCapabilities,
+    promote_resource_attributes: &[String],
 ) -> Result<
     (
         CollectorViewsFile,
@@ -279,6 +280,7 @@ pub fn collector_sub_dag(
         plan_id: dag.plan_id(),
         backend_reads_raw,
         window_close_delay_ms: capabilities.window_close_delay_ms,
+        promote_resource_attributes: promote_resource_attributes.to_vec(),
         dag: sub_dag,
     };
     Ok((file, reasons.into_iter().collect()))
@@ -398,8 +400,8 @@ impl<'a> Index<'a> {
 /// Rule (a): `node`'s operator is listed, with its arguments within that
 /// entry's limits and `predicate_ops`, any sketch it builds or reads
 /// within `executor.supported_summaries`, and any exact accumulator it
-/// builds not excluded by `executor` ([`within_exact`]). `Err` names what
-/// is not.
+/// builds in `exact_accumulators` ([`within_exact`]). `Err` names what is
+/// not.
 fn within_capabilities(
     node: &PhysicalASAPDAGNode,
     index: &Index,
@@ -505,7 +507,7 @@ fn within_summaries(
     let algorithm = match summary_type {
         FieldDataType::Sketch(algorithm) => algorithm,
         FieldDataType::ExactAggregate(..) => {
-            return within_exact(summary_type, input, node, capabilities)
+            return within_exact(summary_type, input, capabilities)
         }
         _ => return Err(format!("summary {summary_type:?}")),
     };
@@ -539,15 +541,12 @@ fn within_summaries(
 }
 
 /// An exact accumulator build (`Sum`, `Count`, `Min`, ...) within the
-/// capabilities: its kind is in `exact_accumulators`, it reads each
-/// sample's value (the one input the collector folds into an exact state),
-/// and none of the exclusions the planner's `DeploymentCapabilities`
-/// expands into (`counter_semantics`, `state_not_mergeable_across_windows`,
-/// `excluded_candidates`) matches the node.
+/// capabilities: its kind is in `exact_accumulators` (the one check the
+/// collector's loader makes too), and it reads each sample's value (the
+/// one input the collector folds into an exact state).
 fn within_exact(
     summary_type: &FieldDataType,
     input: &SummaryUpdate,
-    node: &PhysicalASAPDAGNode,
     capabilities: &CollectorCapabilities,
 ) -> Result<(), String> {
     let declared = matches!(
@@ -566,26 +565,7 @@ fn within_exact(
     if *input != sample_value {
         return Err(format!("input {input:?} of {summary_type:?}"));
     }
-    let candidate = CandidateDescription {
-        operator: &node.payload,
-        parameters: node.parameters.as_ref(),
-        physical_properties: PhysicalProperties::new(node.output_state.timing, node.lifetime)
-            .map_err(|e| e.to_string())?,
-        read_summary_type: None,
-    };
-    match capabilities
-        .executor
-        .rest
-        .exclusions()
-        .into_iter()
-        .find(|excluded| excluded.exclusion.matches(&candidate))
-    {
-        Some(excluded) => Err(format!(
-            "summary {summary_type:?}, excluded by {}",
-            excluded.source
-        )),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// A predicate the collector evaluates: a conjunction of comparisons of a
