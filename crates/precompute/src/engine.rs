@@ -49,7 +49,7 @@ use tokio::sync::oneshot;
 
 use crate::collector::{
     outcome, ArrivedState, CollectorStateIngestReport, CollectorViewOptions, CollectorViews,
-    Staged, Staging,
+    StagedState, Staging,
 };
 use crate::ingestion::{
     ClockReading, ClosedWindow, Computed, Ingestion, IngestionOptions, IngestionStats, Precompute,
@@ -191,7 +191,7 @@ enum PrecomputeJob {
     Late {
         window: ClosedWindow,
         raw_data: RawShards,
-        states: Vec<Staged>,
+        states: Vec<StagedState>,
         samples: u64,
     },
     /// A collector view's window a broken state sequence made incomplete: marked,
@@ -200,7 +200,7 @@ enum PrecomputeJob {
     /// A collector view's window, with the states staged for it.
     Collector {
         window: ClosedWindow,
-        states: Vec<Staged>,
+        states: Vec<StagedState>,
         closed_at: Instant,
     },
     /// Answers `barrier_ms` once every window queued before is refreshed.
@@ -1305,7 +1305,7 @@ fn serve_ingest(
             ingestion.advance_idle(flushed.monotonic_ms);
         }
         // The collector states this pass took: their windows close below.
-        let mut collector_late: BTreeMap<ClosedWindow, Vec<Staged>> = BTreeMap::new();
+        let mut collector_late: BTreeMap<ClosedWindow, Vec<StagedState>> = BTreeMap::new();
         let mut collector_incomplete = Vec::new();
         let mut collector_committed = Vec::new();
         for (states, reply, committed) in collector_requests.drain(..) {
@@ -1356,7 +1356,7 @@ fn serve_ingest(
         // later merge into it.
         let mut collector_states = HashMap::new();
         let collector_states_metrics = &shared.metrics.collector_states;
-        for &window in closed.iter().filter(|w| ingestion.is_collector(w.group)) {
+        for &window in closed.iter().filter(|w| ingestion.is_collector_group(w.group)) {
             let states = staging.take(window);
             let view = collector.view_of_group(window.group);
             let outcome = if states.is_empty() {
@@ -1369,7 +1369,7 @@ fn serve_ingest(
         }
         // States of windows skipped as past their view's retention.
         let closed_through = ingestion.refreshed_through();
-        for group in (0..pushed.len()).filter(|&g| ingestion.is_collector(g)) {
+        for group in (0..pushed.len()).filter(|&g| ingestion.is_collector_group(g)) {
             if let Some(through) = closed_through[group] {
                 let expired = staging.drop_through(group, through);
                 if expired > 0 {
@@ -1509,7 +1509,7 @@ fn queue_refreshes(
     jobs: &SyncSender<PrecomputeJob>,
     shared: &Shared,
     pushed: &[bool],
-    collector_states: &mut HashMap<ClosedWindow, Vec<Staged>>,
+    collector_states: &mut HashMap<ClosedWindow, Vec<StagedState>>,
 ) -> bool {
     for &window in closed {
         shared.precompute_backlog.fetch_add(1, Ordering::SeqCst);
@@ -2073,7 +2073,7 @@ fn serve_precompute(
 #[derive(Default)]
 struct PendingLate {
     raw_data: Vec<Arc<RawData>>,
-    states: Vec<Staged>,
+    states: Vec<StagedState>,
     samples: u64,
 }
 
@@ -2127,7 +2127,7 @@ fn merge_late(
             Arc::new(raw_data),
             rows,
             views,
-            options.collector.builds(window.group),
+            options.collector.is_collector_group(window.group),
             closed_through,
         )
     });
