@@ -361,6 +361,8 @@ pub(crate) struct CollectorViews {
     view_of_key: HashMap<ViewStateKey, PhysicalASAPNodeId>,
     /// Each collector view's group's view.
     view_of_group: HashMap<usize, PhysicalASAPNodeId>,
+    /// How far past the wall clock a state's window end may be before the
+    /// state is rejected (the ingestion's `max_future_ms`).
     max_future_ms: i64,
     /// When each (view, reason) rejection was last logged.
     logged: Mutex<HashMap<(Option<PhysicalASAPNodeId>, &'static str), Instant>>,
@@ -668,7 +670,7 @@ pub(crate) struct Staging {
     /// Per committed window still kept, by `(group, window end)`, its
     /// series' state sequences: `(series id, state_sequence)` sorted by series id, a
     /// series with several collector instance ids in adjacent entries (24 bytes a state sequence).
-    committed: BTreeMap<(usize, i64), Vec<(u32, StateSequence)>>,
+    committed_window_sequences: BTreeMap<(usize, i64), Vec<(u32, StateSequence)>>,
     /// The windows a broken state sequence made incomplete, while kept: their
     /// records are no longer applied.
     incomplete: BTreeSet<(usize, i64)>,
@@ -762,7 +764,7 @@ impl Staging {
             closed_through: ingestion.refreshed_through(),
         };
         // Committed windows no longer kept take no more states.
-        self.committed.retain(|window, _| windows.kept(window));
+        self.committed_window_sequences.retain(|window, _| windows.kept(window));
         self.incomplete.retain(|window| windows.kept(window));
         let mut newest: BTreeMap<usize, i64> = BTreeMap::new();
         for arrived in states {
@@ -822,7 +824,7 @@ impl Staging {
         }
         let series = arrived.series.id;
         let mut state_sequences_after = if closed {
-            self.committed.get(&key).map(|state_sequences| {
+            self.committed_window_sequences.get(&key).map(|state_sequences| {
                 state_sequences[series_range(state_sequences, series)]
                     .iter()
                     .map(|&(_, state_sequence)| state_sequence)
@@ -865,7 +867,7 @@ impl Staging {
             Applies::Merged if closed => {
                 // A closed window still kept: merged in by the late path.
                 set_state_sequences(
-                    self.committed.entry(key).or_default(),
+                    self.committed_window_sequences.entry(key).or_default(),
                     series,
                     &state_sequences_after,
                 );
@@ -994,7 +996,7 @@ impl Staging {
         if !staged.is_empty() {
             // Kept for the view's retention: exact capacity. `staged` is
             // in series order, so the new window's list is sorted as built.
-            let state_sequences = self.committed.entry(key).or_insert_with(|| {
+            let state_sequences = self.committed_window_sequences.entry(key).or_insert_with(|| {
                 Vec::with_capacity(staged.iter().map(|state| state.state_sequences.len()).sum())
             });
             if state_sequences.is_empty() {
