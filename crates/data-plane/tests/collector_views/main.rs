@@ -420,7 +420,7 @@ async fn collector_states_answer_as_the_view_built_here() {
     assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
     let windows = (RANGE_MS / width_ms) as f64;
     let committed =
-        format!("asap_collector_states_windows_total{{view=\"{node}\",outcome=\"committed\"}}");
+        format!("asap_collector_view_windows_total{{node_id=\"{node}\",outcome=\"committed\"}}");
     wait_for(&state, &committed, windows).await;
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -428,7 +428,7 @@ async fn collector_states_answer_as_the_view_built_here() {
     assert_eq!(
         metric(
             &state,
-            &format!("asap_collector_states_total{{view=\"{node}\",outcome=\"staged\"}}")
+            &format!("asap_collector_states_total{{node_id=\"{node}\",outcome=\"staged\"}}")
         ),
         states.len() as f64
     );
@@ -534,7 +534,7 @@ async fn a_view_reading_a_collector_view_is_built_from_its_states() {
     let states = states(alpha, width_ms, time_ms);
     assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
     let committed =
-        format!("asap_collector_states_windows_total{{view=\"{node}\",outcome=\"committed\"}}");
+        format!("asap_collector_view_windows_total{{node_id=\"{node}\",outcome=\"committed\"}}");
     wait_for(&state, &committed, (RANGE_MS / width_ms) as f64).await;
     let mut answer = Value::Null;
     for _ in 0..100 {
@@ -605,11 +605,11 @@ async fn partials_merge_repeats_are_duplicates_late_states_drop() {
     assert_eq!(post(&app, body(&plan, node, width_ms, &all)).await, 0);
     let windows = (RANGE_MS / width_ms) as f64;
     let line = |outcome: &str| {
-        format!("asap_collector_states_total{{view=\"{node}\",outcome=\"{outcome}\"}}")
+        format!("asap_collector_states_total{{node_id=\"{node}\",outcome=\"{outcome}\"}}")
     };
     wait_for(
         &state,
-        &format!("asap_collector_states_windows_total{{view=\"{node}\",outcome=\"committed\"}}"),
+        &format!("asap_collector_view_windows_total{{node_id=\"{node}\",outcome=\"committed\"}}"),
         windows,
     )
     .await;
@@ -637,8 +637,8 @@ async fn partials_merge_repeats_are_duplicates_late_states_drop() {
         0
     );
     assert_eq!(metric(&state, &line("duplicate")), 3.0);
-    assert_eq!(metric(&state, &line("late_merged")), 0.0);
-    assert_eq!(metric(&state, &line("late_dropped")), 1.0);
+    assert_eq!(metric(&state, &line("merged_late")), 0.0);
+    assert_eq!(metric(&state, &line("dropped_late")), 1.0);
     let (_, _, again) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(again, expected);
 }
@@ -662,7 +662,7 @@ async fn states_of_one_window_in_two_requests_answer_as_one_request() {
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer, expected, "{}", state.engine.render_metrics());
-    let line = format!("asap_collector_states_total{{view=\"{node}\",outcome=\"late_merged\"}}");
+    let line = format!("asap_collector_states_total{{node_id=\"{node}\",outcome=\"merged_late\"}}");
     assert_eq!(metric(&state, &line), b.len() as f64);
 }
 
@@ -679,7 +679,7 @@ async fn a_request_sent_twice_counts_once() {
     let states = states(alpha, width_ms, time_ms);
     assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
     assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
-    let line = format!("asap_collector_states_total{{view=\"{node}\",outcome=\"duplicate\"}}");
+    let line = format!("asap_collector_states_total{{node_id=\"{node}\",outcome=\"duplicate\"}}");
     wait_for(&state, &line, states.len() as f64).await;
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -727,10 +727,10 @@ async fn a_window_whose_first_states_come_after_a_later_windows_is_stored() {
     assert_eq!(status, StatusCode::OK, "{before}");
     assert_eq!(post(&app, body(&plan, node, width_ms, &lagging)).await, 0);
     let line = |outcome: &str| {
-        format!("asap_collector_states_total{{view=\"{node}\",outcome=\"{outcome}\"}}")
+        format!("asap_collector_states_total{{node_id=\"{node}\",outcome=\"{outcome}\"}}")
     };
-    assert_eq!(metric(&state, &line("late_merged")), lagging.len() as f64);
-    assert_eq!(metric(&state, &line("late_dropped")), 0.0);
+    assert_eq!(metric(&state, &line("merged_late")), lagging.len() as f64);
+    assert_eq!(metric(&state, &line("dropped_late")), 0.0);
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer, expected);
@@ -773,9 +773,9 @@ async fn a_correction_state_merges_into_its_emitted_window() {
         0
     );
     let line = |outcome: &str| {
-        format!("asap_collector_states_total{{view=\"{node}\",outcome=\"{outcome}\"}}")
+        format!("asap_collector_states_total{{node_id=\"{node}\",outcome=\"{outcome}\"}}")
     };
-    assert_eq!(metric(&state, &line("late_merged")), 1.0);
+    assert_eq!(metric(&state, &line("merged_late")), 1.0);
     assert_eq!(metric(&state, &line("duplicate")), 1.0);
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -864,7 +864,7 @@ async fn bad_states_are_rejected_and_a_window_without_states_is_counted() {
     let rejected = |reason: &str| {
         metric(
             &state,
-            &format!("asap_collector_states_rejected_total{{view=\"{node}\",reason=\"{reason}\"}}"),
+            &format!("asap_collector_states_rejected_total{{node_id=\"{node}\",reason=\"{reason}\"}}"),
         )
     };
 
@@ -872,7 +872,7 @@ async fn bad_states_are_rejected_and_a_window_without_states_is_counted() {
     let unknown_view = || {
         metric(
             &state,
-            "asap_collector_states_rejected_total{view=\"unknown\",reason=\"unknown_view\"}",
+            "asap_collector_states_rejected_total{node_id=\"unknown\",reason=\"unknown_view\"}",
         )
     };
     let view = plan.materialized_views().unwrap().remove(0);
@@ -916,7 +916,7 @@ async fn bad_states_are_rejected_and_a_window_without_states_is_counted() {
     assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
     wait_for(
         &state,
-        &format!("asap_collector_states_windows_total{{view=\"{node}\",outcome=\"empty\"}}"),
+        &format!("asap_collector_view_windows_total{{node_id=\"{node}\",outcome=\"empty\"}}"),
         1.0,
     )
     .await;
@@ -946,7 +946,7 @@ async fn states_of_an_unchanged_view_from_an_earlier_plan_are_ingested() {
     assert_eq!(post(&app, from_earlier_plan).await, 0);
     let windows = (RANGE_MS / width_ms) as f64;
     let committed =
-        format!("asap_collector_states_windows_total{{view=\"{node}\",outcome=\"committed\"}}");
+        format!("asap_collector_view_windows_total{{node_id=\"{node}\",outcome=\"committed\"}}");
     wait_for(&state, &committed, windows).await;
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -993,7 +993,7 @@ async fn the_collector_views_file_makes_the_chain_a_collector_view() {
     let states = states(alpha, width_ms, time_ms);
     assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
     let committed =
-        format!("asap_collector_states_windows_total{{view=\"{node}\",outcome=\"committed\"}}");
+        format!("asap_collector_view_windows_total{{node_id=\"{node}\",outcome=\"committed\"}}");
     wait_for(&state, &committed, (RANGE_MS / width_ms) as f64).await;
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -1079,7 +1079,7 @@ fn thirds(samples: &[(i64, f64)]) -> [&[(i64, f64)]; 3] {
 
 /// `asap_collector_states_total` of `node` and `outcome`.
 fn outcome_line(node: usize, outcome: &str) -> String {
-    format!("asap_collector_states_total{{view=\"{node}\",outcome=\"{outcome}\"}}")
+    format!("asap_collector_states_total{{node_id=\"{node}\",outcome=\"{outcome}\"}}")
 }
 
 /// Two corrections of one window with equal bytes (two late samples of
@@ -1117,7 +1117,7 @@ async fn corrections_with_equal_bytes_both_merge() {
             0
         );
     }
-    assert_eq!(metric(&state, &outcome_line(node, "late_merged")), 2.0);
+    assert_eq!(metric(&state, &outcome_line(node, "merged_late")), 2.0);
     assert_eq!(metric(&state, &outcome_line(node, "duplicate")), 0.0);
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -1153,7 +1153,7 @@ async fn open_window_deltas_answer_and_end_at_the_close_answer() {
         assert_eq!(post(&app, body(&plan, node, width_ms, &[delta])).await, 0);
     }
     assert_eq!(
-        metric(&state, &outcome_line(node, "late_merged")),
+        metric(&state, &outcome_line(node, "merged_late")),
         (parts.len() - 1) as f64
     );
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
@@ -1247,7 +1247,7 @@ async fn a_restarted_collector_resynchronizes_with_a_full() {
         record(alpha, "a", time_ms, parts[2], 2, 1),
     ];
     assert_eq!(post(&app, body(&plan, node, width_ms, &restarted)).await, 0);
-    assert_eq!(metric(&state, &outcome_line(node, "late_merged")), 2.0);
+    assert_eq!(metric(&state, &outcome_line(node, "merged_late")), 2.0);
     assert_eq!(metric(&state, &outcome_line(node, "incomplete")), 0.0);
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -1353,7 +1353,7 @@ async fn records_out_of_order_answer_as_in_order_ones() {
     // The restarted instance's full of no samples, last.
     let full = record(alpha, "a", time_ms, &[], 2, 0);
     assert_eq!(post(&app, body(&plan, node, width_ms, &[full])).await, 0);
-    assert_eq!(metric(&state, &outcome_line(node, "late_merged")), 4.0);
+    assert_eq!(metric(&state, &outcome_line(node, "merged_late")), 4.0);
     assert_eq!(metric(&state, &outcome_line(node, "incomplete")), 0.0);
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
