@@ -958,13 +958,13 @@ const VIEW_KEY: &str = r#"{"definition_id":"5597d603bdf9f1a148d7c7e5344c1a97","w
 const WINDOW_END_MS: u64 = 1_700_000_005_000;
 
 /// The metadata naming view `node` of plan `p1` with key `key`, sent by
-/// collector instance (producer epoch) 7.
+/// collector instance 7.
 fn view_metadata(node: i64, key: &str) -> Vec<KeyValue> {
     vec![
         text("asap.plan_id", "p1"),
         attribute("asap.node_id", any_value::Value::IntValue(node)),
         text("asap.view_state_key", key),
-        text("asap.producer_epoch", "7"),
+        text("asap.collector_instance_id", "7"),
     ]
 }
 
@@ -975,7 +975,7 @@ fn state_point(attributes: Vec<KeyValue>, state_bytes: &[u8], count: u64) -> Sum
     framed_point(
         attributes,
         &StateSequence {
-            producer_epoch: 0,
+            collector_instance_id: 0,
             sequence: 0,
         }
         .frame(state_bytes),
@@ -1067,7 +1067,7 @@ fn a_view_metrics_points_are_states_labeled_as_raw_samples() {
                 plan_id: "p1".into(),
                 node_id: 1,
                 key,
-                producer_epoch: 7,
+                collector_instance_id: 7,
                 series: vec![CollectorSeriesStates {
                     labels: raw_labels.into_iter().collect(),
                     records: vec![ViewStateRecord {
@@ -1161,7 +1161,7 @@ fn a_bad_view_identity_refuses_the_request() {
     assert!(refused(misnamed).contains("asap_view.1"));
     let mut no_epoch = view_metadata(1, VIEW_KEY);
     no_epoch.pop();
-    assert!(refused(view_metric("data", 1, no_epoch, point())).contains("asap.producer_epoch"));
+    assert!(refused(view_metric("data", 1, no_epoch, point())).contains("asap.collector_instance_id"));
 }
 
 /// A state point's sequence frame: a delta carries its sequence and base,
@@ -1177,7 +1177,7 @@ fn sequence_frames_are_decoded_and_checked() {
     let state_bytes = b"ASAPv1\x01state".to_vec();
     let views = decoded(&encode(&request(vec![with_envelope(
         StateSequence {
-            producer_epoch: 0,
+            collector_instance_id: 0,
             sequence: 3,
         }
         .frame(&state_bytes),
@@ -1186,7 +1186,7 @@ fn sequence_frames_are_decoded_and_checked() {
     .view_states
     .views;
     let series = &views[0].series[0];
-    assert_eq!(views[0].producer_epoch, 7);
+    assert_eq!(views[0].collector_instance_id, 7);
     let record = &series.records[0];
     assert_eq!(
         (record.sequence, record.kind),

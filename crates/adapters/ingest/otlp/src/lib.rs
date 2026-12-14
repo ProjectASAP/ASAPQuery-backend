@@ -65,11 +65,11 @@
 //! for an exact accumulator) in the `sketch.envelope` attribute behind its
 //! sequence frame (its sequence, and full or delta: §8,
 //! [`asap_collector_contract::StateSequence::unframe`]; the sending collector's
-//! `asap.producer_epoch` is metric metadata). Resource,
+//! `asap.collector_instance_id` is metric metadata). Resource,
 //! scope and the other point attributes give the series' labels as for a
 //! sample, `__name__` being the metric's name before `.asap_view.`. They are
 //! decoded into [`Decoded::view_states`]; the state bytes are not read. A
-//! request whose view identity or producer epoch is missing in part or does
+//! request whose view identity or collector instance id is missing in part or does
 //! not parse, whose view metric is not named
 //! `<source metric>.asap_view.<node_id>`, with a state point whose sequence
 //! frame is missing (a bare ASAPv1 state), of another version, or
@@ -92,7 +92,7 @@ use std::collections::HashMap;
 use std::io::Read;
 
 use asap_collector_contract::metadata::{
-    view_metric_name, ENVELOPE_ATTRIBUTE, NODE_ID, PLAN_ID, PRODUCER_EPOCH, VIEW_NAME_INFIX,
+    view_metric_name, ENVELOPE_ATTRIBUTE, NODE_ID, PLAN_ID, COLLECTOR_INSTANCE_ID, VIEW_NAME_INFIX,
     VIEW_STATE_KEY,
 };
 use asap_collector_contract::{prometheus_labels, StateSequence};
@@ -743,14 +743,14 @@ impl<B: SampleBuilder> Walk<'_, B> {
     /// for a metric whose metadata names no view (none of the identity
     /// keys).
     fn view_of(&mut self, name: &str, metadata: &[&[u8]]) -> Result<Option<usize>, OtlpError> {
-        let (mut plan_id, mut node_id, mut key, mut epoch) = (None, None, None, None);
+        let (mut plan_id, mut node_id, mut key, mut instance_id) = (None, None, None, None);
         for entry in metadata {
             let (entry_key, value) = key_value(entry)?;
             match entry_key {
                 PLAN_ID => plan_id = Some(value.text().into_owned()),
                 NODE_ID => node_id = Some(value.text().into_owned()),
                 VIEW_STATE_KEY => key = Some(value.text().into_owned()),
-                PRODUCER_EPOCH => epoch = Some(value.text().into_owned()),
+                COLLECTOR_INSTANCE_ID => instance_id = Some(value.text().into_owned()),
                 _ => {}
             }
         }
@@ -771,10 +771,10 @@ impl<B: SampleBuilder> Walk<'_, B> {
             .map_err(|e| refused(format!("{NODE_ID}: {e}")))?;
         let key: ViewStateKey = serde_json::from_str(&key.ok_or_else(|| missing(VIEW_STATE_KEY))?)
             .map_err(|e| refused(format!("{VIEW_STATE_KEY}: {e}")))?;
-        let producer_epoch: u64 = epoch
-            .ok_or_else(|| missing(PRODUCER_EPOCH))?
+        let collector_instance_id: u64 = instance_id
+            .ok_or_else(|| missing(COLLECTOR_INSTANCE_ID))?
             .parse()
-            .map_err(|e| refused(format!("{PRODUCER_EPOCH}: {e}")))?;
+            .map_err(|e| refused(format!("{COLLECTOR_INSTANCE_ID}: {e}")))?;
         if !name
             .strip_suffix(&view_metric_name("", node_id as u64))
             .is_some_and(|source| !source.is_empty())
@@ -786,7 +786,7 @@ impl<B: SampleBuilder> Walk<'_, B> {
         let views = &mut self.decoded.view_states.views;
         if let Some(index) = views.iter().position(|view| {
             view.node_id == node_id
-                && view.producer_epoch == producer_epoch
+                && view.collector_instance_id == collector_instance_id
                 && view.plan_id == plan_id
                 && view.key == key
         }) {
@@ -796,7 +796,7 @@ impl<B: SampleBuilder> Walk<'_, B> {
             plan_id,
             node_id,
             key,
-            producer_epoch,
+            collector_instance_id,
             series: Vec::new(),
         });
         Ok(Some(views.len() - 1))
