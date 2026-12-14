@@ -54,8 +54,10 @@ Terms, as in ASAPPlanner (`asap-types`):
 
   Refresh mode, retention and storage medium are not in the key.
 - **View identity**: `(plan_id, node_id, view state key)`, what a collector
-  state carries. `(plan_id, node_id)` finds the view; the key must equal
-  that node's key.
+  state carries. The key finds the installed view: it depends only on the
+  view node, so it is stable across plans, and a collector still on an
+  earlier plan keeps feeding the views the installed plan kept. `plan_id`
+  and `node_id` are logged only.
 - **Collector sub-DAG**: the nodes of the installed plan assigned to the
   collector (§1) and the edges between them, as a `PhysicalASAPDAG` whose
   `roots` are its outputs.
@@ -66,7 +68,7 @@ Terms, as in ASAPPlanner (`asap-types`):
 - **Tumbling window**: a window of fixed width `w` on multiples of `w`; the
   window ending at `e` covers `(e − w, e]`.
 - **State**: the summary of one series in one window; a sketch state is
-  `asap_sketchlib`'s ASAPv1 bytes.
+  `asap_sketchlib`'s ASAPv1 bytes, an exact accumulator's is framed (§1).
 - **Collector view**: an output of the collector sub-DAG that is not a
   `Scan`: a materialized view the collector builds instead of the backend;
   the backend only stores and reads it. A `Scan` output is the raw path.
@@ -154,21 +156,18 @@ the backend holds no table of the collector's operators or sketches.
 `asap_sketches --print-capabilities` prints, for today's collector:
 
 ```json
-{"capabilities_version": 1,
+{"capabilities_version": 3,
  "executor": {
    "supported_summaries": [
-     {"summary": {"summary_type": "DDSketch", "readouts": []},               "input": "value", "parameters": {"alpha": {"gt": 0, "lt": 1}}},
-     {"summary": {"summary_type": "KLL", "readouts": []},                    "input": "value", "parameters": {"k": {"ge": 8, "le": 2147483647}}},
-     {"summary": {"summary_type": "HLL", "readouts": []},                    "input": "label", "parameters": {"precision": {"ge": 14, "le": 14}}},
-     {"summary": {"summary_type": "CountSketch", "readouts": []},            "input": "label", "parameters": {"width": {"ge": 1}, "depth": {"ge": 1}}},
-     {"summary": {"summary_type": "CountMinSketch", "readouts": []},         "input": "label", "parameters": {"width": {"ge": 1}, "depth": {"ge": 1}}},
-     {"summary": {"summary_type": "CountMinSketchWithHeap", "readouts": []}, "input": "label", "parameters": {"width": {"ge": 1}, "depth": {"ge": 1}, "heap_size": {"ge": 1}}}],
+     {"summary": {"summary_type": "DDSketch", "readouts": []}, "input": "value", "parameters": {"alpha": {"gt": 0, "lt": 1}}},
+     {"summary": {"summary_type": "KLL", "readouts": []},      "input": "value", "parameters": {"k": {"ge": 8, "le": 26602}}}],
    "raw_data_retained": false,
    "query_time_results_retained": false,
    "counter_semantics": {"reset_handling": false, "extrapolation": false},
    "state_not_mergeable_across_windows": [],
    "excluded_candidates": []},
  "predicate_ops": ["Eq", "Ne"],
+ "exact_accumulators": ["Sum", "Count", "Min", "Max"],
  "operators": [
    {"kind": "Scan", "sources": ["TimeSeries"]},
    {"kind": "Filter"},
@@ -178,9 +177,12 @@ the backend holds no table of the collector's operators or sketches.
 ```
 
 Each capability is stated once. The sketches, with their parameter ranges,
-input kind and readouts, are only in `executor.supported_summaries`; the
-predicates every operator accepts are only in `predicate_ops`; `operators`
-lists operator kinds and the limits that belong to one operator.
+input kind and readouts, are only in `executor.supported_summaries` (only
+the sketches the collector's view path builds: DDSketch and KLL); the exact
+accumulators only in `exact_accumulators`; the predicates every operator
+accepts are only in `predicate_ops`; `operators` lists operator kinds and
+the limits that belong to one operator. Version 3 is the first with
+`exact_accumulators`; the control plane refuses other versions.
 
 - `executor`: ASAPPlanner's `DeploymentCapabilities`, with its serde
   (`asap_types::deployment_capabilities`), except that the planner's
@@ -200,6 +202,10 @@ lists operator kinds and the limits that belong to one operator.
   from a sketch yet; a sketch's readouts are filled when `SummaryEstimate`
   is supported. Today's collector keeps no raw data and no query-time
   result, and has no counter functions.
+- `exact_accumulators`: the planner's `ExactKind` names (asap-types serde)
+  of the exact accumulators the collector builds per series and window. A
+  view of `ExactAggregate(kind, _)` is placed on the collector only if
+  `kind` is listed; a missing field lists none.
 - `predicate_ops`: `CompareOpKind`s of a label column with a `Utf8` literal
   (PromQL `=`, `!=`; no regular expressions), for every operator that takes
   a predicate: a `Scan`'s `predicates`, a `Filter`'s `pred`, a chain's
@@ -263,11 +269,14 @@ view at ingestion, so each collector view is a leaf view (`Scan`, optional
 label `Filter`s, chain), and the `TimeRange`, `SummaryMerge` and
 `SummaryEstimate` above it stay in the backend.
 
-**Exact aggregates stay in the backend.** The collector's `Exact` type
-(`EXv1`, every value of a window) is a baseline for comparisons, not a
-`sum`, `max` or counter state, and it is not in the capabilities. Views of
-`ExactAggregate` become collector views when the collector declares them
-(§7: with the executor embedded, it declares what the executor runs).
+**Exact accumulators on the collector.** A view of `ExactAggregate` is a
+collector view when its kind is in `exact_accumulators` (today `Sum`,
+`Count`, `Min`, `Max`) and rule 5 allows it; a counter's or an instant
+rate's state stays in the backend. Its state travels framed (§6, Decode):
+`[format_version: u8 = 1][kind: u8][record]`, kind 0 `Sum`, 1 `Count`,
+2 `Min`, 3 `Max`, and the record the executor's view layout of one state
+(`StateColumn::view_bytes`, pinned to the planner revision both sides
+use).
 
 **Moving the cut: one line per operator.** Take `quantile_over_time(0.99,
 data[1m])` with the rule unchanged. Today the cut is the chain: the merge of
@@ -342,8 +351,9 @@ engine, not in the data plane), and the engine refuses the file, at start and
 on each install, when its `plan_id` differs from the installed plan's. The
 engine then compiles each refresh group without the collector sub-DAG's nodes
 (and without a `Scan` only they read). The data plane reads neither
-`planner_wire_version` (the collector checks it) nor `backend_reads_raw` (the
-collector's raw forward uses it). The query engine is unchanged; it reads a collector view
+`planner_wire_version` (the collector checks it); it takes the metrics it
+still reads raw from `backend_reads_raw` (the collector's raw forward uses
+the same field), so the two sides cannot disagree. The query engine is unchanged; it reads a collector view
 from the store like any other.
 
 ### 3. The collector: load, check, build, stamp
@@ -414,16 +424,16 @@ structure of raw samples; only the Record content differs:
 
 | Tier | Raw samples | Collector view states | `ViewStateBatch` | Backend handling |
 |---|---|---|---|---|
-| Schema (per metric) | `Metric`: name, type, unit | the source metric's unit and description; name `<metric>.asap_view.<node_id>`, type Summary; `metadata`: `asap.plan_id`, `asap.node_id`, `asap.view_state_key`, `asap.producer_epoch` | `views[]`: `plan_id`, `node_id`, `key`, `producer_epoch` | Find the view, check the key and name |
+| Schema (per metric) | `Metric`: name, type, unit | the source metric's unit and description; name `<metric>.asap_view.<node_id>`, type Summary; `metadata`: `asap.plan_id`, `asap.node_id`, `asap.view_state_key`, `asap.producer_epoch` | `views[]`: `plan_id`, `node_id`, `key`, `producer_epoch` | Find the view by the key, check the name |
 | Dictionary (per series) | Resource + Scope + point attributes → labels | identical: the source samples' Resource, Scope and point attributes, as received | `views[].series[].labels` | The raw path's label function; interned as the raw path interns |
-| Record (per point) | `time_unix_nano` + value | window `(start_time_unix_nano, time_unix_nano]`; point attribute `sketch.envelope` (the ASAPv1 bytes behind the record's lineage frame: sequence, full or delta, base); `count` (samples) | `series[].records[]`: `window_end_ms`, `asapv1`, `sample_count`, `sequence`, `kind` | Stage, apply by lineage, merge, commit (§6, §8) |
+| Record (per point) | `time_unix_nano` + value | window `(start_time_unix_nano, time_unix_nano]`; point attribute `sketch.envelope` (the state bytes behind the record's lineage frame: sequence, full or delta, base) | `series[].records[]`: `window_end_ms`, `state_bytes`, `sequence`, `kind` | Stage, apply by lineage, merge, commit (§6, §8) |
 
 **Which view.** A record belongs to its Metric entry, whose metadata
 carries the view identity, so every record names its view through its
 metric, with no per-record identity attribute. Two views over one source
 metric (DDSketch α 0.05 and KLL, or two window widths) are two Metric
 entries. A state adds to its point `sketch.envelope`, which holds its place
-in its lineage in a binary frame in front of its ASAPv1 bytes (§8); it is
+in its lineage in a binary frame in front of its state bytes (§8); it is
 no label.
 
 **Metric metadata survives the path.** OTLP `Metric.metadata` is
@@ -489,8 +499,7 @@ erDiagram
     }
     RECORD{
         window_end_ms i64 "inclusive; start = end - width"
-        asapv1 bytes "sketch.envelope behind its lineage frame: a full or a delta state"
-        sample_count u64 "count"
+        state_bytes bytes "sketch.envelope behind its lineage frame: a full or a delta state"
         sequence u64 "lineage frame; 0 for a full (section 8)"
         kind StateKind "lineage frame: full, or delta with its base"
     }
@@ -559,25 +568,27 @@ For a state, the adapter reads the view identity from its Metric's
 `asap.node_id`, `asap.view_state_key` is missing or does not parse. Labels
 come from the raw path's label function (§4), without `sketch.envelope`,
 with `__name__` = the source metric (the name before `.asap_view.`). States
-are grouped by `(plan_id, node_id)`, then by labels, into one
-`ViewStateBatch` per request.
+are grouped by view metric, then by labels, into one `ViewStateBatch` per
+request. A `sketch.envelope` point outside a view metric is rejected and
+counted alone; the rest of the request is ingested.
 
 The ingest engine then, per view and record:
 
-1. **View.** `plan_id` must be the installed plan's; otherwise rejected
-   (`reason="other_plan"`). `node_id` must be a collector view of that plan
-   whose `view_state_key()` equals the key and whose `Scan` metric and node
-   id give the Metric's name; otherwise rejected (`reason="unknown_view"`,
-   or `reason="key_mismatch"` when the key differs from the node's, or
-   `reason="name"` when a series' `__name__` is not the view's `Scan` metric).
+1. **View.** The key must be the `view_state_key()` of a collector view of
+   the installed plan; otherwise rejected (`reason="unknown_view"`: a view
+   the plan no longer has, or another θ). `plan_id` and `node_id` are not
+   matched: they change with the plan while the key does not. A series'
+   `__name__` must be the view's `Scan` metric; otherwise rejected
+   (`reason="name"`).
 2. **Window.** `window_end_ms` must be a multiple of the key's width and
    `window_start_ms` must be `window_end_ms − width`; otherwise rejected
    (`reason="window"`).
 3. **Series.** Interns the labels into the store's series table, as the raw
    path does, so the row's `$promql_series_identity` is the same canonical
    JSON a raw sample of that series gets.
-4. **Decode.** Decodes the ASAPv1 bytes into the view's kernel; failure →
-   rejected (`reason="decode"`). A state that does not merge with the one
+4. **Decode.** Decodes the state bytes into the view's kernel: ASAPv1 for a
+   sketch; for an exact accumulator `[1][kind][record]` (§1), whose version
+   must be 1 and kind the view's; failure → rejected (`reason="decode"`). A state that does not merge with the one
    already staged is rejected (`reason="merge"`).
 5. **Stage, dedup, merge, commit**, below.
 
@@ -728,17 +739,17 @@ every later record is a **delta** on the record before it.
 |---|---|---|
 | Schema | aggregation kind, parameters, encoding, policy | `asap.plan_id`, `asap.node_id`, `asap.view_state_key` (§4), and `asap.producer_epoch` (decimal text): one epoch per collector instance, so per view metric |
 | Dictionary | series | the received Resource, Scope and point attributes (§4) |
-| Record | window, full/delta, payload, producer/epoch, sequence, base for deltas | window times, `count`, and `sketch.envelope`: the lineage frame (kind, sequence, base for deltas) in front of the ASAPv1 bytes |
+| Record | window, full/delta, payload, producer/epoch, sequence, base for deltas | window times and `sketch.envelope`: the lineage frame (kind, sequence, base for deltas) in front of the state bytes (ASAPv1 for a sketch, framed for an exact accumulator) |
 
 A full has sequence 0 and no base; a delta has sequence `n ≥ 1` and base
 `n − 1`.
 
 **Lineage frame.** The kind, sequence and base travel in a binary frame in
-front of the record's ASAPv1 bytes, in `sketch.envelope`:
+front of the record's state bytes, in `sketch.envelope`:
 
 ```text
 [ 0xA1 | flags:u8 (bit 0: delta) | sequence:uleb128
-       | base_sequence:uleb128 (deltas only) | ASAPv1 bytes ]
+       | base_sequence:uleb128 (deltas only) | state bytes ]
 ```
 
 `0xA1` is the frame's marker (high nibble `0xA`) and version (low nibble,
@@ -816,8 +827,17 @@ current run, and the next sample starts a new one.
 
 **Receiver rules.** The backend keeps, per `(view, series, window)` while
 the window is within retention, each lineage's epoch and last applied
-sequence (12 bytes per lineage; the states themselves are only the window's
-merged ones). For a record of epoch `e` and sequence `n`:
+sequence (per committed window one list sorted by series, 24 bytes per
+lineage; the states themselves are only the window's merged ones).
+
+**Lineage horizon.** The collector sends a correction for any window
+within the view's `retention_ms`, counted back from its newest window, and
+keeps each window's next sequence as long. So the latest time it may still
+send for a window is bounded only by the retention, and the backend keeps
+a window's lineages for the whole retention too; dropping them sooner would
+apply a correction's delta with no base (held, then incomplete) or a
+repeated full twice. A state of a window past retention is dropped
+(`late_dropped`) before any lineage rule. For a record of epoch `e` and sequence `n`:
 
 | Record | Lineage `e` | Outcome |
 |---|---|---|
@@ -941,11 +961,10 @@ pub struct ViewStateRecord {
     /// A state whose start is not `window_end_ms − width` is rejected.
     pub window_start_ms: i64,
     pub window_end_ms: i64,
-    /// ASAPv1 bytes from `asap_sketchlib`: a full state, or a delta's
-    /// state of the samples since its base (§8).
-    pub asapv1: Vec<u8>,
-    /// Samples folded into the state, as the collector counted them.
-    pub sample_count: u64,
+    /// ASAPv1 bytes for a sketch, `[1][kind][record]` for an exact
+    /// accumulator (§1): a full state, or a delta's state of the samples
+    /// since its base (§8).
+    pub state_bytes: Vec<u8>,
     /// Its place in its lineage (lineage frame), 0 for a full.
     pub sequence: u64,
     /// Full, or delta with its base (lineage frame).
@@ -974,7 +993,7 @@ pub struct CollectorStateIngestReport {
     pub held: u64,
     /// Records of a window already incomplete (§8).
     pub incomplete: u64,
-    /// By reason: `other_plan`, `unknown_view`, `key_mismatch`, `name`,
+    /// By reason: `unknown_view`, `name`,
     /// `window`, `decode`, `merge`.
     pub rejected: BTreeMap<&'static str, u64>,
 }
@@ -1030,9 +1049,10 @@ pub(crate) const FORMAT_VERSION: u32 = 6;
 ```
 
 `common` gains the lineage frame's reader: `unframe_lineage(bytes) ->
-Result<(sequence, StateKind, asapv1), String>` (and `frame_lineage` for
-tests). `CollectorViewOptions` gains `reorder_wait_ms`, the file's
-`window_close_delay_ms`.
+Result<(sequence, StateKind, state_bytes), String>` (and `frame_lineage` for
+tests). `CollectorViewOptions` gains `close_wait_ms`, the file's
+`window_close_delay_ms` plus the 2 s skew allowance (the idle close and the
+reorder wait), and `backend_reads_raw`, the file's metrics marked `true`.
 
 ### `crates/adapters/ingest/otlp`
 
@@ -1075,6 +1095,10 @@ pub struct CollectorCapabilities {
     /// Label comparisons with a `Utf8` literal, for every operator that
     /// takes a predicate.
     pub predicate_ops: Vec<CompareOpKind>,
+    /// The exact accumulators the collector builds (`Sum`, `Count`, `Min`,
+    /// `Max`); missing = none.
+    #[serde(default)]
+    pub exact_accumulators: Vec<ExactKind>,
     pub operators: Vec<OperatorCapability>,
     pub placement: Placement,
     pub window_close_delay_ms: u64,
@@ -1453,10 +1477,10 @@ non-local mergeable aggregate, merged by a backend `SummaryMerge`). Cost-based c
     included, is left out on version grounds.
 14. **Plan reinstall.** The control plane rewrites the file and the
     collector restarts on every reinstall. Until then the collector's states
-    carry the old `plan_id` and are rejected (`other_plan`); the collector
-    views' windows in between are `NotReady` (forwarded). Matching unchanged
-    views across plans would need the selection on the wire; a live reload
-    is later work.
+    carry the old `plan_id` and node ids; the data plane matches them by the
+    view state key, so the views the new plan kept go on taking them, and
+    only the states of views it dropped (or changed) are rejected
+    (`unknown_view`). A live reload is later work.
 15. **Dependency weight on the collector build.** `asap-types` adds
     `serde_json` and `thiserror` 2; with one `asap_sketchlib` pin (Decision
     13) it adds no second sketchlib. Accept it. Measure the collector's clean build
