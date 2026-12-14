@@ -1,4 +1,5 @@
 use super::*;
+use common::LabelSet;
 use proto::collector::metrics::v1::{ExportMetricsServiceRequest, ExportMetricsServiceResponse};
 use proto::common::v1::{any_value, AnyValue, InstrumentationScope, KeyValue};
 use proto::metrics::v1::{
@@ -55,7 +56,7 @@ fn decode_with(
     content_encoding: Option<&str>,
     options: &LabelOptions,
     limits: &Limits,
-) -> Result<Decoded<Point>, OtlpError> {
+) -> Result<Decoded<Point, LabelSet>, OtlpError> {
     let mut decoder = Decoder::new(Labeled::default());
     let decoded = decoder.decode(body, content_encoding, options, limits)?;
     let series = &decoder.builder.series;
@@ -71,7 +72,27 @@ fn decode_with(
             .collect(),
         delta_sum_points_rejected: decoded.delta_sum_points_rejected,
         state_points_without_view: decoded.state_points_without_view,
-        view_states: decoded.view_states,
+        view_states: ViewStateBatch {
+            views: decoded
+                .view_states
+                .views
+                .into_iter()
+                .map(|view| CollectorViewStates {
+                    series: view
+                        .series
+                        .into_iter()
+                        .map(|states| CollectorSeriesStates {
+                            labels: series[states.labels].iter().cloned().collect(),
+                            states: states.states,
+                        })
+                        .collect(),
+                    plan_id: view.plan_id,
+                    node_id: view.node_id,
+                    view_state_key: view.view_state_key,
+                    collector_instance_id: view.collector_instance_id,
+                })
+                .collect(),
+        },
     })
 }
 
@@ -1015,7 +1036,7 @@ fn view_metric(
     }
 }
 
-fn decoded(body: &[u8]) -> Result<Decoded<Point>, OtlpError> {
+fn decoded(body: &[u8]) -> Result<Decoded<Point, LabelSet>, OtlpError> {
     decode_with(body, None, &LabelOptions::default(), &LIMITS)
 }
 
@@ -1393,4 +1414,47 @@ fn labels_follow_the_shared_otlp_to_prometheus_table() {
         labels.sort();
         assert_eq!(labels, pairs(&case["labels"]), "{}", case["name"]);
     }
+}
+
+/// A series' states in several views of one request are interned once:
+/// the views' series share one handle, labeled as a raw sample of the same
+/// attributes is (the state's bytes are not part of its key).
+#[test]
+fn a_series_in_several_views_is_interned_once_per_request() {
+    let other_key = VIEW_KEY.replace("0.05", "0.01");
+    let a = vec![text("region", "a")];
+    let body = encode(&request(vec![
+        view_metric(
+            "data",
+            1,
+            view_metadata(1, VIEW_KEY),
+            vec![state_point(a.clone(), &[1], 1)],
+        ),
+        view_metric(
+            "data",
+            2,
+            view_metadata(2, &other_key),
+            vec![state_point(a, &[2], 1)],
+        ),
+    ]));
+    let mut decoder = Decoder::new(Labeled::default());
+    let decoded = decoder
+        .decode(&body, None, &LabelOptions::default(), &LIMITS)
+        .unwrap();
+    let handles: Vec<usize> = decoded
+        .view_states
+        .views
+        .iter()
+        .flat_map(|view| view.series.iter().map(|series| series.labels))
+        .collect();
+    assert_eq!(handles, [0, 0]);
+    assert_eq!(decoder.builder.series.len(), 1);
+    assert_eq!(
+        decoder.builder.series[0],
+        [
+            ("__name__".to_string(), "data".to_string()),
+            ("job".to_string(), "api-gateway".to_string()),
+            ("region".to_string(), "a".to_string()),
+        ]
+    );
 }

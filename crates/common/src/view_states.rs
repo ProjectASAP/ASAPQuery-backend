@@ -6,20 +6,27 @@
 
 pub use asap_types::plan::materialized_view::ViewStateKey;
 
-use crate::{LabelSet, PhysicalASAPNodeId};
+use crate::PhysicalASAPNodeId;
 
 /// The collector states of one request: what an ingest adapter hands the
-/// precompute engine. Here because the adapter depends only on `common`
-/// and builds it.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct ViewStateBatch {
-    pub views: Vec<CollectorViewStates>,
+/// precompute engine, each series as `L`, the adapter's series handle
+/// (interned once per request, as a raw sample's series is). Here
+/// because the adapter depends only on `common` and builds it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewStateBatch<L> {
+    pub views: Vec<CollectorViewStates<L>>,
+}
+
+impl<L> Default for ViewStateBatch<L> {
+    fn default() -> Self {
+        Self { views: Vec::new() }
+    }
 }
 
 /// One collector view's states (Schema tier): the view identity its
 /// metric's metadata carries.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CollectorViewStates {
+pub struct CollectorViewStates<L> {
     /// `PhysicalASAPDAG::plan_id()` of the plan the collector loaded; for logs only.
     pub plan_id: String,
     /// The view's node in that plan; for logs only (node ids change with the plan).
@@ -30,15 +37,16 @@ pub struct CollectorViewStates {
     /// The collector instance that sent the states (`asap.collector_instance_id`):
     /// a restarted collector has a new instance id, and new state sequences (§8).
     pub collector_instance_id: u64,
-    pub series: Vec<CollectorSeriesStates>,
+    pub series: Vec<CollectorSeriesStates<L>>,
 }
 
 /// One series' states (Dictionary tier).
 #[derive(Debug, Clone, PartialEq)]
-pub struct CollectorSeriesStates {
-    /// Built by the adapter's label function for raw samples; `__name__`
-    /// is the source metric (the metric's name before `.asap_view.`).
-    pub labels: LabelSet,
+pub struct CollectorSeriesStates<L> {
+    /// The series, its labels built as the adapter builds a raw sample's;
+    /// `__name__` is the source metric (the metric's name before
+    /// `.asap_view.`).
+    pub labels: L,
     pub states: Vec<WindowState>,
 }
 
