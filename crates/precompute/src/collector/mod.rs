@@ -134,25 +134,8 @@ pub mod reject {
 /// What happened to a batch's states.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CollectorStateIngestReport {
-    /// Staged: the first state of its series and window.
-    pub staged: u64,
-    /// Ignored: its (instance id, sequence) was already applied or is already held.
-    pub duplicate: u64,
-    /// Merged into the state staged for its series and window.
-    pub merged: u64,
-    /// Of a closed window still kept: merged into it.
-    pub merged_late: u64,
-    /// Dropped: its window is past its view's retention.
-    pub dropped_late: u64,
-    /// Held for its base: a delta that came before its state sequence's previous
-    /// record (or before its state sequence's full). It is applied when the base
-    /// comes, or its window is marked incomplete once the base wait
-    /// passes ([`CollectorViewOptions::close_wait_ms`]); either is
-    /// counted then, in the outcome metric.
-    pub held: u64,
-    /// Not applied: a record of a window already incomplete.
-    pub incomplete: u64,
-    /// Rejected, by reason ([`reject`]).
+    /// Rejected, by reason ([`reject`]). The other outcomes are counted
+    /// only in the `asap_collector_states_total` metric.
     pub rejected: BTreeMap<&'static str, u64>,
 }
 
@@ -165,13 +148,6 @@ impl CollectorStateIngestReport {
 
 impl std::ops::AddAssign for CollectorStateIngestReport {
     fn add_assign(&mut self, other: Self) {
-        self.staged += other.staged;
-        self.duplicate += other.duplicate;
-        self.merged += other.merged;
-        self.merged_late += other.merged_late;
-        self.dropped_late += other.dropped_late;
-        self.held += other.held;
-        self.incomplete += other.incomplete;
         for (reason, count) in other.rejected {
             *self.rejected.entry(reason).or_default() += count;
         }
