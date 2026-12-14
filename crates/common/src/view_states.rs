@@ -6,8 +6,8 @@
 
 pub use asap_types::plan::materialized_view::ViewStateKey;
 
-use asap_collector_contract::exact_state::exact_kind_byte;
 use asap_types::ir::schema::FieldDataType;
+use asap_types::summary_type::{MergeInputRule, SummaryTypeCapability};
 
 use crate::PhysicalASAPNodeId;
 
@@ -80,12 +80,50 @@ pub enum FullOrDelta {
     Delta { base_sequence: u64 },
 }
 
-/// Whether a state of `dtype` depends on the order of its samples (a
-/// counter's resets, an instant rate's last two samples, or any exact
-/// family not merged by addition or comparison): it is not built from
-/// collector partials, and its windows are computed again from raw
-/// samples when late ones come. The one rule the control plane's
-/// placement, the data plane's late merges and its collector views use.
+/// Whether an exact state of `dtype` depends on the order of its samples:
+/// its family's merge needs inputs that are consecutive in time (a
+/// counter's resets) or it has no merge (an instant rate's last two
+/// samples), as ASAPPlanner's `SummaryTypeCapability::merge_inputs` says.
+/// Such a state is not built from collector partials, and its windows are
+/// computed again from raw samples when late ones come. The one rule the
+/// control plane's placement, the data plane's late merges and its
+/// collector views use.
 pub fn order_sensitive(dtype: &FieldDataType) -> bool {
-    matches!(dtype, FieldDataType::ExactAggregate(kind, _) if exact_kind_byte(*kind).is_none())
+    matches!(dtype, FieldDataType::ExactAggregate(..))
+        && !matches!(
+            SummaryTypeCapability::of(dtype).merge_inputs,
+            Some(MergeInputRule::Disjoint | MergeInputRule::MayOverlap)
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use asap_types::ir::schema::FieldDataType;
+    use asap_types::summary_type::{ExactKind, ExactParams, SketchAlgorithm};
+
+    use super::order_sensitive;
+
+    #[test]
+    fn counter_and_irate_states_are_order_sensitive_and_no_other_is() {
+        let exact = |kind, params| FieldDataType::ExactAggregate(kind, params);
+        assert!(order_sensitive(&exact(
+            ExactKind::Counter,
+            ExactParams::Counter
+        )));
+        assert!(order_sensitive(&exact(
+            ExactKind::IRate,
+            ExactParams::IRate
+        )));
+        for (kind, params) in [
+            (ExactKind::Sum, ExactParams::Sum),
+            (ExactKind::Count, ExactParams::Count),
+            (ExactKind::Min, ExactParams::Min),
+            (ExactKind::Max, ExactParams::Max),
+        ] {
+            assert!(!order_sensitive(&exact(kind, params)), "{kind:?}");
+        }
+        assert!(!order_sensitive(&FieldDataType::Sketch(
+            SketchAlgorithm::KLL
+        )));
+    }
 }
