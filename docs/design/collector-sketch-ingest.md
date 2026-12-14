@@ -28,8 +28,8 @@ plan and the nodes whose results leave it, and the collector depends on ASAPPlan
 read it. Collector view states travel in exactly the OTAP structure of raw
 samples: the same Schema, Dictionary and Record tiers, with the same
 Dictionary entries; only the Record content differs (a window state instead
-of a sample). The view identity (plan id, node id and the planner's **view
-state key**) is Schema-level metric metadata, so every state names its view
+of a sample). The view identity (plan id, node id, the planner's **view
+state key** and the view's selection) is Schema-level metric metadata, so every state names its view
 through its metric.
 
 Terms, as in ASAPPlanner (`asap-types`):
@@ -53,9 +53,16 @@ Terms, as in ASAPPlanner (`asap-types`):
   ```
 
   Refresh mode, retention and storage medium are not in the key.
-- **View identity**: `(plan_id, node_id, view state key)`, what a collector
-  state carries. The key finds the installed view: it depends only on the
-  view node, so it is stable across plans, and a collector still on an
+- **View match key**: `(view state key, selection)`, the contract's
+  `ViewMatchKey::of_view`. The selection is the view's coverage selection
+  (`ViewCoverage::selection`, a `Vec<SelectionBox>`). A store keys states
+  by (view state key, concrete selection), and two views that differ only
+  by a label matcher (`data{job="a"}`, `data{job="b"}`) share one key. For
+  a collector view (a tumbling chain over a `Scan`) the coverage selection
+  holds only label constraints, so it is the concrete selection.
+- **View identity**: `(plan_id, node_id, view match key)`, what a collector
+  state carries. The match key finds the installed view: it depends only on
+  the view node, so it is stable across plans, and a collector still on an
   earlier plan keeps feeding the views the installed plan kept. `plan_id`
   and `node_id` are logged only.
 - **Collector sub-DAG**: the nodes of the installed plan assigned to the
@@ -108,12 +115,12 @@ Scope:
 |---|---|---|
 | Capabilities | `asap_collector_contract::capabilities` (type); ASAPCollector-public prints them (`asap-collector --print-capabilities`) | Declares, in the planner's vocabulary, what the collector can run and how series are placed on its instances (§1) |
 | Collector view rule | `crates/control-plane` | Assigns nodes of the installed plan to the collector bottom-up against the capabilities and cuts the collector sub-DAG; the only copy of the rule |
-| Collector contract | `asap-collector-contract`, a crate of the collector repository | What both sides must agree on: the sequence frame (`StateSequence::frame`/`unframe`), the metadata keys (`asap.plan_id`, `asap.node_id`, `asap.view_state_key`, `asap.collector_instance_id`, `asap.state`), the view metric name `<metric>.asap_view.<node_id>`, `CollectorViewsFile`, `CollectorCapabilities`/`ExecutorCapabilities`, the exact-state header (`[version][kind][record]`), and the OTLP-to-Prometheus label rules with their shared golden table |
+| Collector contract | `asap-collector-contract`, a crate of the collector repository | What both sides must agree on: the sequence frame (`frame_sequence`/`unframe_sequence`), the metadata keys (`asap.plan_id`, `asap.node_id`, `asap.view_state_key`, `asap.view_selection`, `asap.collector_instance_id`, `asap.state`), `ViewMatchKey`, the view metric name `<metric>.asap_view.<node_id>`, `CollectorViewsFile`, `CollectorCapabilities`/`ExecutorCapabilities`, the exact-state header (`[version][kind][record]`), and the OTLP-to-Prometheus label rules (`AttributeValue::label_text`) with their shared golden table |
 | Collector-views file | `CollectorViewsFile` in the contract crate; written by `crates/control-plane` (`--emit-collector-views`) | The collector sub-DAG (its roots are the collector views), the plan id, which metrics the backend still reads raw |
-| `collector_views` processor | ASAPCollector-public | Config `collector_views: <path>`. Loads the file at start, runs the sub-DAG on the embedded executor (v1: each leaf view's per-series states), writes the view identity into metric metadata (`asap.plan_id`, `asap.node_id`, `asap.view_state_key`), exports summary points with `asap.state` |
+| `collector_views` processor | ASAPCollector-public | Config `collector_views: <path>`. Loads the file at start, runs the sub-DAG on the embedded executor (v1: each leaf view's per-series states), writes the view identity into metric metadata (`asap.plan_id`, `asap.node_id`, `asap.view_state_key`, `asap.view_selection`, `asap.collector_instance_id`), exports summary points with `asap.state` |
 | `raw_forward` processor | ASAPCollector-public | Config `collector_views: <path>`. Forwards raw samples to the backend, except metrics the file marks `backend_reads_raw: false` |
 | OTLP adapter | `crates/adapters/ingest/otlp` | Decodes Schema and Dictionary as for raw samples; a point with `asap.state` becomes a `common::ViewStateBatch` record; never reads the sketch bytes |
-| Collector-state ingest | `crates/precompute` | Finds the view by its view state key (`plan_id` and `node_id` are carried for logs only), checks the name and window, stages, deduplicates and merges a request's states, commits their windows when the request ends, and merges later states into committed windows within retention (beyond it, drops them). The precompute skip of collector views is an engine option (`PrecomputeOptions::collector`), set from the file by the data plane's `--collector-views` |
+| Collector-state ingest | `crates/precompute` | Finds the view by its match key (view state key and selection; `plan_id` and `node_id` are carried for logs only), checks the name and window, stages, deduplicates and merges a request's states, commits their windows when the request ends, and merges later states into committed windows within retention (beyond it, drops them). The precompute skip of collector views is an engine option (`PrecomputeOptions::collector`), set from the file by the data plane's `--collector-views` |
 
 **Raw path.** The raw path stays (decision 3) for every metric the backend
 still reads raw: a metric is marked `backend_reads_raw: true` when a `Scan`
@@ -207,7 +214,8 @@ the limits that belong to one operator. Version 3 is the first with
 - `exact_accumulators`: the planner's `ExactKind` names (asap-types serde)
   of the exact accumulators the collector builds per series and window. A
   view of `ExactAggregate(kind, _)` is placed on the collector only if
-  `kind` is listed; a missing field lists none.
+  `kind` is listed (the one capability check; the `executor` exclusions such
+  as `counter_semantics` are not consulted); a missing field lists none.
 - `predicate_ops`: `CompareOpKind`s of a label column with a `Utf8` literal
   (PromQL `=`, `!=`; no regular expressions), for every operator that takes
   a predicate: a `Scan`'s `predicates`, a `Filter`'s `pred`, a chain's
@@ -250,11 +258,13 @@ assigned if and only if all of these hold:
    mergeable aggregate is future work (partial aggregation: the collector
    sends a partial state, a backend `SummaryMerge` combines them).
 5. **Not order-sensitive.** Its states do not depend on the order of their
-   samples. A counter's state (`rate`, `increase`) or an instant rate's
-   (`irate`) stays in the backend whatever the capabilities declare: the
-   backend computes such a window again from raw samples when a late one
-   comes, which a collector state cannot give. Its metric is read raw
-   (`backend_reads_raw: true`).
+   samples. The planner's `SummaryTypeCapability::merge_inputs` decides: an
+   exact state is order-sensitive unless its merge takes `Disjoint` or
+   `MayOverlap` inputs (a counter's state, `DisjointInTime`, and an instant
+   rate's, which has no merge, are). Such a state stays in the backend
+   whatever the capabilities declare: the backend computes the window again
+   from raw samples when a late one comes, which a collector state cannot
+   give. Its metric is read raw (`backend_reads_raw: true`).
 
 The assigned nodes form the maximal collector sub-DAG. Each cut edge's
 producer is a root of the sub-DAG: a `Scan` is the raw path (its metric is
@@ -331,6 +341,7 @@ own serde:
  "plan_id": "<PhysicalASAPDAG::plan_id() of the installed plan>",
  "backend_reads_raw": {"data": true, "data_total": true},
  "window_close_delay_ms": 6000,
+ "promote_resource_attributes": [],
  "dag": <PhysicalASAPDAG>}
 ```
 
@@ -342,6 +353,10 @@ own serde:
   The data plane closes a stopped collector's windows on its clock after
   it plus a skew allowance (§6, Idle close); the collector accepts the
   field and ignores it.
+- `promote_resource_attributes` is required: the resource attributes that
+  become labels (§4). The control plane writes it from
+  `--otlp-promote-resource-attributes a,b`; the collector and the data
+  plane's OTLP path read it.
 
 The collector loads the file once at start (a plan change is a collector
 restart, decision 14). The data plane takes the same file with
@@ -371,8 +386,8 @@ At start, with `collector_views: <path>` in its processor config, the
    with only label `Filter`s between them. It does not check *whether* a
    node should be on the collector (timing, placement): that is the control
    plane's rule, written once.
-3. **Reads each root's key** with `materialized_views()` on the sub-DAG
-   and `view_state_key()`: the key depends only on the view node, so it
+3. **Reads each root's match key** with `materialized_views()` on the sub-DAG
+   and `ViewMatchKey::of_view`: it depends only on the view node, so it
    equals the installed plan's.
 4. **Builds** each view on the embedded executor (§7): sketch and parameters from θ (an out-of-range
    value is a load error, never replaced by a default), window =
@@ -381,7 +396,7 @@ At start, with `collector_views: <path>` in its processor config, the
    raw forward: the received Resource, Scope and point attributes, kept as
    received (no flattening, no label dropping).
 5. **Stamps** the view identity: each view is one Metric entry per
-   Resource and Scope, whose `metadata` carries `(plan_id, node_id, key)`
+   Resource and Scope, whose `metadata` carries `(plan_id, node_id, view state key, view selection, instance id)`
    and whose name is `<metric>.asap_view.<node_id>` (§4). The series'
    Resource, Scope and point attributes are copied unchanged, so the
    Dictionary entries are the raw forward's. `StateEnvelope` carries the
@@ -424,7 +439,7 @@ structure of raw samples; only the Record content differs:
 
 | Tier | Raw samples | Collector view states | `ViewStateBatch` | Backend handling |
 |---|---|---|---|---|
-| Schema (per metric) | `Metric`: name, type, unit | the source metric's unit and description; name `<metric>.asap_view.<node_id>`, type Summary; `metadata`: `asap.plan_id`, `asap.node_id`, `asap.view_state_key`, `asap.collector_instance_id` | `views[]`: `plan_id`, `node_id`, `view_state_key`, `collector_instance_id` | Find the view by the key, check the name |
+| Schema (per metric) | `Metric`: name, type, unit | the source metric's unit and description; name `<metric>.asap_view.<node_id>`, type Summary; `metadata`: `asap.plan_id`, `asap.node_id`, `asap.view_state_key`, `asap.view_selection` (serde JSON text), `asap.collector_instance_id` | `views[]`: `plan_id`, `node_id`, `view_state_key`, `view_selection`, `collector_instance_id` | Find the view by the match key, check the name |
 | Dictionary (per series) | Resource + Scope + point attributes → labels | identical: the source samples' Resource, Scope and point attributes, as received | `views[].series[].labels` | The raw path's label function; interned as the raw path interns |
 | Record (per point) | `time_unix_nano` + value | window `(start_time_unix_nano, time_unix_nano]`; point attribute `asap.state` (the state bytes behind the record's sequence frame: sequence, full or delta, base) | `series[].states[]`: `window_end_ms`, `state_bytes`, `sequence`, `full_or_delta` | Stage, apply by state sequence, merge, commit (§6, §8) |
 
@@ -460,9 +475,17 @@ raw sample of that series gets and queries are unaffected. Names containing
 function, with the Prometheus convention for resource attributes: they are
 not copied into labels; `service.name` (prefixed by `service.namespace/`
 when set) becomes `job`, `service.instance.id` becomes `instance`, and an
-optional allow-list promotes named resource attributes (Prometheus's
-`promote_resource_attributes`). Equal Dictionary entries therefore give
-equal labels on both paths.
+allow-list promotes named resource attributes (Prometheus's
+`promote_resource_attributes`): the file's required
+`promote_resource_attributes`, which the control plane writes
+(`--otlp-promote-resource-attributes a,b`) and the collector and the data
+plane's OTLP path both read; without a file, none is promoted. An
+attribute's value is its label text by the contract's
+`AttributeValue::label_text` (a string as is; `true`/`false`; an int in
+decimal; a double as `f64` `Display`: `1.5`, `2`, `NaN`, `inf`, `-inf`;
+bytes as `[1, 2]`; an array, key-value list or no value empty); the golden
+table has typed cases. Equal Dictionary entries therefore give equal labels
+on both paths.
 
 Where each planner field travels:
 
@@ -473,7 +496,7 @@ Where each planner field travels:
 | `view_coverage.definition_id` | Schema: in `asap.view_state_key` |
 | `parameters` (θ) | Schema: the key's `logical_properties` |
 | `tumbling_window_width_ms` | Schema: the key's `window`; each window's end in the Record |
-| `view_coverage.selection` | not sent: the collector applies the `Scan`'s predicates; the backend knows the view's selection from the installed view found by its key |
+| `view_coverage.selection` | Schema: `asap.view_selection`; with the key, it finds the installed view |
 | `Scan` `TimeSeries.metric` | Schema: the name prefix; `__name__` of the stored labels |
 | `$promql_series_identity` | Dictionary: built by the label function |
 | the view's `state` column | Record: `asap.state` |
@@ -565,7 +588,7 @@ carry both.
 
 For a state, the adapter reads the view identity from its Metric's
 `metadata`. A metric with none of `asap.plan_id`, `asap.node_id`,
-`asap.view_state_key` names no view: its state points are rejected alone and
+`asap.view_state_key`, `asap.view_selection` names no view: its state points are rejected alone and
 counted. When the identity is partly present or one of them does not parse,
 the adapter refuses the request (400). Labels
 come from the raw path's label function (§4), without `asap.state`,
@@ -575,10 +598,12 @@ request. The rest of the request is ingested.
 
 The ingest engine then, per view and record:
 
-1. **View.** The key must be the `view_state_key()` of a collector view of
-   the installed plan; otherwise rejected (`reason="unknown_view"`: a view
-   the plan no longer has, or another θ). `plan_id` and `node_id` are not
-   matched: they change with the plan while the key does not. A series'
+1. **View.** The match key (view state key and selection) must be that of
+   a collector view of the installed plan; otherwise rejected
+   (`reason="unknown_view"`: a view the plan no longer has, another θ, or
+   another selection). The data plane refuses an install where two collector
+   views have equal match keys. `plan_id` and `node_id` are not
+   matched: they change with the plan while the match key does not. A series'
    `__name__` must be the view's `Scan` metric; otherwise rejected
    (`reason="name"`).
 2. **Window.** `window_end_ms` must be a multiple of the key's width and
@@ -737,7 +762,7 @@ every later record is a **delta** on the record before it.
 
 | Reference tier | Required information | Collector views |
 |---|---|---|
-| Schema | aggregation kind, parameters, encoding, policy | `asap.plan_id`, `asap.node_id`, `asap.view_state_key` (§4), and `asap.collector_instance_id` (decimal text): one instance id per collector instance, so per view metric |
+| Schema | aggregation kind, parameters, encoding, policy | `asap.plan_id`, `asap.node_id`, `asap.view_state_key`, `asap.view_selection` (§4), and `asap.collector_instance_id` (decimal text): one instance id per collector instance, so per view metric |
 | Dictionary | series | the received Resource, Scope and point attributes (§4) |
 | Record | window, full/delta, payload, collector instance id, sequence, base for deltas | window times and `asap.state`: the sequence frame (kind, sequence, base for deltas) in front of the state bytes (ASAPv1 for a sketch, framed for an exact accumulator) |
 
@@ -941,6 +966,9 @@ pub struct CollectorViewStates {
     pub plan_id: String,
     pub node_id: PhysicalASAPNodeId,
     pub view_state_key: ViewStateKey,
+    /// The view's coverage selection (`asap.view_selection`); with the key,
+    /// what finds the installed view.
+    pub view_selection: Vec<SelectionBox>,
     /// `asap.collector_instance_id`: the collector instance that sent the states (§8).
     pub collector_instance_id: u64,
     pub series: Vec<CollectorSeriesStates>,
@@ -981,7 +1009,7 @@ pub enum FullOrDelta {
 }
 ```
 
-`CollectorViewsFile` is in the contract crate (`asap_collector_contract::views_file`): `installable_plan_wire_version`, `plan_id`, `backend_reads_raw` (per metric a `Scan` reads: whether a node off the collector, or a query-time `Scan`, still reads its raw samples), `window_close_delay_ms` (the capabilities' value, copied: the data plane closes a stopped collector's windows after it plus a skew allowance) and `dag`, the collector sub-DAG whose `roots` are the collector views.
+`CollectorViewsFile` is in the contract crate (`asap_collector_contract::views_file`): `installable_plan_wire_version`, `plan_id`, `backend_reads_raw` (per metric a `Scan` reads: whether a node off the collector, or a query-time `Scan`, still reads its raw samples), `window_close_delay_ms` (the capabilities' value, copied: the data plane closes a stopped collector's windows after it plus a skew allowance) `promote_resource_attributes` (the resource attributes promoted to labels, §4) and `dag`, the collector sub-DAG whose `roots` are the collector views.
 
 `storage::ViewStore` gains the incomplete marks (§8): `mark_incomplete(view,
 end_ms)`, and a read of a range holding a marked window fails as a read of a
@@ -1003,8 +1031,9 @@ pub(crate) struct RecordHead {
 pub(crate) const FORMAT_VERSION: u32 = 6;
 ```
 
-The sequence frame is the contract's `StateSequence::frame` and
-`StateSequence::unframe(bytes) -> Result<(sequence, state_bytes), String>`.
+The sequence frame is the contract's `frame_sequence(sequence,
+state_bytes)` and `unframe_sequence(bytes) -> Result<(sequence,
+state_bytes), String>`.
 `CollectorViewOptions` gains `close_wait_ms`, the file's
 `window_close_delay_ms` plus the 2 s skew allowance (the idle close and the
 base wait), and `backend_reads_raw`, the file's metrics marked `true`.
@@ -1015,18 +1044,9 @@ base wait), and `backend_reads_raw`, the file's metrics marked `true`.
 /// What happened to a batch's states.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CollectorStateIngestReport {
-    pub staged: u64,
-    pub duplicate: u64,
-    pub merged: u64,
-    pub merged_late: u64,
-    pub dropped_late: u64,
-    /// Deltas held for their base (§8, base wait): applied when it
-    /// comes, or their window is marked incomplete after the base wait.
-    pub held: u64,
-    /// Records of a window already incomplete (§8).
-    pub incomplete: u64,
-    /// By reason: `unknown_view`, `name`,
-    /// `window`, `decode`, `merge`.
+    /// By reason: `unknown_view`, `name`, `window`, `decode`, `merge`. The
+    /// other outcomes (staged, duplicate, merged, held, ...) are counted
+    /// only in `asap_collector_states_total`.
     pub rejected: BTreeMap<&'static str, u64>,
 }
 
@@ -1137,6 +1157,7 @@ shortened to their field names; the file carries them in full):
 {"installable_plan_wire_version": 16, "plan_id": "…",
  "backend_reads_raw": {"data": true, "data_total": true},
  "window_close_delay_ms": 6000,
+ "promote_resource_attributes": [],
  "dag": {
   "nodes": [
     {"id": 0,
@@ -1171,7 +1192,7 @@ shortened to their field names; the file carries them in full):
   "scalar_roots": []}}
 ```
 
-n1's view state key is `{"definition_id":
+n1's selection is `[{"columns":[]}]`, and its view state key is `{"definition_id":
 "5597d603bdf9f1a148d7c7e5344c1a97", "window": {"tumbling": {"width_ms":
 5000}}, "logical_properties": {"parameters": {"DDSketch": {"alpha":
 0.05}}}}`. The collector maps it to DDSketch with `relative_accuracy =
@@ -1198,7 +1219,9 @@ shortened):
    {"key": "asap.plan_id",        "value": {"stringValue": "…"}},
    {"key": "asap.node_id",        "value": {"intValue": "1"}},
    {"key": "asap.view_state_key", "value": {"stringValue":
-     "{\"definition_id\":\"5597d603bdf9f1a148d7c7e5344c1a97\",\"window\":{\"tumbling\":{\"width_ms\":5000}},\"logical_properties\":{\"parameters\":{\"DDSketch\":{\"alpha\":0.05}}}}"}}],
+     "{\"definition_id\":\"5597d603bdf9f1a148d7c7e5344c1a97\",\"window\":{\"tumbling\":{\"width_ms\":5000}},\"logical_properties\":{\"parameters\":{\"DDSketch\":{\"alpha\":0.05}}}}"}},
+   {"key": "asap.view_selection", "value": {"stringValue": "[{\"columns\":[]}]"}},
+   {"key": "asap.collector_instance_id", "value": {"stringValue": "…"}}],
  "summary": {"dataPoints": [{
    "attributes": [
      {"key": "region",          "value": {"stringValue": "r0"}},
@@ -1216,7 +1239,7 @@ on both paths.
 
 The adapter makes one `ViewStateBatch` with one `CollectorViewStates`
 (plan id, node 1, n1's key), one series (those labels) and one record `(T,
-bytes, 50)`. The backend finds n1 by its view state key, checks the
+bytes, 50)`. The backend finds n1 by its match key, checks the
 name, checks that `T` is a multiple of 5 s, interns the labels, decodes the
 state and stages it; when the request ends it commits the window. It
 keeps exactly what its own precompute keeps for n1: per series, one
@@ -1249,10 +1272,12 @@ reach the backend: 50 samples per series per window become one state.
 
 ## Decisions
 
-1. **A state names its view by the planner's view state key.** The key
-   carries θ and window width, so a state of another θ or width is
-   `unknown_view`; it is stable across plans. `plan_id` and `node_id` travel
-   for logs only. The selection is not sent: the installed view defines it.
+1. **A state names its view by its match key: the planner's view state key
+   and the view's selection.** The key carries θ and window width and the
+   selection the label constraints, so a state of another θ, width or
+   selection is `unknown_view`; the match key is stable across plans. Two
+   views of one key and different label matchers need the selection to be
+   told apart. `plan_id` and `node_id` travel for logs only.
    Which views the collector builds is a deployment decision of the
    backend's control plane.
 2. **The collector is ASAPCollector-public (OTAP), sending ASAPv1 states.**
@@ -1299,7 +1324,7 @@ reach the backend: 50 samples per series per window become one state.
     as tests, so a format change fails a test.
 14. **Plan reinstall.** The control plane rewrites the file and the
     collector restarts. Until then its states carry the old `plan_id` and
-    node ids; the data plane matches by view state key, so views the new plan
+    node ids; the data plane matches by match key, so views the new plan
     kept go on taking them and only states of dropped or changed views are
     rejected (`unknown_view`). A live reload is later work.
 15. **Accept the collector build's dependency weight.** `asap-types` adds
@@ -1327,8 +1352,8 @@ reach the backend: 50 samples per series per window become one state.
     (decision 9).
 22. **One label function for both paths**, with Prometheus's convention for
     resource attributes: not copied into labels; `service.name` (with
-    `service.namespace/`) → `job`, `service.instance.id` → `instance`; an
-    optional allow-list promotes named attributes.
+    `service.namespace/`) → `job`, `service.instance.id` → `instance`; the
+    file's `promote_resource_attributes` promotes named attributes.
 23. **A generic collector-view rule.** Nodes are assigned bottom-up from the
     `Scan`s when their operator and arguments are in the capabilities, every
     input is a raw `Scan` or an assigned node, they run at ingestion, and
