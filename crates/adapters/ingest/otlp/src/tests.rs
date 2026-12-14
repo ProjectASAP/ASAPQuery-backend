@@ -1,5 +1,5 @@
 use super::*;
-use common::StateKind;
+use common::FullOrDelta;
 use proto::collector::metrics::v1::{ExportMetricsServiceRequest, ExportMetricsServiceResponse};
 use proto::common::v1::{any_value, AnyValue, InstrumentationScope, KeyValue};
 use proto::metrics::v1::{
@@ -1059,23 +1059,23 @@ fn a_view_metrics_points_are_states_labeled_as_raw_samples() {
             value: 2.5,
         }]
     );
-    let key: ViewStateKey = serde_json::from_str(VIEW_KEY).unwrap();
+    let view_state_key: ViewStateKey = serde_json::from_str(VIEW_KEY).unwrap();
     assert_eq!(
         decoded.view_states,
         ViewStateBatch {
             views: vec![CollectorViewStates {
                 plan_id: "p1".into(),
                 node_id: 1,
-                key,
+                view_state_key,
                 collector_instance_id: 7,
                 series: vec![CollectorSeriesStates {
                     labels: raw_labels.into_iter().collect(),
-                    records: vec![ViewStateRecord {
+                    states: vec![WindowState {
                         window_start_ms: WINDOW_END_MS as i64 - 5_000,
                         window_end_ms: WINDOW_END_MS as i64,
                         state_bytes: vec![1, 2, 3],
                         sequence: 0,
-                        kind: StateKind::Full,
+                        full_or_delta: FullOrDelta::Full,
                     }],
                 }],
             }],
@@ -1116,7 +1116,7 @@ fn states_group_by_view_then_series() {
                 view.node_id,
                 view.series
                     .iter()
-                    .map(|s| s.records.iter().map(|r| r.state_bytes.clone()).collect())
+                    .map(|s| s.states.iter().map(|r| r.state_bytes.clone()).collect())
                     .collect(),
             )
         })
@@ -1187,10 +1187,10 @@ fn sequence_frames_are_decoded_and_checked() {
     .views;
     let series = &views[0].series[0];
     assert_eq!(views[0].collector_instance_id, 7);
-    let record = &series.records[0];
+    let record = &series.states[0];
     assert_eq!(
-        (record.sequence, record.kind),
-        (3, StateKind::Delta { base_sequence: 2 })
+        (record.sequence, record.full_or_delta),
+        (3, FullOrDelta::Delta { base_sequence: 2 })
     );
     assert_eq!(record.state_bytes, state_bytes);
     assert!(series.labels.keys().all(|name| !name.starts_with("asap")));
@@ -1267,7 +1267,7 @@ fn states_whose_values_hold_separators_are_different_series() {
         want.insert("__name__".into(), "data".into());
         want.insert("job".into(), "api-gateway".into());
         assert_eq!(series.labels, want);
-        assert_eq!(series.records[0].state_bytes, [i as u8]);
+        assert_eq!(series.states[0].state_bytes, [i as u8]);
     }
 }
 
