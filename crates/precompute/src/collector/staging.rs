@@ -29,17 +29,17 @@ pub(crate) struct ArrivedState {
     pub state: Arc<dyn AggregateCore>,
 }
 
-/// One state sequence of a `(view, series, window)`: a collector instance's
-/// records of it, applied through `last_sequence`.
+/// How far one state sequence of a `(view, series, window)` is applied: a
+/// collector instance's records of it, applied through `last_sequence`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub(crate) struct StateSequence {
+pub(crate) struct AppliedSequence {
     collector_instance_id: u64,
     last_sequence: u64,
 }
 
 /// A `(view, series, window)`'s state sequences: almost always one, held
 /// inline.
-pub(super) type StateSequences = SmallVec<[StateSequence; 1]>;
+pub(super) type StateSequences = SmallVec<[AppliedSequence; 1]>;
 
 /// What a record does to its `(view, series, window)`'s state sequences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +74,7 @@ impl ArrivedState {
             },
             None => match self.sequence.checked_sub(1) {
                 None => {
-                    let state_sequence = StateSequence {
+                    let state_sequence = AppliedSequence {
                         collector_instance_id: self.collector_instance_id,
                         last_sequence: self.sequence,
                     };
@@ -148,7 +148,7 @@ struct CommittedSequences {
     series: Vec<u32>,
     /// The state sequence of each series in `series` with none in
     /// `exceptions`.
-    common_sequence: StateSequence,
+    common_sequence: AppliedSequence,
     /// The other series' state sequences, by series id. A request that
     /// moves every series at once (a collector restart or replay) costs
     /// `O(log n)` a record.
@@ -161,7 +161,7 @@ impl CommittedSequences {
     fn of_staged(staged: &[StagedState]) -> Self {
         debug_assert!(staged.windows(2).all(|w| w[0].series.id < w[1].series.id));
         debug_assert!(staged.iter().all(|state| !state.state_sequences.is_empty()));
-        let mut counts: HashMap<StateSequence, usize> = HashMap::new();
+        let mut counts: HashMap<AppliedSequence, usize> = HashMap::new();
         for state in staged {
             if let [one] = state.state_sequences[..] {
                 *counts.entry(one).or_default() += 1;
@@ -170,7 +170,7 @@ impl CommittedSequences {
         let common_sequence = counts
             .into_iter()
             .max_by_key(|&(_, count)| count)
-            .map_or_else(StateSequence::default, |(sequence, _)| sequence);
+            .map_or_else(AppliedSequence::default, |(sequence, _)| sequence);
         let exceptions = staged
             .iter()
             .filter(|state| state.state_sequences[..] != [common_sequence])
@@ -195,7 +195,7 @@ impl CommittedSequences {
     }
 
     /// Sets `series`' state sequences in the window (not empty).
-    fn set(&mut self, series: u32, of_series: &[StateSequence]) {
+    fn set(&mut self, series: u32, of_series: &[AppliedSequence]) {
         if let Err(at) = self.series.binary_search(&series) {
             // A series new to the window after it closed: rare.
             self.series.insert(at, series);
@@ -531,7 +531,7 @@ mod tests {
     /// unlisted, and a series added late is present.
     #[test]
     fn committed_state_sequences_list_only_those_off_the_common_one() {
-        let state_sequence = |collector_instance_id, last_sequence| StateSequence {
+        let state_sequence = |collector_instance_id, last_sequence| AppliedSequence {
             collector_instance_id,
             last_sequence,
         };
@@ -757,7 +757,7 @@ mod tests {
         );
         let report = &outcome.report;
         assert_eq!((report.merged_late, report.held), (3, 0));
-        let sequence = |collector_instance_id, last_sequence| StateSequence {
+        let sequence = |collector_instance_id, last_sequence| AppliedSequence {
             collector_instance_id,
             last_sequence,
         };
@@ -850,7 +850,7 @@ mod tests {
                     .values()
                     .map(|sequences| {
                         let spilled = if sequences.spilled() {
-                            sequences.capacity() * size_of::<StateSequence>()
+                            sequences.capacity() * size_of::<AppliedSequence>()
                         } else {
                             0
                         };
@@ -1026,11 +1026,11 @@ mod tests {
                 .of_series(series)
                 .to_vec(),
             vec![
-                StateSequence {
+                AppliedSequence {
                     collector_instance_id: 1,
                     last_sequence: 3
                 },
-                StateSequence {
+                AppliedSequence {
                     collector_instance_id: 2,
                     last_sequence: 1
                 }

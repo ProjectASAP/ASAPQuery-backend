@@ -293,7 +293,7 @@ const ARRIVAL_DELAY_BUCKETS_S: [f64; 9] = [0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 3
 #[derive(Default)]
 struct CollectorViewCounts {
     /// States by outcome: `staged`, `duplicate`, `merged`, `merged_late`,
-    /// `dropped_late`, `expired`.
+    /// `dropped_late`, `held`, `incomplete`, `expired`.
     outcomes: BTreeMap<&'static str, u64>,
     /// States rejected, by reason.
     rejected: BTreeMap<&'static str, u64>,
