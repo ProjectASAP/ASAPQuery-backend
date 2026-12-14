@@ -101,7 +101,7 @@ Folders use hyphens (`crates/control-plane`); package names use underscores
 crate          depends on
 -------------  --------------------------------------------------
 control-plane  asap-planner
-adapters/*     common, nothing, or prometheus-remote-write (whose wire format victoriametrics-remote-write extends, and whose protobuf reader and series cache otlp reuses)
+adapters/*     common, nothing, or prometheus-remote-write (whose wire format victoriametrics-remote-write extends, and whose protobuf reader and series cache otlp reuses); otlp also asap-collector-contract (the collector's wire format)
 precompute     common, storage, internal-metrics, asap-executor
 storage        internal-metrics, asap-executor, asap_sketchlib
 query          common, storage, internal-metrics, asap-executor
