@@ -1337,11 +1337,11 @@ mod tests {
         assert!(request.late.is_empty());
     }
 
-    /// Two corrections with equal bytes (two late samples of equal value)
+    /// Two late states with equal bytes (two late samples of equal value)
     /// are two records, sequences 1 and 2: both merge. The old duplicate
     /// check by bytes kept only the first.
     #[test]
-    fn corrections_with_equal_bytes_both_merge() {
+    fn late_states_with_equal_bytes_both_merge() {
         let (mut ingestion, width) = ingestion();
         let metrics = Metrics::new(&[]);
         let mut staging = Staging::default();
