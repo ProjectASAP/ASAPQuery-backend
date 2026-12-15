@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use asap_collector_contract::view_match::{first_shared_match_key, ViewMatchKey};
 use asap_collector_contract::views_file::CollectorViewsFile;
 use asap_planner::{
     ExecutionTiming, InstallablePlan, InstallablePlanError, PhysicalASAPDAG, PhysicalASAPNodeId,
@@ -284,6 +285,27 @@ pub fn collector_sub_dag(
         dag: sub_dag,
     };
     Ok((file, reasons.into_iter().collect()))
+}
+
+/// `Err` naming two collector views of `file` whose match keys are equal.
+/// The data plane refuses to install such a plan, since it cannot tell
+/// their states apart, so the control plane checks before it writes the
+/// file.
+pub fn distinct_match_keys(file: &CollectorViewsFile) -> Result<(), String> {
+    let views: Vec<(ViewMatchKey, PhysicalASAPNodeId)> = file
+        .dag
+        .materialized_views()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map(|view| (ViewMatchKey::of_view(view), view.node_id))
+        .collect();
+    match first_shared_match_key(&views) {
+        None => Ok(()),
+        Some((first, second)) => Err(format!(
+            "collector views {first} and {second} have one view state key and selection: \
+             their states could not be told apart"
+        )),
+    }
 }
 
 /// The DAG's nodes by id, each node's inputs and consumers, and the nodes
