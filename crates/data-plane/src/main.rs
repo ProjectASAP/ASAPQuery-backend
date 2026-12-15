@@ -126,6 +126,15 @@ struct Args {
     /// does not answer to it. Cannot be used with `--no-forward`.
     #[arg(long, conflicts_with = "no_forward")]
     clickhouse_url: Option<String>,
+    /// OTLP resource attributes, by their OTLP names, that are labels of
+    /// every series of their resource (comma-separated), as Prometheus'
+    /// `otlp.promote_resource_attributes`. With `--collector-views`, the
+    /// file's `promote_resource_attributes` is used and this flag, if
+    /// given, must name the same attributes. Without either, a resource
+    /// gives only `job` (from `service.namespace` and `service.name`) and
+    /// `instance` (from `service.instance.id`).
+    #[arg(long, value_delimiter = ',')]
+    otlp_promote_resource_attributes: Vec<String>,
     /// The database forwarded ClickHouse queries run in.
     #[arg(long, default_value = "default")]
     clickhouse_database: String,
@@ -208,31 +217,25 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
     let plan = std::fs::read_to_string(&args.plan)?;
-    // The collector-views file's promoted resource attributes label OTLP
-    // series here as the collector labels its states' series. Without the
-    // file, a resource gives only `job` and `instance`.
-    let (collector, raw_metrics, otlp_label_options) = match &args.collector_views {
+    let (collector, raw_metrics, views_file) = match &args.collector_views {
         Some(path) => {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("reading {}", path.display()))?;
             let file: asap_collector_contract::views_file::CollectorViewsFile =
                 serde_json::from_str(&text)
                     .with_context(|| format!("parsing {}", path.display()))?;
-            let labels = otlp::LabelOptions {
-                promote_resource_attributes: file.promote_resource_attributes.clone(),
-            };
             (
                 CollectorViewOptions::from(&file),
                 RawMetrics::of_views_file(&file),
-                labels,
+                Some(file),
             )
         }
-        None => (
-            CollectorViewOptions::default(),
-            RawMetrics::AllScanned,
-            otlp::LabelOptions::default(),
-        ),
+        None => (CollectorViewOptions::default(), RawMetrics::AllScanned, None),
     };
+    let otlp_label_options = data_plane::otlp_label_options(
+        &args.otlp_promote_resource_attributes,
+        views_file.as_ref(),
+    )?;
     let forward_timeout = Duration::from_secs(args.forward_timeout_seconds);
     let mut state = DataPlane::with_options(
         plan,
