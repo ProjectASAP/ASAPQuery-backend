@@ -225,12 +225,15 @@ assumed are printed. The Planner returns a plan only when its executor
 compiles it; otherwise the control plane fails.
 
 `--clickhouse-url URL` (with `--clickhouse-database`, default `default`)
-serves ClickHouse's query route on ASAPQuery's path, `/clickhouse/query`
-(`query` in the URL or a form), and `--elastic-url URL` (with
-`--elastic-index`) Elasticsearch's, `POST /_sql` and `POST /_search`. Each
-query goes through the plan first; the control plane plans PromQL only, so
-today every one is forwarded to its server with the client's
-`Authorization`, and the server's answer is returned as is
+serves ClickHouse's query route on ASAPQuery's path, `POST /clickhouse/query`
+(`query` in the URL, a form or the body; a `GET` gets 405, because
+ClickHouse runs a `GET` read-only and the data plane forwards a `POST`),
+and `--elastic-url URL` (with `--elastic-index`) Elasticsearch's,
+`POST /_sql` and `POST /_search`. Each query goes through the plan first;
+the control plane plans PromQL only, so today every one is forwarded to its
+server with the client's credentials (`Authorization`; for ClickHouse also
+`X-ClickHouse-User` and `X-ClickHouse-Key`, or `user` and `password` in the
+URL), and the server's answer is returned as is
 (`x-asap-execution: forwarded`). Without the flag the routes are not
 served; neither flag can be used with `--no-forward`.
 
