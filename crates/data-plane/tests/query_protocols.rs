@@ -330,7 +330,10 @@ async fn a_clickhouse_query_in_the_url_keeps_the_body() {
         .body(Body::from("(1),(2)"))
         .unwrap();
     assert_eq!(send(&app, insert).await.0, StatusCode::OK);
-    assert_eq!(received.lock().unwrap()[0].2, "INSERT INTO t VALUES\n(1),(2)");
+    assert_eq!(
+        received.lock().unwrap()[0].2,
+        "INSERT INTO t VALUES\n(1),(2)"
+    );
 }
 
 /// An Elasticsearch SQL query is posted to `/_sql` and a Query DSL search

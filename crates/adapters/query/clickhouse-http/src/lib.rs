@@ -20,22 +20,30 @@ pub struct MissingQuery;
 pub const TAB_SEPARATED_CONTENT_TYPE: &str = "text/tab-separated-values; charset=UTF-8";
 
 /// The ClickHouse SQL query of a request, evaluated at `now_ms` (ClickHouse
-/// queries name no evaluation time): the `query` parameter of the URL query
-/// or of a form body, else, as ASAPQuery reads it, the whole body (the
-/// ClickHouse HTTP interface's plain SQL `POST`).
+/// queries name no evaluation time). As ClickHouse reads it: the `query`
+/// parameter of the URL query, followed, after a newline, by the body
+/// when there is one (an `INSERT`'s data); else the `query` parameter of
+/// a form body (`content_type` `application/x-www-form-urlencoded`); else
+/// the whole body (the ClickHouse HTTP interface's plain SQL `POST`).
 pub fn parse_query(
     url_query: Option<&str>,
+    content_type: Option<&str>,
     body: &[u8],
     now_ms: i64,
 ) -> Result<QueryRequest, MissingQuery> {
-    let parameter = form_urlencoded::parse(url_query.unwrap_or_default().as_bytes())
-        .chain(form_urlencoded::parse(body))
-        .find(|(name, _)| name == "query");
-    let query = match parameter {
-        Some((_, query)) => query.into_owned(),
-        None if !body.is_empty() => std::str::from_utf8(body)
-            .map_err(|_| MissingQuery)?
-            .to_string(),
+    let query_parameter = |text: &[u8]| {
+        form_urlencoded::parse(text)
+            .find(|(name, _)| name == "query")
+            .map(|(_, query)| query.into_owned())
+    };
+    let body_text = || std::str::from_utf8(body).map_err(|_| MissingQuery);
+    let is_form =
+        content_type.is_some_and(|value| value.starts_with("application/x-www-form-urlencoded"));
+    let query = match query_parameter(url_query.unwrap_or_default().as_bytes()) {
+        Some(query) if body.is_empty() || is_form => query,
+        Some(query) => format!("{query}\n{}", body_text()?),
+        None if is_form => query_parameter(body).ok_or(MissingQuery)?,
+        None if !body.is_empty() => body_text()?.to_string(),
         None => return Err(MissingQuery),
     };
     Ok(QueryRequest {
@@ -43,6 +51,36 @@ pub fn parse_query(
         query,
         eval: QueryEval::Instant { time_ms: now_ms },
     })
+}
+
+/// The ClickHouse credentials of a request, as headers for ClickHouse:
+/// `Authorization`, `X-ClickHouse-User` and `X-ClickHouse-Key` as sent,
+/// and the URL query's `user` and `password` parameters as
+/// `X-ClickHouse-User` and `X-ClickHouse-Key` (the fallback sends its own
+/// URL, so URL parameters would not reach ClickHouse).
+pub fn credential_headers(
+    url_query: Option<&str>,
+    header: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let parameter = |name: &str| {
+        form_urlencoded::parse(url_query.unwrap_or_default().as_bytes())
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    };
+    [
+        ("Authorization", header("authorization")),
+        (
+            "X-ClickHouse-User",
+            header("x-clickhouse-user").or_else(|| parameter("user")),
+        ),
+        (
+            "X-ClickHouse-Key",
+            header("x-clickhouse-key").or_else(|| parameter("password")),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name.to_string(), value?)))
+    .collect()
 }
 
 /// A result a TabSeparated body cannot hold (a range or a scalar).
@@ -139,24 +177,41 @@ mod tests {
 
     /// From ASAPQuery's `test_parse_get_request`, `test_parse_post_request_form`
     /// and `test_missing_query_parameter`: the query comes from the URL
-    /// query, the form body or the plain body and is evaluated now; without
-    /// one the request is refused.
+    /// query, the form body or the plain body and is evaluated now; a URL
+    /// query goes on in the body; a plain body is SQL even when it reads as
+    /// a form; without a query the request is refused.
     #[test]
     fn parses_the_query_parameter() {
         assert_eq!(
-            parse_query(Some("query=SELECT%201"), b"", 7),
+            parse_query(Some("query=SELECT%201"), None, b"", 7),
             Ok(clickhouse("SELECT 1", 7))
         );
         assert_eq!(
-            parse_query(None, b"query=SELECT+*+FROM+table", 7),
+            parse_query(
+                None,
+                Some("application/x-www-form-urlencoded"),
+                b"query=SELECT+*+FROM+table",
+                7
+            ),
             Ok(clickhouse("SELECT * FROM table", 7))
         );
         assert_eq!(
-            parse_query(None, b"SELECT count() FROM t WHERE a=1", 7),
+            parse_query(None, None, b"SELECT count() FROM t WHERE a=1", 7),
             Ok(clickhouse("SELECT count() FROM t WHERE a=1", 7))
         );
-        assert_eq!(parse_query(Some("database=d"), b"", 7), Err(MissingQuery));
-        assert_eq!(parse_query(None, b"\xff", 7), Err(MissingQuery));
+        assert_eq!(
+            parse_query(Some("query=INSERT%20INTO%20t%20VALUES"), None, b"(1)", 7),
+            Ok(clickhouse("INSERT INTO t VALUES\n(1)", 7))
+        );
+        assert_eq!(
+            parse_query(None, None, b"query=1", 7),
+            Ok(clickhouse("query=1", 7))
+        );
+        assert_eq!(
+            parse_query(Some("database=d"), None, b"", 7),
+            Err(MissingQuery)
+        );
+        assert_eq!(parse_query(None, None, b"\xff", 7), Err(MissingQuery));
         assert_eq!(MissingQuery.to_string(), "missing parameter \"query\"");
     }
 
