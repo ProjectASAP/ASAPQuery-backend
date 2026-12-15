@@ -6,7 +6,8 @@ use std::path::Path;
 
 use asap_planner::{InstallablePlan, PhysicalASAPNodeId};
 use control_plane::collector_views::{
-    capabilities_from_json, collector_sub_dag, CollectorCapabilities, NotOnCollector,
+    capabilities_from_json, collector_sub_dag, distinct_match_keys, CollectorCapabilities,
+    NotOnCollector,
 };
 use control_plane::{plan_workload, DeploymentInputs};
 use serde_json::{json, Value};
@@ -424,4 +425,48 @@ fn an_order_sensitive_view_stays_in_the_backend() {
             .map(|(_, r)| r);
         assert_eq!(format!("{reason:?}"), "Some(OrderSensitive)", "{reasons:?}");
     }
+}
+
+/// A collector-views file with two views of one match key is refused
+/// before the control plane writes it, naming both nodes: the data plane
+/// could not tell their states apart. The second view is the plan's
+/// DDSketch chain and its `Scan` again under new node ids.
+#[test]
+fn two_collector_views_of_one_match_key_are_not_written() {
+    let plan = plan(&["quantile_over_time(0.99, data[5m])"], false);
+    let (mut file, _) = collector_sub_dag(&plan, &parse(&capabilities()), &[]).unwrap();
+    assert_eq!(distinct_match_keys(&file), Ok(()));
+    let chain = chain(&plan);
+    let next_id = plan.dag.nodes.iter().map(|node| node.id).max().unwrap() + 1;
+    let (scan_copy, chain_copy) = (next_id, next_id + 1);
+    let mut dag = serde_json::to_value(&file.dag).unwrap();
+    let node = |id: PhysicalASAPNodeId| -> Value {
+        dag["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == json!(id))
+            .unwrap()
+            .clone()
+    };
+    let edge = dag["edges"][0].clone();
+    let mut scan = node(edge["producer"].as_u64().unwrap() as PhysicalASAPNodeId);
+    scan["id"] = json!(scan_copy);
+    let mut copy = node(chain);
+    copy["id"] = json!(chain_copy);
+    copy["payload"]["ASAP"]["SummaryTumblingWindowChain"]["child"] = json!(scan_copy);
+    let mut copy_edge = edge;
+    copy_edge["producer"] = json!(scan_copy);
+    copy_edge["consumer"] = json!(chain_copy);
+    let nodes = dag["nodes"].as_array_mut().unwrap();
+    nodes.push(scan);
+    nodes.push(copy);
+    dag["edges"].as_array_mut().unwrap().push(copy_edge);
+    dag["roots"] = json!([chain, chain_copy]);
+    file.dag = serde_json::from_value(dag).unwrap();
+    let err = distinct_match_keys(&file).unwrap_err();
+    assert!(
+        err.contains(&format!("collector views {chain} and {chain_copy}")),
+        "{err}"
+    );
 }
