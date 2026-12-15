@@ -8,7 +8,7 @@ pub use asap_types::plan::materialized_view::ViewStateKey;
 
 use asap_types::ir::properties::selection::SelectionBox;
 use asap_types::ir::schema::FieldDataType;
-use asap_types::summary_type::{MergeInputRule, SummaryTypeCapability};
+use asap_types::summary_type::SummaryTypeCapability;
 
 use crate::PhysicalASAPNodeId;
 
@@ -85,19 +85,16 @@ pub enum FullOrDelta {
 }
 
 /// Whether an exact state of `dtype` depends on the order of its samples:
-/// its family's merge needs inputs that are consecutive in time (a
+/// ASAPPlanner's `SummaryTypeCapability::merges_groups` is false for it,
+/// because its family's merge needs inputs that are consecutive in time (a
 /// counter's resets) or it has no merge (an instant rate's last two
-/// samples), as ASAPPlanner's `SummaryTypeCapability::merge_inputs` says.
-/// Such a state is not built from collector partials, and its windows are
-/// computed again from raw samples when late ones come. The one rule the
-/// control plane's placement, the data plane's late merges and its
+/// samples). Such a state is not built from collector partials, and its
+/// windows are computed again from raw samples when late ones come. The one
+/// rule the control plane's placement, the data plane's late merges and its
 /// collector views use.
 pub fn order_sensitive(dtype: &FieldDataType) -> bool {
     matches!(dtype, FieldDataType::ExactAggregate(..))
-        && !matches!(
-            SummaryTypeCapability::of(dtype).merge_inputs,
-            Some(MergeInputRule::Disjoint | MergeInputRule::MayOverlap)
-        )
+        && !SummaryTypeCapability::merges_groups(dtype)
 }
 
 #[cfg(test)]

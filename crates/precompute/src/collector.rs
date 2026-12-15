@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asap_collector_contract::exact_state::unframe_exact_state;
-use asap_collector_contract::view_match::ViewMatchKey;
+use asap_collector_contract::view_match::{first_shared_match_key, ViewMatchKey};
 use asap_collector_contract::views_file::CollectorViewsFile;
 use asap_executor::arrow::buffer::{Buffer, ScalarBuffer};
 use asap_executor::planner::ir::schema::{DataType, FieldDataType, PROMQL_SERIES_IDENTITY};
@@ -300,13 +300,11 @@ fn distinct_match_keys(
     mut views: Vec<(ViewMatchKey, PhysicalASAPNodeId)>,
 ) -> anyhow::Result<Vec<(ViewMatchKey, PhysicalASAPNodeId)>> {
     views.sort_by_key(|&(_, id)| id);
-    for (at, (key, id)) in views.iter().enumerate() {
-        if let Some((_, other)) = views[..at].iter().find(|(earlier, _)| earlier == key) {
-            anyhow::bail!(
-                "collector views {other} and {id} have one view state key and selection \
-                 ({key:?}): their states could not be told apart"
-            );
-        }
+    if let Some((first, second)) = first_shared_match_key(&views) {
+        anyhow::bail!(
+            "collector views {first} and {second} have one view state key and selection: \
+             their states could not be told apart"
+        );
     }
     Ok(views)
 }
@@ -353,8 +351,8 @@ impl StateDecoder {
 pub(crate) struct CollectorViews {
     views: HashMap<PhysicalASAPNodeId, CollectorView>,
     /// Each collector view's node id, by its match key: how a state finds
-    /// its view (a scan over the few views; no two share a key).
-    view_of_key: Vec<(ViewMatchKey, PhysicalASAPNodeId)>,
+    /// its view (a scan over the few views; no two share a match key).
+    view_of_match_key: Vec<(ViewMatchKey, PhysicalASAPNodeId)>,
     /// Each collector view's group's view.
     view_of_group: HashMap<usize, PhysicalASAPNodeId>,
     /// How far past the wall clock a state's window end may be before the
@@ -480,7 +478,7 @@ impl CollectorViews {
             );
         }
         Ok(Self {
-            view_of_key: distinct_match_keys(
+            view_of_match_key: distinct_match_keys(
                 installed
                     .iter()
                     .map(|(&id, view)| (view.match_key.clone(), id))
@@ -511,12 +509,9 @@ impl CollectorViews {
             // The installed view of the state's key; `None` (counted and
             // logged as one view) when the installed plan has none.
             let installed = self
-                .view_of_key
+                .view_of_match_key
                 .iter()
-                .find(|(key, _)| {
-                    key.view_state_key == states.view_state_key
-                        && key.selection == states.view_selection
-                })
+                .find(|(key, _)| key.matches(&states.view_state_key, &states.view_selection))
                 .map(|&(_, id)| id);
             let instance_id = states.collector_instance_id;
             let mut reject = |reason: &'static str, count: u64, detail: &dyn Fn() -> String| {
@@ -1656,8 +1651,8 @@ mod tests {
     }
 
     /// The outcomes of one `Staging::stage` call, read from the
-    /// `asap_collector_states_total` metric it counts them in.
-    #[derive(Debug, Default)]
+    /// counts of `asap_collector_states_total` it records.
+    #[derive(Debug)]
     struct Outcomes {
         staged: u64,
         duplicate: u64,
@@ -1678,31 +1673,16 @@ mod tests {
     ) -> (StageOutcome, Outcomes) {
         let metrics = Metrics::new(&[]);
         let request = staging.stage(states, ingestion, now, &metrics);
-        let mut text = String::new();
-        metrics.collector_states.render(&mut text);
-        let mut outcomes = Outcomes::default();
-        for line in text.lines() {
-            let Some(rest) = line.strip_prefix("asap_collector_states_total{") else {
-                continue;
-            };
-            let (labels, count) = rest.split_once("} ").unwrap();
-            let outcome = labels
-                .split("outcome=\"")
-                .nth(1)
-                .unwrap()
-                .trim_end_matches('"');
-            let count: u64 = count.parse().unwrap();
-            *match outcome {
-                outcome::STAGED => &mut outcomes.staged,
-                outcome::DUPLICATE => &mut outcomes.duplicate,
-                outcome::MERGED => &mut outcomes.merged,
-                outcome::MERGED_LATE => &mut outcomes.merged_late,
-                outcome::DROPPED_LATE => &mut outcomes.dropped_late,
-                outcome::HELD => &mut outcomes.held,
-                outcome::INCOMPLETE => &mut outcomes.incomplete,
-                other => panic!("outcome {other}"),
-            } += count;
-        }
+        let total = |outcome| metrics.collector_states.outcome_total(outcome);
+        let outcomes = Outcomes {
+            staged: total(outcome::STAGED),
+            duplicate: total(outcome::DUPLICATE),
+            merged: total(outcome::MERGED),
+            merged_late: total(outcome::MERGED_LATE),
+            dropped_late: total(outcome::DROPPED_LATE),
+            held: total(outcome::HELD),
+            incomplete: total(outcome::INCOMPLETE),
+        };
         (request, outcomes)
     }
 
