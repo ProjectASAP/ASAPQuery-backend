@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asap_collector_contract::exact_state::{frame_exact_state, unframe_exact_state};
-use asap_collector_contract::view_match::ViewMatchKey;
+use asap_collector_contract::view_match::{first_shared_match_key, ViewMatchKey};
 use asap_collector_contract::views_file::CollectorViewsFile;
 use asap_executor::arrow::buffer::{Buffer, ScalarBuffer};
 use asap_executor::planner::ir::schema::FieldDataType;
@@ -202,13 +202,11 @@ fn distinct_match_keys(
     mut views: Vec<(ViewMatchKey, PhysicalASAPNodeId)>,
 ) -> anyhow::Result<Vec<(ViewMatchKey, PhysicalASAPNodeId)>> {
     views.sort_by_key(|&(_, id)| id);
-    for (at, (key, id)) in views.iter().enumerate() {
-        if let Some((_, other)) = views[..at].iter().find(|(earlier, _)| earlier == key) {
-            anyhow::bail!(
-                "collector views {other} and {id} have one view state key and selection \
-                 ({key:?}): their states could not be told apart"
-            );
-        }
+    if let Some((first, second)) = first_shared_match_key(&views) {
+        anyhow::bail!(
+            "collector views {first} and {second} have one view state key and selection: \
+             their states could not be told apart"
+        );
     }
     Ok(views)
 }
@@ -255,8 +253,8 @@ impl StateDecoder {
 pub(crate) struct CollectorViews {
     views: HashMap<PhysicalASAPNodeId, CollectorView>,
     /// Each collector view's node id, by its match key: how a state finds
-    /// its view (a scan over the few views; no two share a key).
-    view_of_key: Vec<(ViewMatchKey, PhysicalASAPNodeId)>,
+    /// its view (a scan over the few views; no two share a match key).
+    view_of_match_key: Vec<(ViewMatchKey, PhysicalASAPNodeId)>,
     /// Each collector view's group's view.
     view_of_group: HashMap<usize, PhysicalASAPNodeId>,
     /// How far past the wall clock a state's window end may be before the
@@ -381,7 +379,7 @@ impl CollectorViews {
             );
         }
         Ok(Self {
-            view_of_key: distinct_match_keys(
+            view_of_match_key: distinct_match_keys(
                 installed
                     .iter()
                     .map(|(&id, view)| (view.match_key.clone(), id))
@@ -412,12 +410,9 @@ impl CollectorViews {
             // The installed view of the state's key; `None` (counted and
             // logged as one view) when the installed plan has none.
             let installed = self
-                .view_of_key
+                .view_of_match_key
                 .iter()
-                .find(|(key, _)| {
-                    key.view_state_key == states.view_state_key
-                        && key.selection == states.view_selection
-                })
+                .find(|(key, _)| key.matches(&states.view_state_key, &states.view_selection))
                 .map(|&(_, id)| id);
             let collector_instance_id = states.collector_instance_id;
             let mut reject = |reason: &'static str, count: u64, detail: &dyn Fn() -> String| {

@@ -935,8 +935,8 @@ mod tests {
     }
 
     /// The outcomes of one `Staging::stage` call, read from the
-    /// `asap_collector_states_total` metric it counts them in.
-    #[derive(Debug, Default)]
+    /// counts of `asap_collector_states_total` it records.
+    #[derive(Debug)]
     struct Outcomes {
         staged: u64,
         duplicate: u64,
@@ -957,31 +957,16 @@ mod tests {
     ) -> (StageOutcome, Outcomes) {
         let metrics = Metrics::new(&[]);
         let request = staging.stage(states, ingestion, now, &metrics);
-        let mut text = String::new();
-        metrics.collector_states.render(&mut text);
-        let mut outcomes = Outcomes::default();
-        for line in text.lines() {
-            let Some(rest) = line.strip_prefix("asap_collector_states_total{") else {
-                continue;
-            };
-            let (labels, count) = rest.split_once("} ").unwrap();
-            let outcome = labels
-                .split("outcome=\"")
-                .nth(1)
-                .unwrap()
-                .trim_end_matches('"');
-            let count: u64 = count.parse().unwrap();
-            *match outcome {
-                outcome::STAGED => &mut outcomes.staged,
-                outcome::DUPLICATE => &mut outcomes.duplicate,
-                outcome::MERGED => &mut outcomes.merged,
-                outcome::MERGED_LATE => &mut outcomes.merged_late,
-                outcome::DROPPED_LATE => &mut outcomes.dropped_late,
-                outcome::HELD => &mut outcomes.held,
-                outcome::INCOMPLETE => &mut outcomes.incomplete,
-                other => panic!("outcome {other}"),
-            } += count;
-        }
+        let total = |outcome| metrics.collector_states.outcome_total(outcome);
+        let outcomes = Outcomes {
+            staged: total(outcome::STAGED),
+            duplicate: total(outcome::DUPLICATE),
+            merged: total(outcome::MERGED),
+            merged_late: total(outcome::MERGED_LATE),
+            dropped_late: total(outcome::DROPPED_LATE),
+            held: total(outcome::HELD),
+            incomplete: total(outcome::INCOMPLETE),
+        };
         (request, outcomes)
     }
 

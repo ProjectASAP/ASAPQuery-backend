@@ -230,7 +230,11 @@ async fn main() -> anyhow::Result<()> {
                 Some(file),
             )
         }
-        None => (CollectorViewOptions::default(), RawMetrics::AllScanned, None),
+        None => (
+            CollectorViewOptions::default(),
+            RawMetrics::AllScanned,
+            None,
+        ),
     };
     let otlp_label_options = data_plane::otlp_label_options(
         &args.otlp_promote_resource_attributes,
