@@ -356,7 +356,9 @@ own serde:
 - `promote_resource_attributes` is required: the resource attributes that
   become labels (§4). The control plane writes it from
   `--otlp-promote-resource-attributes a,b`; the collector and the data
-  plane's OTLP path read it.
+  plane's OTLP path read it. The data plane's own
+  `--otlp-promote-resource-attributes` serves a raw-only deployment (no
+  file); with a file, a flag naming other attributes refuses to start.
 
 The collector loads the file once at start (a plan change is a collector
 restart, decision 14). The data plane takes the same file with
@@ -479,7 +481,8 @@ allow-list promotes named resource attributes (Prometheus's
 `promote_resource_attributes`): the file's required
 `promote_resource_attributes`, which the control plane writes
 (`--otlp-promote-resource-attributes a,b`) and the collector and the data
-plane's OTLP path both read; without a file, none is promoted. An
+plane's OTLP path both read; without a file, the data plane promotes
+what its `--otlp-promote-resource-attributes` names. An
 attribute's value is its label text by the contract's
 `AttributeValue::label_text` (a string as is; `true`/`false`; an int in
 decimal; a double as `f64` `Display`: `1.5`, `2`, `NaN`, `inf`, `-inf`;
