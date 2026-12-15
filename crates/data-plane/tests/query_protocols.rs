@@ -147,7 +147,7 @@ fn json_post(uri: &str, body: &str) -> Request<Body> {
 async fn clickhouse_queries_are_answered_by_clickhouse() {
     let received = Received::default();
     let app = app(&upstream(received.clone()).await);
-    let get = Request::get("/clickhouse/query?query=SELECT%201")
+    let get = Request::post("/clickhouse/query?query=SELECT%201")
         .header(header::AUTHORIZATION, "Basic dTpw")
         .body(Body::empty())
         .unwrap();
@@ -173,7 +173,7 @@ async fn clickhouse_queries_are_answered_by_clickhouse() {
         .body(Body::from("SELECT count() FROM t WHERE a=1"))
         .unwrap();
     assert_eq!(send(&app, plain).await.0, StatusCode::OK);
-    let no_query = Request::get("/clickhouse/query")
+    let no_query = Request::post("/clickhouse/query")
         .body(Body::empty())
         .unwrap();
     let (status, _, _, body) = send(&app, no_query).await;
@@ -244,12 +244,93 @@ async fn a_planned_promql_text_is_not_answered_as_clickhouse_sql() {
         form_urlencoded::byte_serialize(QUERY.as_bytes()).collect::<String>()
     );
     let (status, _, execution, _) =
-        send(&app, Request::get(uri).body(Body::empty()).unwrap()).await;
+        send(&app, Request::post(uri).body(Body::empty()).unwrap()).await;
     assert_eq!(
         (status, execution.as_deref()),
         (StatusCode::OK, Some("forwarded"))
     );
     assert_eq!(received.lock().unwrap()[0].2, QUERY);
+}
+
+/// What the ClickHouse mock of [`clickhouse_recording_headers`] received:
+/// `X-ClickHouse-User`, `X-ClickHouse-Key` and the body.
+type ReceivedCredentials = Arc<Mutex<Vec<(Option<String>, Option<String>, String)>>>;
+
+/// A ClickHouse server (`POST /`, answering `1`) that records the
+/// credential headers and the body of each request; its base URL.
+async fn clickhouse_recording_headers(received: ReceivedCredentials) -> String {
+    async fn record(
+        State(received): State<ReceivedCredentials>,
+        headers: HeaderMap,
+        body: String,
+    ) -> String {
+        let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_string());
+        received.lock().unwrap().push((
+            header("x-clickhouse-user"),
+            header("x-clickhouse-key"),
+            body,
+        ));
+        "1\n".into()
+    }
+    let app = Router::new().route("/", post(record)).with_state(received);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}")
+}
+
+/// ClickHouse runs an HTTP `GET` read-only. The data plane would forward
+/// it as a `POST`, which ClickHouse runs read-write, so a `GET` is refused
+/// with 405 and nothing reaches ClickHouse.
+#[tokio::test]
+async fn a_clickhouse_get_is_refused_and_not_forwarded() {
+    let received = Received::default();
+    let app = app(&upstream(received.clone()).await);
+    let drop_table = Request::get("/clickhouse/query?query=DROP%20TABLE%20t")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, execution, _) = send(&app, drop_table).await;
+    assert_eq!((status, execution), (StatusCode::METHOD_NOT_ALLOWED, None));
+    assert!(received.lock().unwrap().is_empty());
+}
+
+/// ClickHouse credentials reach ClickHouse: the `X-ClickHouse-User` and
+/// `X-ClickHouse-Key` headers as sent, and the URL's `user` and
+/// `password` parameters as those headers.
+#[tokio::test]
+async fn clickhouse_credentials_are_forwarded() {
+    let received = ReceivedCredentials::default();
+    let app = app(&clickhouse_recording_headers(received.clone()).await);
+    let by_headers = Request::post("/clickhouse/query")
+        .header("X-ClickHouse-User", "reader")
+        .header("X-ClickHouse-Key", "secret")
+        .body(Body::from("SELECT 1"))
+        .unwrap();
+    assert_eq!(send(&app, by_headers).await.0, StatusCode::OK);
+    let by_parameters = Request::post("/clickhouse/query?user=reader&password=secret")
+        .body(Body::from("SELECT 1"))
+        .unwrap();
+    assert_eq!(send(&app, by_parameters).await.0, StatusCode::OK);
+    let credentials = (Some("reader".to_string()), Some("secret".to_string()));
+    let received = received.lock().unwrap();
+    assert_eq!(received.len(), 2);
+    for (user, key, _) in received.iter() {
+        assert_eq!((user.clone(), key.clone()), credentials);
+    }
+}
+
+/// As in ClickHouse, a query begun in the URL's `query` parameter goes on
+/// in the body (an `INSERT` with its data): ClickHouse receives both,
+/// joined by a newline.
+#[tokio::test]
+async fn a_clickhouse_query_in_the_url_keeps_the_body() {
+    let received = Received::default();
+    let app = app(&upstream(received.clone()).await);
+    let insert = Request::post("/clickhouse/query?query=INSERT%20INTO%20t%20VALUES")
+        .body(Body::from("(1),(2)"))
+        .unwrap();
+    assert_eq!(send(&app, insert).await.0, StatusCode::OK);
+    assert_eq!(received.lock().unwrap()[0].2, "INSERT INTO t VALUES\n(1),(2)");
 }
 
 /// An Elasticsearch SQL query is posted to `/_sql` and a Query DSL search
@@ -342,7 +423,7 @@ async fn protocol_routes_need_their_server() {
     let elastic = ElasticHttpFallback::new("http://127.0.0.1:1", "", timeout);
     assert!(refusing().with_elastic_fallback(elastic).is_err());
     let app = app("http://127.0.0.1:1");
-    let request = Request::get("/clickhouse/query?query=SELECT%201")
+    let request = Request::post("/clickhouse/query?query=SELECT%201")
         .body(Body::empty())
         .unwrap();
     let (status, _, execution, body) = send(&app, request).await;
