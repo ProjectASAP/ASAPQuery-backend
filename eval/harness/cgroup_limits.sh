@@ -6,16 +6,20 @@
 #           so the limit includes the page cache; swap off (memory.swap.max = 0)
 #   disk    a fixed-size ext4 filesystem (a sparse loop image) mounted where the engine keeps
 #           its data: writing past it fails with ENOSPC
+#   tmpfs   a memory disk instead: a tmpfs of at most SIZE bytes mounted where the engine keeps
+#           its data. Its pages are charged to the memory cgroup of the process that writes
+#           them, so the engine's memory.current and memory.max include its data.
 #
 #   cgroup_limits.sh create  NAME CPUSET CORES MEMORY_BYTES   cgroup /sys/fs/cgroup/asap-limits/NAME
 #   cgroup_limits.sh disk    NAME IMAGE MOUNTPOINT SIZE_BYTES  make (once) and mount the filesystem
+#   cgroup_limits.sh tmpfs   NAME MOUNTPOINT SIZE_BYTES        mount a tmpfs (once)
 #   cgroup_limits.sh add     NAME PID                          move a process (and its threads) in
 #   cgroup_limits.sh show    NAME                              limits, usage and OOM events
 #   cgroup_limits.sh remove  NAME [MOUNTPOINT]                 (processes must be gone)
 set -euo pipefail
 ROOT=/sys/fs/cgroup/asap-limits
 S="sudo -n"
-cmd=${1:?usage: $0 create|disk|add|show|remove ...}; shift
+cmd=${1:?usage: $0 create|disk|tmpfs|add|show|remove ...}; shift
 case $cmd in
   create)
     name=$1 cpus=$2 cores=$3 mem=$4
@@ -39,6 +43,13 @@ case $cmd in
       fi
       $S mount -o loop "$image" "$mnt"
       $S chown "$(id -u):$(id -g)" "$mnt"
+    fi
+    df -B1 --output=size,used,avail,target "$mnt" | tail -1 ;;
+  tmpfs)
+    name=$1 mnt=$2 size=$3
+    mkdir -p "$mnt"
+    if ! mountpoint -q "$mnt"; then
+      $S mount -t tmpfs -o "size=$size,mode=0755,uid=$(id -u),gid=$(id -g)" "tmpfs-$name" "$mnt"
     fi
     df -B1 --output=size,used,avail,target "$mnt" | tail -1 ;;
   add)

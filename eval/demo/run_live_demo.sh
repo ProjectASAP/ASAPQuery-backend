@@ -2,7 +2,8 @@
 # Live Grafana demo: a paced feeder (real time, continuous) sends the same
 # samples by Remote Write to the ASAP data plane (`data_plane --no-forward`,
 # installing ASAPPlanner's plan of the live dashboard workload, planned with
-# range_evaluation), VictoriaMetrics single-node (no stream aggregation), a
+# range_evaluation), VictoriaMetrics single-node (no stream aggregation), with
+# VM_TMPFS=1 a second VictoriaMetrics whose data directory is a memory disk (tmpfs), a
 # reference VictoriaMetrics with its own feeder and no query load (the accuracy
 # reference), and with EXACT=1 Prometheus 3.5 (the exact column; needed by
 # compare). Each runs on its own cpuset. Grafana
@@ -13,7 +14,7 @@
 #   demo/run_live_demo.sh stop       stop the live processes (data and views kept)
 #   demo/run_live_demo.sh status     processes, ingestion, and Grafana requests answered/refused
 #   demo/run_live_demo.sh verify     per data source and query: requests, statuses, start/end/step seen
-#   demo/run_live_demo.sh compare    ASAP and VictoriaMetrics vs Prometheus on the last full hour's grid
+#   demo/run_live_demo.sh compare    ASAP and VictoriaMetrics (and the memory-disk variant) vs Prometheus on the plan's grid
 #   demo/run_live_demo.sh browse [--minutes N]  headless browser keeps DASHBOARD [asap-demo] open; screenshots in demo/live/screenshots
 #   demo/run_live_demo.sh restart-vm      restart VictoriaMetrics (VM_VERSION), same flags and data; resumes its feeder
 #   demo/run_live_demo.sh resume-feeders  restart any feeder that stopped (leaves a gap, annotated)
@@ -30,9 +31,15 @@
 #   SERIES       input series per metric, a multiple of 200 [10000]
 #   WORKLOAD     demo workload under workloads/ [dashboard-live]; asap-demo for the presentation
 #                dashboard (uid asap-demo; metrics lat and reqs)
-#   RANGE        STEP_S:SPAN_S:REFRESH_S the plan's range_evaluation and the panels' step/span [15:3600:15]
+#   RANGE        STEP_S:SPAN_S:REFRESH_S the plan's range_evaluation and the panels' step/span [15:3600:15];
+#                empty (RANGE=): every query as the workload states it
 #   ASAP_CPUS VM_CPUS PROM_CPUS AUX_CPUS   cpusets [24-35, 36-47, 48-51, 48-55]: 12 cores per engine
 #                (the feeders and the proxies run on AUX_CPUS)
+#   VM_TMPFS=1   also run VictoriaMetrics with its data directory on a memory disk: the same binary,
+#                flags and limits as VictoriaMetrics, on VMT_CPUS [4-15], its -storageDataPath on a tmpfs
+#                of at most VM_TMPFS_BYTES [64 GiB; set it to VictoriaMetrics' disk use plus a margin]
+#                (harness/cgroup_limits.sh tmpfs, via sudo -n). Under LIMITS=1 the tmpfs pages count
+#                in its memory.current and memory.max, and its disk is 0.
 #   LIMITS=1     both engines under identical enforced limits (cgroup cpu.max + cpuset, memory.max
 #                with page cache, fixed-size filesystem): LIMIT_CORES [12], LIMIT_MEMORY_BYTES and
 #                LIMIT_DISK_BYTES [the planner's targets in demo/live/planner/cost_inputs.json]
@@ -42,8 +49,8 @@
 #   REPLAN=1     plan again
 #   REPORT_DATA  the final experiment's report_data.json (report_demo/build.py) shown in the
 #                presentation dashboard's Resources and Scale rows [$ASAPQ_BENCH/report_demo/final/report_data.json] even if the live prep directory has a plan
-# Ports: data plane 19711, VictoriaMetrics 19712, Prometheus 19713; their
-# proxies (Grafana's data sources) 19721, 19722, 19723.
+# Ports: data plane 19711, VictoriaMetrics 19712, Prometheus 19713, VictoriaMetrics on the
+# memory disk 19715; their proxies (Grafana's data sources) 19721, 19722, 19723, 19727.
 set -euo pipefail
 [ -n "${BENCH_ENV:-}" ] && [ -f "$BENCH_ENV" ] && source "$BENCH_ENV"
 export ASAPQ_BENCH=${ASAPQ_BENCH:?set ASAPQ_BENCH}
@@ -54,10 +61,18 @@ BASE=$ASAPQ_BENCH
 LIVE=$BASE/demo/live
 SERIES=${SERIES:-10000}
 WORKLOAD=${WORKLOAD:-dashboard-live}
-RANGE=${RANGE:-15:3600:15}
+RANGE=${RANGE-15:3600:15}   # empty (RANGE=): each query as the workload states it (demo48: instant, q05 range)
 QUERY_DELAY_S=${QUERY_DELAY_S:-6}   # panels query up to now - this (and VictoriaMetrics' latency offset is 1 s less)
 VM_VERSION=${VM_VERSION:-1.156.0}   # VictoriaMetrics single-node release (fetch_binaries.sh pins it)
 EXACT=${EXACT:-0}   # 1: also run Prometheus 3.5 (the exact column of asap-vs-vm-live); off by default
+# VM_TMPFS=1: also run VictoriaMetrics with its data on a memory disk (tmpfs). Later commands
+# (load, status, stop) find it on by its mounted tmpfs, until reset unmounts it.
+VM_TMPFS=${VM_TMPFS:-$(mountpoint -q "$LIVE/mnt/victoriametrics-tmpfs" && echo 1 || echo 0)}
+VM_TMPFS_BYTES=${VM_TMPFS_BYTES:-68719476736}
+# Every VictoriaMetrics of the demo (the engine, the memory-disk variant, the reference) runs
+# with these flags; only the data directory and the listen address differ.
+VM_FLAGS=(-retentionPeriod=2d -search.latencyOffset=${QUERY_DELAY_S}s -search.maxQueryDuration=600s
+  -search.maxSamplesPerQuery=100000000000 -search.maxSamplesPerSeries=1000000000 -loggerLevel=WARN)
 # LIMITS=1: both engines under the same enforced limits (harness/cgroup_limits.sh): cpu.max of
 # LIMIT_CORES cores plus the engine's cpuset, memory.max (page cache included), and a fixed-size
 # filesystem of LIMIT_DISK_BYTES for its data. Defaults: the planner's targets (demo/live/planner).
@@ -79,9 +94,10 @@ ASAP_CPUS=${ASAP_CPUS:-24-35}
 VM_CPUS=${VM_CPUS:-36-47}
 PROM_CPUS=${PROM_CPUS:-48-51}
 AUX_CPUS=${AUX_CPUS:-48-55}
-P_ASAP=19711; P_VM=19712; P_PROM=19713; P_REF=19714
+VMT_CPUS=${VMT_CPUS:-4-15}
+P_ASAP=19711; P_VM=19712; P_PROM=19713; P_REF=19714; P_VMT=19715
 REF_CPUS=${REF_CPUS:-16-23}   # the reference VictoriaMetrics (accuracy truth; no query load)
-X_ASAP=19721; X_VM=19722; X_PROM=19723
+X_ASAP=19721; X_VM=19722; X_PROM=19723; X_VMT=19727
 PREP=$LIVE/prep-$WORKLOAD-s$SERIES
 DATA=$LIVE/data
 if [ "$LIMITS" = 1 ]; then
@@ -89,6 +105,8 @@ if [ "$LIMITS" = 1 ]; then
 else
   ASAP_VIEW_DIR=$DATA/asap-views; VM_DATA_DIR=$DATA/victoria-metrics
 fi
+VMT_MNT=$LIVE/mnt/victoriametrics-tmpfs   # always a tmpfs mount (VM_TMPFS=1)
+VMT_DATA_DIR=$VMT_MNT/data
 LOGS=$LIVE/logs
 PIDS=$LIVE/pids
 COMPOSE="$MON/docker-compose.yml"
@@ -120,6 +138,7 @@ start_feeders() {  # sink port, start ms: every feeder of that sink (same seed a
 cpus_of() {  # role -> cpuset
   case $1 in
     data_plane) echo "$ASAP_CPUS" ;; victoria-metrics) echo "$VM_CPUS" ;; prometheus) echo "$PROM_CPUS" ;;
+    victoria-metrics-tmpfs) echo "$VMT_CPUS" ;;
     reference-vm) echo "$REF_CPUS" ;;
     *) echo "$AUX_CPUS" ;;
   esac
@@ -142,14 +161,22 @@ place_limits() {  # role pid: put an engine into its limits cgroup when LIMITS=1
   case $1 in
     data_plane) "$CGL" add asap "$2" ;;
     victoria-metrics) "$CGL" add victoriametrics "$2" ;;
+    victoria-metrics-tmpfs) "$CGL" add victoriametrics-tmpfs "$2" ;;
   esac
 }
 
 setup_limits() {
+  # The memory disk is mounted with or without LIMITS; under LIMITS its pages count in the
+  # engine's cgroup, as the native engines' page cache does.
+  if [ "$VM_TMPFS" = 1 ]; then
+    "$CGL" tmpfs victoriametrics-tmpfs "$VMT_MNT" "$VM_TMPFS_BYTES"
+    mkdir -p "$VMT_DATA_DIR"
+  fi
   [ "$LIMITS" = 1 ] || return 0
   echo "LIMITS=1" > "$LIVE/limits.env"
   "$CGL" create asap "$ASAP_CPUS" "$LIMIT_CORES" "$LIMIT_MEMORY_BYTES"
   "$CGL" create victoriametrics "$VM_CPUS" "$LIMIT_CORES" "$LIMIT_MEMORY_BYTES"
+  [ "$VM_TMPFS" = 1 ] && "$CGL" create victoriametrics-tmpfs "$VMT_CPUS" "$LIMIT_CORES" "$LIMIT_MEMORY_BYTES"
   "$CGL" disk asap "$LIVE/disk/asap.img" "$LIVE/mnt/asap" "$LIMIT_DISK_BYTES"
   "$CGL" disk victoriametrics "$LIVE/disk/victoriametrics.img" "$LIVE/mnt/victoriametrics" "$LIMIT_DISK_BYTES"
   mkdir -p "$ASAP_VIEW_DIR" "$VM_DATA_DIR"
@@ -215,15 +242,14 @@ start_reference() {  # The reference VictoriaMetrics and its own feeder (identic
   local start_ms=${1:-$(( ($(date +%s) + 2) * 1000 ))}
   echo "$start_ms" > "$LIVE/reference_start_ms"
   spawn reference-vm "$BIN_DIR/victoria-metrics-v$VM_VERSION" -storageDataPath="$DATA/reference-vm" \
-    -httpListenAddr=127.0.0.1:$P_REF -retentionPeriod=2d -search.latencyOffset=${QUERY_DELAY_S}s \
-    -search.maxQueryDuration=600s -search.maxSamplesPerQuery=100000000000 \
-    -search.maxSamplesPerSeries=1000000000 -loggerLevel=WARN
+    -httpListenAddr=127.0.0.1:$P_REF "${VM_FLAGS[@]}"
   wait_http http://127.0.0.1:$P_REF/health
   start_feeders $P_REF "$start_ms"
 }
 
 start_accuracy() {
   spawn accuracy python3 "$LIVE/accuracy.py" --asap http://127.0.0.1:$P_ASAP --vm http://127.0.0.1:$P_VM \
+    $( [ "$VM_TMPFS" = 1 ] && echo --vm-tmpfs http://127.0.0.1:$P_VMT ) \
     --reference http://127.0.0.1:$P_REF --reference-start-ms "$(cat "$LIVE/reference_start_ms" 2>/dev/null || echo 0)" \
     --queries "$PREP/queries.json" --behind-s "$QUERY_DELAY_S" \
     --textfile "$MON/textfile/asap_demo.prom" --report-data "$REPORT_DATA"
@@ -255,7 +281,7 @@ prepare() {
     log "plan: $PREP/backend/plan.json (kept; REPLAN=1 to plan again)"; return
   fi
   (( SERIES % 200 == 0 )) || { echo "SERIES must be a multiple of 200" >&2; exit 2; }
-  log "planning $WORKLOAD at $SERIES series with range_evaluation $RANGE"
+  log "planning $WORKLOAD at $SERIES series with range_evaluation ${RANGE:-as in the workload}"
   (cd "$BASE/harness" && python3 prepare.py --set demo --workload "$WORKLOAD" --label0 $((SERIES / 200)) \
      --range "$RANGE" --out "$PREP") > "$LOGS/prepare.log" 2>&1
   [ -f "$PREP/backend/plan.json" ] || { log "planning failed: $LOGS/prepare.log"; exit 1; }
@@ -264,6 +290,10 @@ prepare() {
 }
 
 monitoring() {
+  # The stack of deployment/monitoring/run_binaries.sh reads the live scrape jobs and data
+  # sources at its start; nothing to reload, and no docker to touch.
+  local pid
+  pid=$(cat "${MON_DATA:-$MON/data}/pids/prometheus" 2>/dev/null) && kill -0 "$pid" 2>/dev/null && return 0
   # Live scrape jobs and data sources are in the shared monitoring config;
   # reload the monitoring Prometheus, and restart Grafana only when its
   # provisioned live data sources are not there yet.
@@ -292,15 +322,19 @@ start() {
     $( [ "$EXACT" = 1 ] || echo --no-exact ) >/dev/null
   # The presentation dashboard (ASAP vs VictoriaMetrics only).
   local run_start_ms
-  run_start_ms=$(( ($(date +%s) / 60 + 1) * 60 * 1000 ))
+  # A whole minute 60-120 s ahead: every engine is up before it. A feeder started after its start
+  # time does not catch up; its samples would stay that far behind the wall clock for the whole run.
+  run_start_ms=$(( ($(date +%s) / 60 + 2) * 60 * 1000 ))
   python3 "$MON/grafana/make_demo_dashboard.py" --prep "$PREP" --shift-s "$QUERY_DELAY_S" \
     --planner-dir "$LIVE/planner" --run-start-ms "$run_start_ms" --cores "$LIMIT_CORES" \
+    $( [ "$VM_TMPFS" = 1 ] && echo --vm-tmpfs-bytes "$VM_TMPFS_BYTES" ) \
     $( [ "$LIMITS" = 1 ] && echo --memory-bytes "$LIMIT_MEMORY_BYTES" --disk-bytes "$LIMIT_DISK_BYTES" ) >/dev/null
   local start_ms=$run_start_ms
   echo "$start_ms" > "$LIVE/stream_start_ms"
   printf 'global:\n  scrape_interval: 1h\n' > "$LIVE/prometheus.yml"
   setup_limits
   sinks="$P_ASAP $P_VM"
+  [ "$VM_TMPFS" = 1 ] && sinks="$sinks $P_VMT"
   start_reference "$start_ms"
   if [ "$EXACT" = 1 ]; then
   sinks="$sinks $P_PROM"
@@ -310,19 +344,22 @@ start() {
     --query.max-samples=10000000000 --query.timeout=2m --log.level=warn
   fi
   spawn victoria-metrics "$BIN_DIR/victoria-metrics-v$VM_VERSION" -storageDataPath="$VM_DATA_DIR" \
-    -httpListenAddr=127.0.0.1:$P_VM -retentionPeriod=2d -search.latencyOffset=${QUERY_DELAY_S}s \
-    -search.maxQueryDuration=600s -search.maxSamplesPerQuery=100000000000 \
-    -search.maxSamplesPerSeries=1000000000 -loggerLevel=WARN
+    -httpListenAddr=127.0.0.1:$P_VM "${VM_FLAGS[@]}"
+  [ "$VM_TMPFS" = 1 ] && spawn victoria-metrics-tmpfs "$BIN_DIR/victoria-metrics-v$VM_VERSION" \
+    -storageDataPath="$VMT_DATA_DIR" -httpListenAddr=127.0.0.1:$P_VMT "${VM_FLAGS[@]}"
   RUST_LOG=warn spawn data_plane "$BIN_DIR/data_plane" --plan "$PREP/backend/plan.json" \
     --prometheus-url http://127.0.0.1:9 --listen 127.0.0.1:$P_ASAP --no-forward \
     --allowed-lateness-ms 2000 --stream-start-ms "$start_ms" --view-dir "$ASAP_VIEW_DIR" $DATA_PLANE_ARGS
   [ "$EXACT" = 1 ] && wait_http http://127.0.0.1:$P_PROM/-/ready
   wait_http http://127.0.0.1:$P_VM/health
+  [ "$VM_TMPFS" = 1 ] && wait_http http://127.0.0.1:$P_VMT/health
   wait_http http://127.0.0.1:$P_ASAP/-/ready
   spawn proxy-asap python3 "$LIVE/proxy.py" --name ASAP --listen 127.0.0.1:$X_ASAP \
     --upstream http://127.0.0.1:$P_ASAP --log "$LOGS/requests-asap.jsonl"
   spawn proxy-vm python3 "$LIVE/proxy.py" --name VictoriaMetrics --listen 127.0.0.1:$X_VM \
     --upstream http://127.0.0.1:$P_VM --log "$LOGS/requests-vm.jsonl"
+  [ "$VM_TMPFS" = 1 ] && spawn proxy-vm-tmpfs python3 "$LIVE/proxy.py" --name "VictoriaMetrics (memory disk)" \
+    --listen 127.0.0.1:$X_VMT --upstream http://127.0.0.1:$P_VMT --log "$LOGS/requests-vm-tmpfs.jsonl"
   [ "$EXACT" = 1 ] && spawn proxy-prometheus python3 "$LIVE/proxy.py" --name "Prometheus (exact)" \
     --listen 127.0.0.1:$X_PROM --upstream http://127.0.0.1:$P_PROM --log "$LOGS/requests-prometheus.jsonl"
   # One feeder per sink (per shard), the same seed and start: identical samples, real time.
@@ -334,6 +371,8 @@ start() {
   spawn ingest-exporter python3 "$LIVE/ingest_exporter.py" --listen 127.0.0.1:19724 \
     $(feeder_roles $P_ASAP | while read -r r _; do echo --feeder-log "asap=$LOGS/$r.log"; done) \
     $(feeder_roles $P_VM | while read -r r _; do echo --feeder-log "victoriametrics=$LOGS/$r.log"; done) \
+    $( [ "$VM_TMPFS" = 1 ] && feeder_roles $P_VMT | while read -r r _; do echo --feeder-log "victoriametrics-tmpfs=$LOGS/$r.log"; done) \
+    $( [ "$VM_TMPFS" = 1 ] && echo --vm-tmpfs http://127.0.0.1:$P_VMT ) \
     --gauge "$INGEST_GAUGE" --series-query "$INGEST_SERIES_QUERY" --count-query "$INGEST_COUNT_QUERY" \
     --asap http://127.0.0.1:$P_ASAP --vm http://127.0.0.1:$P_VM --delay-s "$QUERY_DELAY_S" \
     --expected "$( [ -n "$INGEST_COUNT_QUERY" ] && python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["data_facts"]["series"]["leaf_count"] * m["samples_per_sec_per_series"] * 300)' "$PREP/manifest.json" || echo 0)"
@@ -341,7 +380,8 @@ start() {
   if [ "$LIMITS" = 1 ]; then
     spawn limits-exporter python3 "$LIVE/limits_exporter.py" --listen 127.0.0.1:19726 \
       --engine "asap=/sys/fs/cgroup/asap-limits/asap,$LIVE/mnt/asap,$LOGS/data_plane.log" \
-      --engine "victoriametrics=/sys/fs/cgroup/asap-limits/victoriametrics,$LIVE/mnt/victoriametrics,$LOGS/victoria-metrics.log"
+      --engine "victoriametrics=/sys/fs/cgroup/asap-limits/victoriametrics,$LIVE/mnt/victoriametrics,$LOGS/victoria-metrics.log" \
+      $( [ "$VM_TMPFS" = 1 ] && echo --engine "victoriametrics-tmpfs=/sys/fs/cgroup/asap-limits/victoriametrics-tmpfs,$VMT_MNT,$LOGS/victoria-metrics-tmpfs.log" )
   fi
   "$0" watchdog
   # START_LOAD_USERS=N: the query load runs from the start (queries from second 0, as in the plan).
@@ -362,6 +402,8 @@ status() {
   done
   curl -s http://127.0.0.1:$P_ASAP/metrics | grep -E '^asap_(samples_total|precompute_backlog_windows|watermark_lag_seconds|samples_queued)' | head -8 || true
   curl -s http://127.0.0.1:$P_VM/metrics | grep -E '^vm_rows_inserted_total\{type="promremotewrite"\}' || true
+  [ "$VM_TMPFS" = 1 ] && { curl -s http://127.0.0.1:$P_VMT/metrics | grep -E '^vm_rows_inserted_total\{type="promremotewrite"\}' | sed 's/^/memory disk: /'
+    df -h --output=used,size,target "$VMT_MNT" | tail -1; } || true
   python3 "$LIVE/verify.py" --logs "$LOGS" --since-minutes 10 --brief
 }
 
@@ -371,6 +413,7 @@ case "${1:-status}" in
   status) status ;;
   verify) python3 "$LIVE/verify.py" --logs "$LOGS" "${@:2}" ;;
   compare) python3 "$LIVE/compare.py" --asap http://127.0.0.1:$P_ASAP --vm http://127.0.0.1:$P_VM \
+             $( [ "$VM_TMPFS" = 1 ] && echo --vm-tmpfs http://127.0.0.1:$P_VMT ) \
              --exact http://127.0.0.1:$P_PROM --queries "$PREP/queries.json" "${@:2}" ;;
   browse) # A headless browser holding the dashboard open (auto-refresh), with screenshots.
           [ -d "$LIVE/.pylib/playwright" ] || sudo -n docker run --rm -v "$LIVE:/live" \
@@ -384,18 +427,17 @@ case "${1:-status}" in
           if [ -f "$PIDS/victoria-metrics" ]; then kill "$(cat "$PIDS/victoria-metrics")" 2>/dev/null || true
             while kill -0 "$(cat "$PIDS/victoria-metrics")" 2>/dev/null; do sleep 0.5; done; rm -f "$PIDS/victoria-metrics"; fi
           spawn victoria-metrics "$BIN_DIR/victoria-metrics-v$VM_VERSION" -storageDataPath="$VM_DATA_DIR" \
-            -httpListenAddr=127.0.0.1:$P_VM -retentionPeriod=2d -search.latencyOffset=${QUERY_DELAY_S}s \
-            -search.maxQueryDuration=600s -search.maxSamplesPerQuery=100000000000 \
-            -search.maxSamplesPerSeries=1000000000 -loggerLevel=WARN
+            -httpListenAddr=127.0.0.1:$P_VM "${VM_FLAGS[@]}"
           wait_http http://127.0.0.1:$P_VM/health
           resume_feeder $P_VM
           annotate "VictoriaMetrics restarted as v$VM_VERSION (same flags and data directory)" ;;
-  resume-feeders) for sink in $P_ASAP $P_VM $P_PROM; do resume_feeder $sink; done ;;
+  resume-feeders) for sink in $P_ASAP $P_VM $P_PROM $P_VMT; do resume_feeder $sink; done ;;
   load) # The query load (the planned queries at their intervals, both engines alike).
           case "${2:-}" in
             on) users=${3:-${LOAD_USERS:-8}}
                 spawn query-load python3 "$LIVE/query_load.py" --queries "$PREP/queries.json" \
                   --engine "asap=http://127.0.0.1:$P_ASAP" --engine "victoriametrics=http://127.0.0.1:$P_VM" \
+                  $( [ "$VM_TMPFS" = 1 ] && echo --engine "victoriametrics-tmpfs=http://127.0.0.1:$P_VMT" ) \
                   --users "$users" --delay-s "$QUERY_DELAY_S" --timeout-s 600 --listen 127.0.0.1:19725 \
                   --log "$LOGS/query-load.jsonl" --accuracy-textfile "$MON/textfile/asap_demo.prom" \
                   --ingest-metrics http://127.0.0.1:19724/metrics
@@ -431,7 +473,7 @@ case "${1:-status}" in
           done ;;
   pin) for f in "$PIDS"/*; do role=$(basename "$f"); taskset -apc "$(cpus_of "$role")" "$(cat "$f")" >/dev/null && echo "$role -> $(cpus_of "$role")"; done ;;
   reset) stop_all; rm -rf "$DATA"
-         for e in asap victoriametrics; do
+         for e in asap victoriametrics victoriametrics-tmpfs; do
            if mountpoint -q "$LIVE/mnt/$e"; then sudo -n umount "$LIVE/mnt/$e"; fi
            rm -f "$LIVE/disk/$e.img"; "$CGL" remove "$e" 2>/dev/null || true
          done

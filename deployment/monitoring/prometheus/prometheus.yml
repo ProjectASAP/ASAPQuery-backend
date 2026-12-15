@@ -31,7 +31,7 @@ scrape_configs:
     static_configs: [{targets: ["127.0.0.1:19500"], labels: {arm: victoriametrics}}]
   - job_name: prometheus_reference
     static_configs: [{targets: ["127.0.0.1:19100"], labels: {arm: prometheus}}]
-  # Live demo (run_live_demo.sh): the three engines, the logging proxies
+  # Live demo (run_live_demo.sh): the engines, the logging proxies
   # Grafana queries them through, and Grafana's own metrics.
   - job_name: asap_live
     scrape_interval: 5s
@@ -39,12 +39,16 @@ scrape_configs:
   - job_name: vm_live
     scrape_interval: 5s
     static_configs: [{targets: ["127.0.0.1:19712"], labels: {arm: victoriametrics}}]
+  # VictoriaMetrics with its data on a memory disk (run_live_demo.sh VM_TMPFS=1).
+  - job_name: vm_tmpfs_live
+    scrape_interval: 5s
+    static_configs: [{targets: ["127.0.0.1:19715"], labels: {arm: victoriametrics-tmpfs}}]
   - job_name: prometheus_live
     static_configs: [{targets: ["127.0.0.1:19713"], labels: {arm: prometheus}}]
   - job_name: live_proxy
     scrape_interval: 5s
     metrics_path: /proxy/metrics
-    static_configs: [{targets: ["127.0.0.1:19721", "127.0.0.1:19722", "127.0.0.1:19723"]}]
+    static_configs: [{targets: ["127.0.0.1:19721", "127.0.0.1:19722", "127.0.0.1:19723", "127.0.0.1:19727"]}]
   - job_name: grafana
     static_configs: [{targets: ["127.0.0.1:13000"]}]
   - job_name: live_ingest

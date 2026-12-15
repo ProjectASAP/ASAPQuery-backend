@@ -16,6 +16,12 @@ datasources:
     access: proxy
     url: http://127.0.0.1:19722
     jsonData: {httpMethod: POST, timeInterval: 15s, prometheusType: Prometheus, incrementalQuerying: false, cacheLevel: None, timeout: 120}
+  - name: VictoriaMetrics (memory disk)
+    uid: live-vm-tmpfs
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:19727
+    jsonData: {httpMethod: POST, timeInterval: 15s, prometheusType: Prometheus, incrementalQuerying: false, cacheLevel: None, timeout: 120}
   - name: Prometheus (exact)
     uid: live-exact
     type: prometheus

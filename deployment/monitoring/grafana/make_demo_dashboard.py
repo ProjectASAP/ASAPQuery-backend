@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Write dashboards/asap-demo.json, the presentation dashboard: ASAP vs
-VictoriaMetrics only (no Prometheus), resource usage only (no prices).
+VictoriaMetrics only (no Prometheus), resource usage only (no prices). With
+--vm-tmpfs-bytes, VictoriaMetrics with its data on a memory disk (tmpfs, engine
+victoriametrics-tmpfs) is shown right after VictoriaMetrics: its tmpfs data counts
+in its memory, and its disk is 0.
 
     make_demo_dashboard.py --prep eval/demo/live/prep-asap-demo-s10000
 
@@ -25,7 +28,11 @@ ASAP = {"type": "prometheus", "uid": "live-asap"}
 VM = {"type": "prometheus", "uid": "live-vm"}
 MON = {"type": "prometheus", "uid": "monprom"}
 EXP = "from 3-round experiment"
-COLORS = {"ASAP": "green", "VictoriaMetrics": "purple"}
+# Every panel lists ASAP first and VictoriaMetrics after; the memory-disk variant follows
+# VictoriaMetrics. Its color override comes after VictoriaMetrics', whose pattern matches it too.
+COLORS = {"ASAP": "green", "VictoriaMetrics": "purple", "VictoriaMetrics (memory disk)": "orange"}
+ENGINE_PATTERNS = {"ASAP": "ASAP|asap", "VictoriaMetrics": "VictoriaMetrics|victoriametrics",
+                   "VictoriaMetrics (memory disk)": r"VictoriaMetrics \(memory disk\)|victoriametrics-tmpfs"}
 
 
 def plan_summary(prep, queries):
@@ -88,6 +95,8 @@ def main():
     ap.add_argument("--memory-bytes", type=int, help="the enforced memory limit per engine (page cache included)")
     ap.add_argument("--disk-bytes", type=int, help="the size of each engine's own data filesystem")
     ap.add_argument("--vm-version", default="v1.156.0")
+    ap.add_argument("--vm-tmpfs-bytes", type=int,
+                    help="also show VictoriaMetrics with its data on a memory disk (tmpfs) of at most this size")
     ap.add_argument("--run-start-ms", type=int, help="the dashboard's time range starts here (cumulative totals)")
     ap.add_argument("--planner-dir", type=Path, help="eval/demo/live/planner: report.json, cost_inputs.json, planning.json")
     ap.add_argument("--out", default=str(Path(__file__).parent / "dashboards" / "asap-demo.json"))
@@ -137,7 +146,8 @@ def main():
             d["format"] = fmt
         return d
 
-    eng_colors = [{"matcher": {"id": "byRegexp", "options": f"^({n}|{n.lower()}).*"},
+    tmpfs = args.vm_tmpfs_bytes is not None
+    eng_colors = [{"matcher": {"id": "byRegexp", "options": f"^({ENGINE_PATTERNS[n]}).*"},
                    "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": c}}]}
                   for n, c in COLORS.items()]
     ref_line = {"matcher": {"id": "byName", "options": f"query delay ({delay} s)"},
@@ -212,7 +222,10 @@ def main():
                   + "; feeders, the reference VictoriaMetrics and monitoring run on other CPUs.")
     else:
         limits = f"Each engine runs on its own **{args.cores}-core** cpuset."
-    text = f"""**Same input, same queries, same cores.** {total_series:,} series in {len(per_metric)} metrics ({', '.join(metrics)}), {'/'.join(str(r) for r in rates)} sample/s per series ({total_rate:,} samples/s per engine), sent in real time by the same paced feeders per engine with identical samples. {limits} **ASAP**: `data_plane` executing ASAPPlanner's plan (nothing forwarded). **VictoriaMetrics** {args.vm_version} single-node, default settings, no stream aggregation. Every query is sent at its own interval by the simulated users, **{delay} s** after its evaluation time; before a window fills, both engines answer from the samples there are (as PromQL does).
+    tmpfs_text = (f" **VictoriaMetrics (memory disk)**: the same binary, flags and limits, with its data directory on a "
+                  f"tmpfs of at most {args.vm_tmpfs_bytes / 2**30:.0f} GiB; its data counts in its memory, and its "
+                  f"disk is 0." if tmpfs else "")
+    text = f"""**Same input, same queries, same cores.** {total_series:,} series in {len(per_metric)} metrics ({', '.join(metrics)}), {'/'.join(str(r) for r in rates)} sample/s per series ({total_rate:,} samples/s per engine), sent in real time by the same paced feeders per engine with identical samples. {limits} **ASAP**: `data_plane` executing ASAPPlanner's plan (nothing forwarded). **VictoriaMetrics** {args.vm_version} single-node, default settings, no stream aggregation.{tmpfs_text} Every query is sent at its own interval by the simulated users, **{delay} s** after its evaluation time; before a window fills, both engines answer from the samples there are (as PromQL does).
 
 | | window | asked | engines | query |
 |---|---|---|---|---|
@@ -252,7 +265,9 @@ def main():
         t('live_cgroup_memory_bytes{kind="working_set"}', "{{engine}} working set", "A", False),
         t('live_cgroup_memory_bytes{kind="anon"}', "{{engine}} anon", "B", False)], "bytes",
         "total = the cgroup's memory.current (anon, page cache and kernel; what memory.max limits); "
-        "working set = memory.current - inactive_file; anon = memory.stat anon (the harness definitions).",
+        "working set = memory.current - inactive_file; anon = memory.stat anon (the harness definitions)."
+        + (" VictoriaMetrics (memory disk): its data on tmpfs is in total and working set (shmem), not in anon."
+           if tmpfs else ""),
         minimum=0, overrides=eng_colors + [
             {"matcher": {"id": "byRegexp", "options": ".* total$"},
              "properties": [{"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [10, 6]}}]},
@@ -262,9 +277,18 @@ def main():
         t('max by (engine) (live_data_fs_written_bytes_total)', "{{engine}}", "A", False)], "bytes",
         "Bytes the engine's cgroup wrote to its own data filesystem (cgroup io.stat wbytes of that device). "
         "The cgroups are made anew at each run's start, so this counts from second 0 and survives process "
-        "restarts.",
+        "restarts." + (" VictoriaMetrics (memory disk) writes no disk: 0." if tmpfs else ""),
         minimum=0), 8)
     y += 8
+    if tmpfs:
+        add(stat("Disk in use now", 0, 12, [
+            t('max by (engine) (live_disk_used_bytes)', "{{engine}}")], "bytes",
+            "Bytes in use on each engine's data filesystem. VictoriaMetrics (memory disk) keeps its data on a tmpfs, "
+            "so its disk is 0.", 1), 4)
+        add(stat("VictoriaMetrics (memory disk): data on tmpfs, counted in memory", 12, 12, [
+            t('max by (engine) (live_data_tmpfs_bytes)', "{{engine}}")], "bytes",
+            "Bytes of VictoriaMetrics' data on its tmpfs. Its memory total above already includes them.", 1), 4)
+        y += 4
     add(timeseries("Requests since the start, by outcome", 0, 12, [
         t('sum by (engine, outcome) (live_load_requests_total)', "{{engine}} {{outcome}}", "A", False)], "short",
         "Cumulative request classes: answered_ok (on time and within 5%), inaccurate (missing samples / "
@@ -289,11 +313,15 @@ def main():
         lat_targets = ([t(hq(0.5, "asap"), "ASAP p50", "A", False), t(hq(0.99, "asap"), "ASAP p99", "B", False)]
                        if asap_runs else []) + [
             t(hq(0.5, "victoriametrics"), "VictoriaMetrics p50", "C", False),
-            t(hq(0.99, "victoriametrics"), "VictoriaMetrics p99", "D", False)]
+            t(hq(0.99, "victoriametrics"), "VictoriaMetrics p99", "D", False)] + ([
+                t(hq(0.5, "victoriametrics-tmpfs"), "VictoriaMetrics (memory disk) p50", "E", False),
+                t(hq(0.99, "victoriametrics-tmpfs"), "VictoriaMetrics (memory disk) p99", "F", False)] if tmpfs else [])
         err_targets = ([t(f'asap_demo_accuracy_max_rel_error{{engine="asap", query="{q["id"]}"}}', "ASAP error", "A",
                           False)] if asap_runs else []) + [
             t(f'asap_demo_accuracy_max_rel_error{{engine="victoriametrics", query="{q["id"]}"}}',
-              "VictoriaMetrics error", "B", False)]
+              "VictoriaMetrics error", "B", False)] + ([
+                t(f'asap_demo_accuracy_max_rel_error{{engine="victoriametrics-tmpfs", query="{q["id"]}"}}',
+                  "VictoriaMetrics (memory disk) error", "C", False)] if tmpfs else [])
         # One row per query: latency on the left, error on the right.
         add(timeseries(f"{name} · latency · {q['promql']}", 0, 12, lat_targets, "s",
             f"Latency p50/p99 over 5 min of answered requests from the simulated users (log scale); "
@@ -334,11 +362,15 @@ def main():
         t('sum by (engine, outcome) (live_load_requests_total)', "{{engine}} {{outcome}}")], "short", "",
         eng_colors + [{"matcher": {"id": "byRegexp", "options": ".*(timeout|rejected|partial|inaccurate.*|slow)$"},
                        "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "red"}}]}]), 8)
+    vm_jobs = [("vm_live", "", "")] + ([("vm_tmpfs_live", "memory disk: ", "T")] if tmpfs else [])
     add(bars("VictoriaMetrics self-protection since the start", 12, 12, [
-        t('sum(vm_concurrent_select_limit_reached_total{job="vm_live"})', "select concurrency limit reached", "A"),
-        t('sum(vm_concurrent_select_limit_timeout_total{job="vm_live"})', "select queued past maxQueueDuration", "B"),
-        t('sum(vm_concurrent_insert_limit_reached_total{job="vm_live"})', "insert concurrency limit reached", "C"),
-        t('sum(vm_rows_ignored_total{job="vm_live"})', "rows ignored", "D"),
+        t(f'sum({metric}{{job="{job}"}})', f"{prefix}{what}", f"{ref}{suffix}")
+        for job, prefix, suffix in vm_jobs
+        for metric, what, ref in (
+            ("vm_concurrent_select_limit_reached_total", "select concurrency limit reached", "A"),
+            ("vm_concurrent_select_limit_timeout_total", "select queued past maxQueueDuration", "B"),
+            ("vm_concurrent_insert_limit_reached_total", "insert concurrency limit reached", "C"),
+            ("vm_rows_ignored_total", "rows ignored", "D"))] + [
         t('sum by (engine) (live_cgroup_memory_events_total{event="oom_kill"})', "{{engine}} OOM kills", "E"),
         t('sum by (engine) (live_enospc_total)', "{{engine}} ENOSPC", "F")], "short",
         "Counters since each process started.", []), 8)

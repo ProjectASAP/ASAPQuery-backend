@@ -1,6 +1,6 @@
 #!/bin/bash
-# Build the paced feeder (with campaign/paced-feeder-realistic.diff applied, for
-# FEEDER_VALUES=realistic), this repository's data_plane and control_plane, and
+# Build the paced feeder (ASAPQuery 5f0f00ab with campaign/paced-feeder-realistic.diff applied: label
+# values, and the values of FEEDER_VALUES=zipf|realistic), this repository's data_plane and control_plane, and
 # optionally ASAPQuery's query engine, and install the binaries into $BIN_DIR.
 #   ASAPQ_BENCH, BIN_DIR   required (see eval/README.md)
 #   ASAP_PLANNER_DIR       optional: also build the Planner's random-workload example
@@ -10,9 +10,15 @@ set -euo pipefail
 [ -n "${BENCH_ENV:-}" ] && [ -f "$BENCH_ENV" ] && source "$BENCH_ENV"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ASAPQ_BENCH/target}
 mkdir -p "$BIN_DIR"
+# campaign/paced-feeder-realistic.diff applies to this ASAPQuery commit only.
+ASAPQUERY_COMMIT=5f0f00abf31e40a21ebc87a40ba0449796c63b06
+have=$(git -C "$ASAPQ_BENCH/ASAPQuery" rev-parse HEAD)
+[ "$have" = "$ASAPQUERY_COMMIT" ] || { echo "ASAPQuery is at $have, not $ASAPQUERY_COMMIT (see eval/README.md)" >&2; exit 1; }
 set -x
 FEEDER=$ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources
-patch -p0 -N -s -d "$FEEDER" < "$ASAPQ_BENCH/campaign/paced-feeder-realistic.diff" || true   # already applied: skipped
+DIFF=$ASAPQ_BENCH/campaign/paced-feeder-realistic.diff
+# Applied once: a second run finds it applied (the reverse applies) and skips it; any other failure stops.
+patch -p0 -R -s -f --dry-run -d "$FEEDER" < "$DIFF" >/dev/null 2>&1 || patch -p0 -N -s -d "$FEEDER" < "$DIFF"
 (cd "$FEEDER/paced-feeder" && cargo build --release)
 install -m 0755 "$CARGO_TARGET_DIR/release/paced_feeder" "$BIN_DIR/"
 (cd "$ASAPQ_BENCH/backend" && cargo build --release -p control_plane -p data_plane)

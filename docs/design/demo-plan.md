@@ -416,3 +416,52 @@ recording mock that can accept, fail N times or hold requests.
 
 All existing data plane tests run with forward mode off and must pass
 unchanged.
+
+### 10.2 VictoriaMetrics with its data on a memory disk
+
+Question: is VictoriaMetrics slow because it reads its data from disk? The
+memory-disk variant answers it. VictoriaMetrics runs with the same binary,
+flags and thread limits, with its data directory (data, index and caches)
+on a tmpfs. The tmpfs pages count in its memory, and its disk is 0. The live
+demo runs the variant with `VM_TMPFS=1` (`eval/demo/run_live_demo.sh`), as
+"VictoriaMetrics (memory disk)" right after VictoriaMetrics.
+
+The numbers below come from the intent evaluation harness, not from the
+live demo. Each system ran alone on a whole machine with 56 hardware
+threads and 251 GB of memory, and got the same queries in rounds after 1 h
+of history: 90 rounds at the base scale, and 60 rounds at 4x the series and
+4x the sample rate. Each row gives the range over its runs: 3 runs per row, and 5 for the
+memory disk with 32 workers at the base scale. "Workers per query" is
+VictoriaMetrics' limit: 32, its default, or 14. Latency is per round of
+queries; CPU is the total over the run, and per round that ran.
+
+Base scale:
+
+| System | Workers per query | Latency p50 / p99 | Rounds | CPU, core-s (per round) | Peak memory | Disk |
+| --- | --- | --- | --- | --- | --- | --- |
+| ASAP | | 0.16 / 0.22 s | 90/90 | 314–318 (3.5) | 1.34–1.35 GiB | 0.02 GiB |
+| VictoriaMetrics | 14 | 2.2–2.4 / 2.9–3.6 s | 90/90 | 1,374–1,481 (15.3–16.5) | 4.3 GiB | 2.7 GiB |
+| VictoriaMetrics (memory disk) | 14 | 2.5–2.6 / 3.2 s | 90/90 | 1,627–1,684 (18.1–18.7) | 4.3–5.4 GiB, of it 2.6–2.7 GiB data on tmpfs | 0 |
+| VictoriaMetrics (memory disk) | 32 | 2.0–2.5 / 2.6–3.1 s | 90/90 | 2,302–3,000 (25.6–33.3) | 4.2–5.4 GiB, of it 2.7–4.1 GiB data on tmpfs | 0 |
+
+4x scale:
+
+| System | Workers per query | Latency p50 / p99 | Rounds | CPU, core-s (per round) | Peak memory | Disk |
+| --- | --- | --- | --- | --- | --- | --- |
+| ASAP | | 0.69–0.72 / 0.85–0.88 s | 60/60 | 600–676 (10.0–11.3) | 4.7–4.8 GiB | 0.06 GiB |
+| VictoriaMetrics | 32 | 9.5–11.2 / 49–95 s | 29–34/60 | 4,809–4,844 (142.5–166.1) | 14.4–15.2 GiB | 10.2–10.6 GiB |
+| VictoriaMetrics | 14 | 12.2–13.6 / 41–49 s | 27–28/60 | 2,924–3,278 (105.7–117.1) | 15.5–15.8 GiB | 10.7 GiB |
+| VictoriaMetrics (memory disk) | 32 | 8.7–9.9 / 40–41 s | 35–49/60 | 5,462–6,520 (133.1–156.1) | 14.0–14.9 GiB, of it 10.5 GiB data on tmpfs | 0 |
+| VictoriaMetrics (memory disk) | 14 | 8.5–8.8 / 26–40 s | 43–48/60 | 3,519–3,894 (81.1–81.8) | 14.1–14.3 GiB, of it 10.5–10.6 GiB data on tmpfs | 0 |
+
+- At the base scale the memory disk barely changes VictoriaMetrics'
+  latency: p50 2.0–2.6 s with the memory disk, 2.2–2.4 s on disk, against
+  0.16 s for ASAP. VictoriaMetrics is bound by computing the queries, not by
+  reading the disk.
+- At 4x the memory disk lets VictoriaMetrics finish 35–49 of the 60 rounds
+  instead of 27–34, but its p50 stays at 8.5–9.9 s. ASAP finishes all 60
+  rounds at a p50 of 0.7 s, with 10.0–11.3 core-s per round against
+  81.1–156.1 for VictoriaMetrics on the memory disk (about 1/7 to 1/15).
+- VictoriaMetrics' peak memory stays about 3 times ASAP's with its data in
+  memory: 14.0–14.9 GiB against 4.7–4.8 GiB at 4x, 4.2–5.4 GiB against
+  1.3 GiB at the base scale.
