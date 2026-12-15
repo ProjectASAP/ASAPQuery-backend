@@ -1,7 +1,7 @@
 use asap_planner::InstallablePlan;
 
-/// The installed plan's version for the workload: a counter the installer
-/// increments per install.
+/// The installed plan's version for the workload. v1 installs one plan,
+/// as `PlanId(1)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PlanId(pub u64);
 
@@ -13,8 +13,8 @@ pub struct InstalledPlan {
     pub plan: InstallablePlan,
 }
 
-/// Why an engine refused a plan; the installer keeps the current plan and
-/// logs `message`.
+/// Why an engine refused a plan; the installer stops and returns it to its
+/// caller.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct InstallError {

@@ -27,8 +27,8 @@ pub enum EngineQueryResult {
     NotReady,
 }
 
-/// A query the engine failed to run. The dispatcher logs and counts it, and
-/// the query falls back.
+/// A query the engine failed to run; the query falls back, with `message`
+/// as the reason.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct QueryEngineError {
