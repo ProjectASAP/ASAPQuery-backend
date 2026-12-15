@@ -881,6 +881,41 @@ async fn forward_path(
     response
 }
 
+/// The OTLP label options of a data plane given `--otlp-promote-resource-attributes`
+/// `flag` (names trimmed, empty ones dropped) and its collector-views
+/// `file`, if any. Without a file, the flag's names are promoted (a
+/// raw-only deployment follows Prometheus' `promote_resource_attributes`).
+/// With one, the file's list is: the collector labels its states' series
+/// by it, so raw samples must be labelled alike; a flag naming other
+/// attributes (in any order) is an error.
+pub fn otlp_label_options(
+    flag: &[String],
+    file: Option<&asap_collector_contract::views_file::CollectorViewsFile>,
+) -> anyhow::Result<otlp::LabelOptions> {
+    let flag: Vec<String> = flag
+        .iter()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let Some(file) = file else {
+        return Ok(otlp::LabelOptions {
+            promote_resource_attributes: flag,
+        });
+    };
+    let promoted = &file.promote_resource_attributes;
+    let flag_set: std::collections::BTreeSet<&String> = flag.iter().collect();
+    let promoted_set: std::collections::BTreeSet<&String> = promoted.iter().collect();
+    if !flag.is_empty() && flag_set != promoted_set {
+        anyhow::bail!(
+            "--otlp-promote-resource-attributes {flag:?} differs from the collector-views \
+             file's promote_resource_attributes {promoted:?}: leave the flag out or make it equal"
+        );
+    }
+    Ok(otlp::LabelOptions {
+        promote_resource_attributes: promoted.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,19 +930,4 @@ mod tests {
         );
         assert_eq!(header_value("bad\nlabel é"), "bad?label ?");
     }
-}
-
-/// The OTLP label options of a data plane given `--otlp-promote-resource-attributes`
-/// `flag` (names trimmed, empty ones dropped) and its collector-views
-/// `file`, if any.
-pub fn otlp_label_options(
-    flag: &[String],
-    file: Option<&asap_collector_contract::views_file::CollectorViewsFile>,
-) -> anyhow::Result<otlp::LabelOptions> {
-    let _ = flag;
-    Ok(otlp::LabelOptions {
-        promote_resource_attributes: file
-            .map(|file| file.promote_resource_attributes.clone())
-            .unwrap_or_default(),
-    })
 }
