@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use asap_planner::{InstallablePlan, PlanningWorkload};
 use clap::Parser;
-use control_plane::collector_views::{capabilities_from_json, collector_sub_dag};
+use control_plane::collector_views::{
+    capabilities_from_json, collector_sub_dag, distinct_match_keys,
+};
 use control_plane::{load_plan, plan_workload, save_plan, save_report, DeploymentInputs};
 
 /// Plan a workload with ASAPPlanner and write the selected plan; or, with
@@ -100,6 +102,7 @@ fn main() -> anyhow::Result<()> {
             .filter(|name| !name.is_empty())
             .collect();
         let (file, not_on_collector) = collector_sub_dag(&plan, &capabilities, &promote)?;
+        distinct_match_keys(&file).map_err(anyhow::Error::msg)?;
         let text = serde_json::to_string_pretty(&file)?;
         std::fs::write(out, text).with_context(|| format!("writing {}", out.display()))?;
         for (node, reason) in &not_on_collector {
