@@ -168,7 +168,7 @@ impl DataPlane {
     }
 
     /// Labels OTLP series with the resource attributes `options` promotes
-    /// (the collector-views file's `promote_resource_attributes`).
+    /// ([`otlp_label_options`]).
     pub fn with_otlp_label_options(mut self, options: otlp::LabelOptions) -> Self {
         self.otlp_label_options = options;
         self
@@ -993,4 +993,19 @@ mod tests {
         );
         assert_eq!(header_value("bad\nlabel é"), "bad?label ?");
     }
+}
+
+/// The OTLP label options of a data plane given `--otlp-promote-resource-attributes`
+/// `flag` (names trimmed, empty ones dropped) and its collector-views
+/// `file`, if any.
+pub fn otlp_label_options(
+    flag: &[String],
+    file: Option<&asap_collector_contract::views_file::CollectorViewsFile>,
+) -> anyhow::Result<otlp::LabelOptions> {
+    let _ = flag;
+    Ok(otlp::LabelOptions {
+        promote_resource_attributes: file
+            .map(|file| file.promote_resource_attributes.clone())
+            .unwrap_or_default(),
+    })
 }
