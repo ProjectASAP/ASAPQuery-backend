@@ -349,6 +349,16 @@ impl CollectorStateMetrics {
         });
     }
 
+    /// The count of states with `outcome`, over every view.
+    #[cfg(feature = "test-support")]
+    pub fn outcome_total(&self, outcome: &str) -> u64 {
+        let views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        views
+            .values()
+            .filter_map(|counts| counts.outcomes.get(outcome))
+            .sum()
+    }
+
     /// The `asap_collector_states_*` and `asap_collector_view_windows_total`
     /// series in the Prometheus text format;
     /// nothing before a state arrived.

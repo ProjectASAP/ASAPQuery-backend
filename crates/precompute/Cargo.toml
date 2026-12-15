@@ -32,3 +32,4 @@ tracing.workspace = true
 [dev-dependencies]
 asap_sketchlib.workspace = true
 control_plane = { workspace = true, features = ["test-support"] }
+internal_metrics = { workspace = true, features = ["test-support"] }
