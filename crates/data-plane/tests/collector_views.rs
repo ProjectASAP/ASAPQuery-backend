@@ -1303,3 +1303,42 @@ async fn two_views_differing_only_by_a_label_matcher_keep_their_own_states() {
         assert_eq!(answer, expected, "job {job}");
     }
 }
+
+/// With a collector-views file, its `promote_resource_attributes` is what
+/// the data plane promotes: the flag may repeat it (in any order), and a
+/// flag that differs refuses to start rather than label raw samples unlike
+/// the collector's states.
+#[test]
+fn the_promote_flag_must_equal_the_collector_views_file() {
+    let (plan, _, _, _) = plan();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../control-plane/tests/data/collector-capabilities.json");
+    let capabilities = capabilities_from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let promoted = [
+        "deployment.environment".to_string(),
+        "host.name".to_string(),
+    ];
+    let (file, _) = collector_sub_dag(&plan, &capabilities, &promoted).unwrap();
+    let promotes = |flag: &[&str]| {
+        let flag: Vec<String> = flag.iter().map(|name| name.to_string()).collect();
+        data_plane::otlp_label_options(&flag, Some(&file))
+    };
+    for flag in [&[][..], &["host.name", "deployment.environment"]] {
+        assert_eq!(
+            promotes(flag).unwrap().promote_resource_attributes,
+            promoted,
+            "{flag:?}"
+        );
+    }
+    for flag in [
+        &["host.name"][..],
+        &["deployment.environment", "host.name", "k8s.pod.name"],
+    ] {
+        let error = promotes(flag).unwrap_err().to_string();
+        assert!(
+            error.contains("--otlp-promote-resource-attributes")
+                && error.contains("promote_resource_attributes"),
+            "{flag:?}: {error}"
+        );
+    }
+}
