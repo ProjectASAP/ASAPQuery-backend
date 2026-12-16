@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
 use clap::Parser;
 
 /// jemalloc: Remote Write decoding and query runs allocate many small,
@@ -20,6 +19,7 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[export_name = "_rjem_malloc_conf"]
 static malloc_conf: &[u8] =
     b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:8\0";
+use data_plane::collector_views_file;
 use data_plane::engine::EngineOptions;
 use data_plane::{router, DataPlane, DEFAULT_FORWARD_TIMEOUT};
 use precompute::collector::CollectorViewOptions;
@@ -118,17 +118,12 @@ struct Args {
     /// The collector-views file the control plane wrote for the plan
     /// (`--emit-collector-views`): its views are built by the collector,
     /// whose states arrive on `/v1/metrics`, not by this data plane.
-    /// Refused when it is of another plan.
+    /// Refused when it is of another plan. Saved in `--view-dir`: after a
+    /// restart with another plan, a state that a collector which has not
+    /// reloaded sends under the previous plan's view key marks the windows
+    /// it was for incomplete.
     #[arg(long)]
     collector_views: Option<PathBuf>,
-    /// The collector-views file of the plan installed before this one,
-    /// which collector instances that have not reloaded still run. A state
-    /// they send under a view's old key marks the windows of the views new
-    /// in this plan with its selection incomplete, so those windows are not
-    /// answered without that instance's series. Without it, such states
-    /// are only rejected.
-    #[arg(long, requires = "collector_views")]
-    previous_collector_views: Option<PathBuf>,
     /// A ClickHouse server's HTTP interface base URL: serves ClickHouse's
     /// query route, `/clickhouse/query`, which forwards every query the plan
     /// does not answer to it. Cannot be used with `--no-forward`.
@@ -218,15 +213,6 @@ struct Args {
     view_read: ViewRead,
 }
 
-/// The collector-views file at `path`.
-fn read_views_file(
-    path: &std::path::Path,
-) -> anyhow::Result<asap_collector_contract::views_file::CollectorViewsFile> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -236,7 +222,7 @@ async fn main() -> anyhow::Result<()> {
     let plan = std::fs::read_to_string(&args.plan)?;
     let (mut collector, raw_metrics, views_file) = match &args.collector_views {
         Some(path) => {
-            let file = read_views_file(path)?;
+            let file = collector_views_file::read(path)?;
             (
                 CollectorViewOptions::from(&file),
                 RawMetrics::of_views_file(&file),
@@ -249,14 +235,9 @@ async fn main() -> anyhow::Result<()> {
             None,
         ),
     };
-    if let Some(path) = &args.previous_collector_views {
-        collector.previous_plan_match_keys = read_views_file(path)?
-            .views_by_match_key()
-            .map_err(anyhow::Error::msg)
-            .with_context(|| format!("reading the views of {}", path.display()))?
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
+    if let (Some(file), false) = (&views_file, args.no_view_persistence) {
+        collector.previous_plan_match_keys =
+            collector_views_file::save_installed(&args.view_dir, file)?;
     }
     // Without a collector-views file the flag's names are promoted (a
     // raw-only deployment follows Prometheus' `promote_resource_attributes`).
