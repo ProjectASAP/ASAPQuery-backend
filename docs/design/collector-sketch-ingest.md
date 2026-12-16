@@ -1121,8 +1121,9 @@ pub fn collector_sub_dag(
 CLI:
 `control_plane --plan <plan.json> --collector-capabilities
 <capabilities.json> --emit-collector-views <collector-views.json>`; the data plane takes
-`--collector-views <collector-views.json>`, and after a reinstall
-`--previous-collector-views <the old collector-views.json>` (decision 14).
+`--collector-views <collector-views.json>` and saves it in `--view-dir`,
+where a restart with another plan finds the previous plan's file
+(decision 14).
 
 ## Worked example: q01
 
@@ -1319,17 +1320,25 @@ reach the backend: 50 samples per series per window become one state.
     collector restarts. Until then its states carry the old `plan_id` and
     node ids; the data plane matches by match key, so views the new plan
     kept go on taking them and only states of dropped or changed views are
-    rejected (`unknown_view`). The data plane started with
-    `--previous-collector-views <old collector-views.json>` knows the old
-    plan's match keys. A rejected state under an old key that no installed
-    view has marks incomplete (§8) the windows it overlaps of the views new
+    rejected (`unknown_view`). The data plane saves the collector-views
+    file it runs with as `collector-views.json` in `--view-dir`. When it
+    starts with another plan (another `plan_id`), the saved file becomes
+    `previous-collector-views.json`, whose match keys are the old plan's;
+    a restart with the same plan keeps that file. A rejected state under
+    an old key that no installed view has marks incomplete (§8) the windows it overlaps of the views new
     in this plan with its selection and source metric, so they are not
     answered from the other instances' states alone. A view kept from the
     old plan (its key in both files) takes no old key, so the states of a
     view the reinstall removed mark nothing. Known limits: a key change
     that also changes the selection (`job="a"` widened to `job=~"a|b"`)
-    marks nothing, and without the old file no state marks anything. A live
-    reload is later work.
+    marks nothing. Only one previous plan is kept: after plan A, then B,
+    then C before the collectors reload, the old keys are B's, and states
+    of a collector still on A are only rejected. With
+    `--no-view-persistence` no file is saved and no state marks anything;
+    on the first start over an empty view directory there are no old keys.
+    A wrong previous file (one the collectors never ran) can only mark
+    windows wrongly, which refuses their queries rather than answering them
+    low. A live reload is later work.
 15. **Accept the collector build's dependency weight.** `asap-types` adds
     `serde_json` and `thiserror` 2 and, with one sketchlib pin, no second
     sketchlib. The executor was measured separately (§7).
