@@ -50,7 +50,7 @@ use asap_executor::planner::summary_type::ExactKind;
 use asap_executor::summary_kernels::factory::create_planner_accumulator;
 use asap_executor::values::{Batch, SchemaRef, StateColumn, Value};
 use asap_executor::AggregateCore;
-use common::{ViewStateBatch, MAX_TIME_MS};
+use common::{CollectorViewStates, ViewStateBatch, MAX_TIME_MS};
 use internal_metrics::Metrics;
 use storage::persist::Asapv1Decoder;
 use storage::series_ids::Series;
@@ -195,6 +195,12 @@ struct CollectorView {
     /// beside it (a grouped query's chain keeps its grouping labels).
     columns: Vec<(usize, ColumnKind)>,
 }
+
+/// The most windows of an installed view one state sent under an old key
+/// marks lacking: a state's window is at most this many of the view's
+/// (a key change that narrowed the window that much), and a longer one,
+/// which no collector sends, marks none.
+const MAX_LACKING_WINDOWS_PER_STATE: i64 = 1024;
 
 /// How a collector view's state bytes are read into its kernel.
 enum StateDecoder {
@@ -381,24 +387,36 @@ impl CollectorViews {
     }
 
     /// The states of `batch` that pass every check, decoded, at wall-clock
-    /// time `now_ms`, and the report of those rejected (counted in
-    /// `metrics`, each view and reason logged at most once a minute).
+    /// time `now_ms`; the windows of installed views that states sent under
+    /// a view's old key leave without a series ([`Self::lacking_windows`]);
+    /// and the report of those rejected (counted in `metrics`, each view
+    /// and reason logged at most once a minute).
     pub fn check(
         &self,
         batch: ViewStateBatch<&'static Series>,
         now_ms: i64,
         metrics: &Metrics,
-    ) -> (Vec<ArrivedState>, CollectorStateIngestReport) {
+    ) -> (
+        Vec<ArrivedState>,
+        BTreeSet<ClosedWindow>,
+        CollectorStateIngestReport,
+    ) {
         let mut report = CollectorStateIngestReport::default();
         let mut arrived = Vec::new();
+        let mut lacking = BTreeSet::new();
+        // The installed views each collector instance feeds in this batch.
+        let fed: BTreeSet<(u64, PhysicalASAPNodeId)> = batch
+            .views
+            .iter()
+            .filter_map(|states| {
+                let id = self.installed_view_of(&states.match_key)?;
+                Some((states.collector_instance_id, id))
+            })
+            .collect();
         for states in batch.views {
             // The installed view of the state's key; `None` (counted and
             // logged as one view) when the installed plan has none.
-            let installed = self
-                .view_of_match_key
-                .iter()
-                .find(|(key, _)| *key == states.match_key)
-                .map(|&(_, id)| id);
+            let installed = self.installed_view_of(&states.match_key);
             let collector_instance_id = states.collector_instance_id;
             let mut reject = |reason: &'static str, count: u64, detail: &dyn Fn() -> String| {
                 if count == 0 {
@@ -422,6 +440,7 @@ impl CollectorViews {
                         states.plan_id
                     )
                 });
+                lacking.extend(self.lacking_windows(&states, &fed, now_ms));
                 continue;
             };
             let view = &self.views[&node_id];
@@ -469,7 +488,70 @@ impl CollectorViews {
                 }
             }
         }
-        (arrived, report)
+        (arrived, lacking, report)
+    }
+
+    /// The installed view of states naming `match_key`, if any.
+    fn installed_view_of(&self, match_key: &ViewMatchKey) -> Option<PhysicalASAPNodeId> {
+        self.view_of_match_key
+            .iter()
+            .find(|(key, _)| key == match_key)
+            .map(|&(_, id)| id)
+    }
+
+    /// The windows of installed views that `states`, of no installed view,
+    /// were for: after a reinstall that changed a view's key, an instance
+    /// that has not reloaded the plan sends the view's states under the old
+    /// key, so the view's windows lack that instance's series. A view
+    /// counts when it has the states' selection and source metric (their
+    /// series' `__name__`) and that instance feeds it nothing in the batch
+    /// (one that does has reloaded, and the states are of a view the
+    /// reinstall removed); its windows overlapping each state's window up
+    /// to now count.
+    fn lacking_windows(
+        &self,
+        states: &CollectorViewStates<&'static Series>,
+        fed: &BTreeSet<(u64, PhysicalASAPNodeId)>,
+        now_ms: i64,
+    ) -> Vec<ClosedWindow> {
+        let newest_ms = now_ms.saturating_add(self.max_future_ms).min(MAX_TIME_MS);
+        let mut lacking = Vec::new();
+        for &(ref key, id) in &self.view_of_match_key {
+            if key.selection != states.match_key.selection
+                || fed.contains(&(states.collector_instance_id, id))
+            {
+                continue;
+            }
+            let view = &self.views[&id];
+            // Each distinct window once, however many series it has.
+            let windows: BTreeSet<(i64, i64)> = states
+                .series
+                .iter()
+                .filter(|series| {
+                    series.series.labels().get("__name__") == Some(&view.source_metric)
+                })
+                .flat_map(|series| &series.states)
+                .map(|record| (record.window_start_ms, record.window_end_ms))
+                .filter(|&(start, end)| {
+                    start < end
+                        && start >= -MAX_TIME_MS
+                        && end <= newest_ms
+                        && (end - start) / view.width_ms < MAX_LACKING_WINDOWS_PER_STATE
+                })
+                .collect();
+            for (start, end) in windows {
+                // The view's windows `(e − width, e]` overlapping `(start, end]`.
+                let mut window_end = (start.div_euclid(view.width_ms) + 1) * view.width_ms;
+                while window_end - view.width_ms < end && window_end <= newest_ms {
+                    lacking.push(ClosedWindow {
+                        group: view.group,
+                        end_ms: window_end,
+                    });
+                    window_end += view.width_ms;
+                }
+            }
+        }
+        lacking
     }
 
     fn log_rejection(

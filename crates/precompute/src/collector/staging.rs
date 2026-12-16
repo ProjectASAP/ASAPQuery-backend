@@ -441,8 +441,7 @@ impl Staging {
             return Vec::new();
         }
         let kept_windows = ingestion.kept_windows();
-        let mut marked = Vec::new();
-        for (group, end_ms) in expired {
+        for &(group, end_ms) in &expired {
             let kept = kept_windows.keeps(group, end_ms);
             let keys: Vec<HeldKey> = self
                 .held
@@ -466,11 +465,31 @@ impl Staging {
                         .outcome(held.state.node_id, what, 1);
                 }
             }
-            if kept && self.incomplete.insert((group, end_ms)) {
-                marked.push(ClosedWindow { group, end_ms });
-            }
         }
-        marked
+        self.mark_incomplete(
+            expired
+                .into_iter()
+                .map(|(group, end_ms)| ClosedWindow { group, end_ms }),
+            ingestion,
+        )
+    }
+
+    /// Marks `windows` incomplete, those still kept; returns the ones not
+    /// marked before, for the committer to mark in the store. A record of a
+    /// window marked is not applied.
+    pub fn mark_incomplete(
+        &mut self,
+        windows: impl IntoIterator<Item = ClosedWindow>,
+        ingestion: &Ingestion,
+    ) -> Vec<ClosedWindow> {
+        let kept_windows = ingestion.kept_windows();
+        windows
+            .into_iter()
+            .filter(|window| {
+                kept_windows.keeps(window.group, window.end_ms)
+                    && self.incomplete.insert((window.group, window.end_ms))
+            })
+            .collect()
     }
 
     /// The states staged for `window`, removed, for it to commit; empty
