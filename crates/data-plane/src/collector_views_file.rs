@@ -64,3 +64,15 @@ pub fn save_installed(
         .with_context(|| format!("reading the views of {}", previous_path.display()))?;
     Ok(views.into_iter().map(|(key, _)| key).collect())
 }
+
+/// Starts the data plane through `start`, given the previous plan's match
+/// keys, with `installed` saved in `view_dir` as [`save_installed`] saves
+/// it.
+pub fn start_then_save<T>(
+    view_dir: &Path,
+    installed: &CollectorViewsFile,
+    start: impl FnOnce(Vec<ViewMatchKey>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let previous_plan_match_keys = save_installed(view_dir, installed)?;
+    start(previous_plan_match_keys)
+}
