@@ -22,7 +22,10 @@
 //! Windows closed and not yet refreshed (the precompute backlog) are
 //! bounded by `max_precompute_backlog`: when it is full, the ingest
 //! coordinator waits, the shards' queues fill and Remote Write gets 503
-//! (`max_queued_samples`).
+//! (`max_queued_samples`). In push mode the shards seal a pass's closed
+//! windows in runs of that many, each run once the one before is queued,
+//! so the partials they send ahead of the committer stay bounded however
+//! many windows one watermark closes.
 //!
 //! Each thread records the thread CPU and wall time of its phases in
 //! [`Metrics`], exported on `/metrics`.
@@ -709,6 +712,7 @@ impl InstalledPrecompute {
         let coordinator_shards = shards.clone();
         let collector = Arc::new(collector);
         let coordinator_collector = collector.clone();
+        let seal_batch = options.max_precompute_backlog.max(1);
         std::thread::Builder::new()
             .name("ingest".into())
             .spawn(move || {
@@ -719,6 +723,7 @@ impl InstalledPrecompute {
                     coordinator_shards,
                     command_receiver,
                     jobs,
+                    seal_batch,
                     &ingest_shared,
                     &pushed,
                     &coordinator_collector,
@@ -1199,6 +1204,7 @@ fn serve_ingest(
     shards: Vec<Sender<ShardMessage>>,
     commands: Receiver<Command>,
     jobs: SyncSender<PrecomputeJob>,
+    seal_batch: usize,
     shared: &Shared,
     pushed: &[bool],
     collector: &CollectorViews,
@@ -1385,20 +1391,7 @@ fn serve_ingest(
         }
         closed.extend(ingestion.close());
         let snapshot: RawShards = Arc::new(raw_shards.clone());
-        let sealed: Vec<ClosedWindow> = closed
-            .iter()
-            .copied()
-            .filter(|w| pushed.get(w.group).copied().unwrap_or(false))
-            .collect();
-        if !sealed.is_empty() {
-            let through = ingestion.refreshed_through();
-            for shard in &shards {
-                let _ = shard.send(ShardMessage::Seal {
-                    windows: sealed.clone(),
-                    through: through.clone(),
-                });
-            }
-        }
+        let through = ingestion.refreshed_through();
         // Each closed collector view window's staged states, for the
         // committer to make its rows. A window with none (a feed gap) is
         // stored empty, as an idle window built here is; states coming
@@ -1447,6 +1440,7 @@ fn serve_ingest(
             &closed,
             &snapshot,
             &jobs,
+            (&shards, &through, seal_batch),
             shared,
             pushed,
             &mut collector_states,
@@ -1566,8 +1560,67 @@ fn serve_ingest(
 
 /// Queues a refresh of each of `closed` over `raw_data` (a collector view's
 /// window with its states, from `collector_states`), waiting while the
-/// backlog is full; `false` once the precompute thread has exited.
+/// backlog is full; `false` once the precompute thread has exited. The
+/// shards seal the pushed windows in runs of `seal_batch`
+/// ([`seal_batches`]), each run just before its windows are queued.
 fn queue_refreshes(
+    closed: &[ClosedWindow],
+    raw_data: &RawShards,
+    jobs: &SyncSender<PrecomputeJob>,
+    (shards, through, seal_batch): (&[Sender<ShardMessage>], &[Option<i64>], usize),
+    shared: &Shared,
+    pushed: &[bool],
+    collector_states: &mut HashMap<ClosedWindow, Vec<StagedState>>,
+) -> bool {
+    for (run, seal) in seal_batches(closed, pushed, through, seal_batch) {
+        if let Some((windows, through)) = seal {
+            for shard in shards {
+                let _ = shard.send(ShardMessage::Seal {
+                    windows: windows.clone(),
+                    through: through.clone(),
+                });
+            }
+        }
+        if !queue_jobs(run, raw_data, jobs, shared, pushed, collector_states) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A `Seal`'s windows and `through`.
+type SealMessage = (Vec<ClosedWindow>, Vec<Option<i64>>);
+
+/// `closed` in runs of at most `batch` windows, in order, each with the
+/// `Seal` of its pushed windows (`None`: it has none). Only the last `Seal`
+/// carries `through`: the shards drop the instances of skipped windows
+/// once every closed window is sealed, as with one `Seal` of them all.
+fn seal_batches<'a>(
+    closed: &'a [ClosedWindow],
+    pushed: &[bool],
+    through: &[Option<i64>],
+    batch: usize,
+) -> Vec<(&'a [ClosedWindow], Option<SealMessage>)> {
+    let mut runs: Vec<(&[ClosedWindow], Option<SealMessage>)> = closed
+        .chunks(batch.max(1))
+        .map(|run| {
+            let windows: Vec<ClosedWindow> = run
+                .iter()
+                .copied()
+                .filter(|w| pushed.get(w.group).copied().unwrap_or(false))
+                .collect();
+            let seal = (!windows.is_empty()).then(|| (windows, vec![None; through.len()]));
+            (run, seal)
+        })
+        .collect();
+    if let Some((_, last)) = runs.iter_mut().rev().find_map(|(_, seal)| seal.as_mut()) {
+        *last = through.to_vec();
+    }
+    runs
+}
+
+/// Queues the jobs of `closed`, as [`queue_refreshes`] does.
+fn queue_jobs(
     closed: &[ClosedWindow],
     raw_data: &RawShards,
     jobs: &SyncSender<PrecomputeJob>,
@@ -2401,8 +2454,8 @@ struct WindowTasks {
     next_seq: u64,
     /// Each barrier, after the windows before `seq`.
     barriers: VecDeque<(u64, i64, oneshot::Sender<i64>)>,
-    /// Partials of pushed windows whose job has not come yet.
-    early: Vec<Partial>,
+    /// Partials of pushed windows whose job has not come yet, by window.
+    early: HashMap<ClosedWindow, Vec<Partial>>,
 }
 
 impl WindowTasks {
@@ -2418,7 +2471,7 @@ impl WindowTasks {
             tasks: BTreeMap::new(),
             next_seq: 0,
             barriers: VecDeque::new(),
-            early: Vec::new(),
+            early: HashMap::new(),
         }
     }
 
@@ -2456,8 +2509,7 @@ impl WindowTasks {
             },
         );
         self.next_seq += 1;
-        let early: Vec<Partial> = std::mem::take(&mut self.early);
-        for partial in early {
+        for partial in self.early.remove(&window).unwrap_or_default() {
             self.partial(partial);
         }
     }
@@ -2503,7 +2555,7 @@ impl WindowTasks {
                     computed: partial.sealed_at,
                 },
             ),
-            None => self.early.push(partial),
+            None => self.early.entry(partial.window).or_default().push(partial),
         }
     }
 
@@ -2784,6 +2836,78 @@ mod tests {
         assert_eq!(tasks.next_commit().unwrap().result.unwrap().len(), 3);
     }
 
+    /// A pass's closed windows split into runs of at most the batch size,
+    /// in order; each run's `Seal` holds only its pushed windows, and only
+    /// the last `Seal` carries `through`.
+    #[test]
+    fn a_passs_closed_windows_are_sealed_in_runs() {
+        let closed = [
+            window(0, 10),
+            window(1, 10),
+            window(0, 20),
+            window(0, 30),
+            window(1, 20),
+        ];
+        let through = [Some(30), Some(20)];
+        let runs = seal_batches(&closed, &[true, false], &through, 2);
+        let runs: Vec<(Vec<ClosedWindow>, Option<SealMessage>)> = runs
+            .into_iter()
+            .map(|(run, seal)| (run.to_vec(), seal))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                (
+                    vec![window(0, 10), window(1, 10)],
+                    Some((vec![window(0, 10)], vec![None, None]))
+                ),
+                (
+                    vec![window(0, 20), window(0, 30)],
+                    Some((vec![window(0, 20), window(0, 30)], through.to_vec()))
+                ),
+                (vec![window(1, 20)], None),
+            ]
+        );
+        let one = seal_batches(&closed, &[true, false], &through, 256);
+        assert_eq!(one.len(), 1);
+        assert_eq!(
+            one[0].1,
+            Some((
+                vec![window(0, 10), window(0, 20), window(0, 30)],
+                through.to_vec()
+            ))
+        );
+    }
+
+    /// A shard's partial that comes before its window's job waits for that
+    /// job: another window's job does not take it.
+    #[test]
+    fn an_early_partial_waits_for_its_own_windows_job() {
+        let graph = RefreshTaskGraph {
+            reads: vec![vec![]],
+            serial: vec![false],
+            split_by_series: vec![false],
+        };
+        let mut tasks = WindowTasks::new(graph, 1);
+        let partial = |end_ms| Partial {
+            window: window(0, end_ms),
+            shard: 0,
+            result: Ok(Computed::AlreadyStored),
+            sealed_at: Instant::now(),
+            started: Instant::now(),
+        };
+        tasks.partial(partial(20));
+        tasks.push_window(window(0, 10), Instant::now(), 1);
+        assert!(tasks.next_commit().is_none());
+        tasks.push_window(window(0, 20), Instant::now(), 1);
+        tasks.partial(partial(10));
+        let ends: Vec<i64> = std::iter::from_fn(|| tasks.next_commit())
+            .map(|t| t.window.end_ms)
+            .collect();
+        assert_eq!(ends, [10, 20]);
+        assert!(tasks.early.is_empty());
+    }
+
     /// The running flag clears when an engine thread panics.
     #[test]
     fn running_guard_clears_on_panic() {
@@ -2866,6 +2990,13 @@ mod tests {
     }
 
     fn engine() -> PrecomputeEngine {
+        engine_with(PrecomputeMode::Window, 16)
+    }
+
+    fn engine_with(
+        precompute_mode: PrecomputeMode,
+        max_precompute_backlog: usize,
+    ) -> PrecomputeEngine {
         let options = PrecomputeOptions {
             ingestion: IngestionOptions {
                 allowed_lateness_ms: 0,
@@ -2874,13 +3005,13 @@ mod tests {
             },
             run_memory_limit_bytes: 1 << 30,
             max_queued_samples: 1000,
-            max_precompute_backlog: 16,
+            max_precompute_backlog,
             ingest_threads: 2,
             precompute_threads: 1,
             slow_refreshes: Vec::new(),
             check_task_inputs: false,
             shard_delay_ms: 0,
-            precompute_mode: PrecomputeMode::Window,
+            precompute_mode,
             push_batching: crate::push::MorselBatching::default(),
             precompute_memory_budget_bytes: None,
             panic_in_combine_of_window_end_ms: None,
@@ -2977,5 +3108,48 @@ mod tests {
             assert!(stopped.elapsed() < std::time::Duration::from_secs(10));
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// One watermark closing many more pushed windows than the precompute
+    /// backlog holds stores the same views as one that fits in it: the
+    /// shards seal the windows in runs, and no window or sample is lost.
+    #[tokio::test]
+    async fn pushed_windows_past_the_backlog_store_the_same_views() {
+        use common::PlanId;
+        let mut stored = Vec::new();
+        for backlog in [1, 1000] {
+            let engine = engine_with(PrecomputeMode::Push, backlog);
+            let plan = InstalledPlan {
+                id: PlanId(1),
+                plan: one_query_plan("sum_over_time(data[10s])", false),
+            };
+            assert_eq!(engine.install(plan), Ok(()));
+            let running = engine.installed().unwrap();
+            assert!(running.metrics().push.is_some());
+            assert_eq!(running.try_ingest(samples(600)), Ok(()));
+            running.advance_watermark(600_000).await.unwrap();
+            let stats = running.stats();
+            assert!(stats.windows_refreshed > 1, "{stats:?}");
+            assert_eq!(stats.windows_failed, 0);
+            assert_eq!(stats.samples_dropped_late + stats.samples_merged_late, 0);
+            let views = running.shared.published.snapshot().1.rows();
+            let rows: Vec<(PhysicalASAPNodeId, (i64, i64), Vec<String>)> = views
+                .into_iter()
+                .flat_map(|(view, windows)| {
+                    windows.into_iter().map(move |(range, batches)| {
+                        let rows = batches
+                            .iter()
+                            .flat_map(|b| b.to_rows())
+                            .map(|row| format!("{row:?}"))
+                            .collect();
+                        (view, range, rows)
+                    })
+                })
+                .collect();
+            assert!(rows.iter().any(|(_, _, rows)| !rows.is_empty()));
+            stored.push((stats.windows_refreshed, rows));
+            running.stop();
+        }
+        assert_eq!(stored[0], stored[1]);
     }
 }
