@@ -396,6 +396,7 @@ impl PrecomputeEngine {
             &ingestion,
             &precompute,
             self.options.ingestion.max_future_ms,
+            &self.options.collector.previous_plan_match_keys,
         )?;
         InstalledPrecompute::start(
             ingestion,

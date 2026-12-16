@@ -121,6 +121,14 @@ struct Args {
     /// Refused when it is of another plan.
     #[arg(long)]
     collector_views: Option<PathBuf>,
+    /// The collector-views file of the plan installed before this one,
+    /// which collector instances that have not reloaded still run. A state
+    /// they send under a view's old key marks the windows of the views new
+    /// in this plan with its selection incomplete, so those windows are not
+    /// answered without that instance's series. Without it, such states
+    /// are only rejected.
+    #[arg(long, requires = "collector_views")]
+    previous_collector_views: Option<PathBuf>,
     /// A ClickHouse server's HTTP interface base URL: serves ClickHouse's
     /// query route, `/clickhouse/query`, which forwards every query the plan
     /// does not answer to it. Cannot be used with `--no-forward`.
@@ -210,6 +218,15 @@ struct Args {
     view_read: ViewRead,
 }
 
+/// The collector-views file at `path`.
+fn read_views_file(
+    path: &std::path::Path,
+) -> anyhow::Result<asap_collector_contract::views_file::CollectorViewsFile> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -217,13 +234,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
     let plan = std::fs::read_to_string(&args.plan)?;
-    let (collector, raw_metrics, views_file) = match &args.collector_views {
+    let (mut collector, raw_metrics, views_file) = match &args.collector_views {
         Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            let file: asap_collector_contract::views_file::CollectorViewsFile =
-                serde_json::from_str(&text)
-                    .with_context(|| format!("parsing {}", path.display()))?;
+            let file = read_views_file(path)?;
             (
                 CollectorViewOptions::from(&file),
                 RawMetrics::of_views_file(&file),
@@ -236,6 +249,15 @@ async fn main() -> anyhow::Result<()> {
             None,
         ),
     };
+    if let Some(path) = &args.previous_collector_views {
+        collector.previous_plan_match_keys = read_views_file(path)?
+            .views_by_match_key()
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("reading the views of {}", path.display()))?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+    }
     // Without a collector-views file the flag's names are promoted (a
     // raw-only deployment follows Prometheus' `promote_resource_attributes`).
     let mut otlp_label_options =
