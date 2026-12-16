@@ -220,7 +220,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
     let plan = std::fs::read_to_string(&args.plan)?;
-    let (mut collector, raw_metrics, views_file) = match &args.collector_views {
+    let (collector, raw_metrics, views_file) = match &args.collector_views {
         Some(path) => {
             let file = collector_views_file::read(path)?;
             (
@@ -235,10 +235,6 @@ async fn main() -> anyhow::Result<()> {
             None,
         ),
     };
-    if let (Some(file), false) = (&views_file, args.no_view_persistence) {
-        collector.previous_plan_match_keys =
-            collector_views_file::save_installed(&args.view_dir, file)?;
-    }
     // Without a collector-views file the flag's names are promoted (a
     // raw-only deployment follows Prometheus' `promote_resource_attributes`).
     let mut otlp_label_options =
@@ -249,49 +245,62 @@ async fn main() -> anyhow::Result<()> {
             .map_err(anyhow::Error::msg)?;
     }
     let forward_timeout = Duration::from_secs(args.forward_timeout_seconds);
-    let mut state = DataPlane::with_options(
-        plan,
-        args.prometheus_url,
-        EngineOptions {
-            ingestion: IngestionOptions {
-                allowed_lateness_ms: args.allowed_lateness_ms,
-                max_future_ms: args.max_future_ms,
-                stream_start_ms: args.stream_start_ms,
-                view_retention_margin_ms: args.view_retention_margin_ms,
-                raw_metrics,
+    let view_dir = (!args.no_view_persistence).then_some(args.view_dir);
+    let views_file_dir = view_dir.clone();
+    let start = |previous_plan_match_keys| {
+        DataPlane::with_options(
+            plan,
+            args.prometheus_url,
+            EngineOptions {
+                ingestion: IngestionOptions {
+                    allowed_lateness_ms: args.allowed_lateness_ms,
+                    max_future_ms: args.max_future_ms,
+                    stream_start_ms: args.stream_start_ms,
+                    view_retention_margin_ms: args.view_retention_margin_ms,
+                    raw_metrics,
+                },
+                max_queued_samples: args.max_queued_samples,
+                max_precompute_backlog: args.max_precompute_backlog,
+                ingest_threads: args.ingest_threads,
+                precompute_threads: args.precompute_threads,
+                persist_threads: args.persist_threads,
+                max_persist_backlog_bytes: args.max_persist_backlog_bytes,
+                no_forward: args.no_forward,
+                run_memory_limit_bytes: args.run_memory_limit_bytes,
+                query_threads: args.query_threads,
+                share_one_evaluation_results: !args.no_shared_results,
+                query_time_results_retention_ms: args.query_time_results_retention_ms,
+                query_time_results_max_bytes: args.query_time_results_max_bytes,
+                result_cache: !args.no_result_cache,
+                result_cache_max_bytes: args.result_cache_bytes,
+                view_dir,
+                view_sync_interval_ms: args.view_sync_interval_ms,
+                view_cache_max_bytes: args.view_cache_max_bytes,
+                view_cache_idle_ms: args.view_cache_idle_ms,
+                view_segment_ms: args.view_segment_ms,
+                view_read: args.view_read,
+                precompute_mode: args.precompute_mode,
+                precompute_memory_budget_bytes: args.precompute_memory_budget_bytes,
+                push_batching: precompute::push::MorselBatching {
+                    max_samples: args.push_batch_samples,
+                    max_age_ms: args.push_batch_max_ms,
+                },
+                collector: CollectorViewOptions {
+                    previous_plan_match_keys,
+                    ..collector
+                },
+                ..EngineOptions::default()
             },
-            max_queued_samples: args.max_queued_samples,
-            max_precompute_backlog: args.max_precompute_backlog,
-            ingest_threads: args.ingest_threads,
-            precompute_threads: args.precompute_threads,
-            persist_threads: args.persist_threads,
-            max_persist_backlog_bytes: args.max_persist_backlog_bytes,
-            no_forward: args.no_forward,
-            run_memory_limit_bytes: args.run_memory_limit_bytes,
-            query_threads: args.query_threads,
-            share_one_evaluation_results: !args.no_shared_results,
-            query_time_results_retention_ms: args.query_time_results_retention_ms,
-            query_time_results_max_bytes: args.query_time_results_max_bytes,
-            result_cache: !args.no_result_cache,
-            result_cache_max_bytes: args.result_cache_bytes,
-            view_dir: (!args.no_view_persistence).then_some(args.view_dir),
-            view_sync_interval_ms: args.view_sync_interval_ms,
-            view_cache_max_bytes: args.view_cache_max_bytes,
-            view_cache_idle_ms: args.view_cache_idle_ms,
-            view_segment_ms: args.view_segment_ms,
-            view_read: args.view_read,
-            precompute_mode: args.precompute_mode,
-            precompute_memory_budget_bytes: args.precompute_memory_budget_bytes,
-            push_batching: precompute::push::MorselBatching {
-                max_samples: args.push_batch_samples,
-                max_age_ms: args.push_batch_max_ms,
-            },
-            collector,
-            ..EngineOptions::default()
-        },
-    )?
-    .with_forward_timeout(forward_timeout)
-    .with_otlp_label_options(otlp_label_options);
+        )
+    };
+    // The saved views file changes only after the plan is installed.
+    let state = match (&views_file, &views_file_dir) {
+        (Some(file), Some(dir)) => collector_views_file::start_then_save(dir, file, start)?,
+        _ => start(Vec::new())?,
+    };
+    let mut state = state
+        .with_forward_timeout(forward_timeout)
+        .with_otlp_label_options(otlp_label_options);
     if let Some(url) = &args.clickhouse_url {
         let fallback = clickhouse_http::fallback::ClickHouseHttpFallback::new(
             url,
