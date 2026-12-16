@@ -21,18 +21,20 @@ use common::collector_states::{
 };
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use asap_collector_contract::capabilities::CollectorCapabilities;
 use asap_collector_contract::view_match::ViewMatchKey;
+use asap_collector_contract::views_file::CollectorViewsFile;
 use asap_planner::InstallablePlan;
 use asap_sketchlib::DdSketch;
 use axum::http::StatusCode;
 use axum::Router;
 use control_plane::collector_views::collector_sub_dag;
 use control_plane::plan_workload;
+use data_plane::collector_views_file::{save_installed, PREVIOUS_FILE_NAME};
 use data_plane::engine::EngineOptions;
 use data_plane::{router, DataPlane};
 use otlp::proto::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -867,17 +869,30 @@ async fn answer(app: &Router, time_ms: i64) -> (StatusCode, Value) {
 /// alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn windows_a_collector_sends_under_a_views_old_key_are_incomplete() {
+    let (plan, node, _, _) = plan();
+    let old_key = other_key(&match_key(&plan, node), "an earlier definition");
+    assert_windows_sent_under_old_key_are_incomplete(vec![old_key.clone()], &old_key).await;
+}
+
+/// Installs [`plan`] after a plan whose collector views had
+/// `previous_plan_match_keys`; collector instance 1 sends its states under
+/// the view's key and instance 2 under `old_key`. Asserts that instance 2's
+/// states are rejected and that the query reading their windows is refused
+/// as incomplete.
+async fn assert_windows_sent_under_old_key_are_incomplete(
+    previous_plan_match_keys: Vec<ViewMatchKey>,
+    old_key: &ViewMatchKey,
+) {
     let (plan, node, width_ms, alpha) = plan();
     let time_ms = query_time_ms();
-    let old_key = other_key(&match_key(&plan, node), "an earlier definition");
     let (app, _state) =
-        reinstalled_collector_data_plane(&plan, node, time_ms, vec![old_key.clone()]);
+        reinstalled_collector_data_plane(&plan, node, time_ms, previous_plan_match_keys);
     let (reloaded, not_reloaded): (Vec<State>, Vec<State>) =
         from_two_instances(states(alpha, width_ms, time_ms))
             .into_iter()
             .partition(|state| state.instance_id == 1);
     assert_eq!(post(&app, body(&plan, node, width_ms, &reloaded)).await, 0);
-    let under_old_key = under_key(body(&plan, node, width_ms, &not_reloaded), &old_key);
+    let under_old_key = under_key(body(&plan, node, width_ms, &not_reloaded), old_key);
     assert_eq!(post(&app, under_old_key).await, not_reloaded.len() as i64);
     common::barrier(&app, 0).await;
     let (status, answer) = answer(&app, time_ms).await;
@@ -887,6 +902,108 @@ async fn windows_a_collector_sends_under_a_views_old_key_are_incomplete() {
         error.contains("is incomplete (a collector state was lost)"),
         "{answer}"
     );
+}
+
+/// The data plane restarts with another plan over the view directory of
+/// the plan before: the previous plan's keys come from the collector-views
+/// file saved there, with no option naming them. A collector instance that
+/// has not reloaded sends under the previous plan's key, and the windows its
+/// states were for are incomplete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_with_another_plan_marks_windows_sent_under_the_saved_plans_keys_incomplete() {
+    let (plan, _, _, alpha) = plan();
+    let installed = collector_views_file(&plan);
+    let before = views_file_of_another_plan(&installed, "the plan before", alpha * 2.0);
+    let dir = fresh_view_dir("restart-another-plan");
+    assert_eq!(save_installed(&dir, &before).unwrap(), []);
+    let previous_plan_match_keys = save_installed(&dir, &installed).unwrap();
+    let old_key = only_match_key(&before);
+    assert_ne!(old_key, only_match_key(&installed));
+    assert_eq!(previous_plan_match_keys, std::slice::from_ref(&old_key));
+    assert_windows_sent_under_old_key_are_incomplete(previous_plan_match_keys, &old_key).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A restart with the plan already installed leaves the saved previous
+/// plan's file as it is, so its keys still mark windows after any number of
+/// restarts until the collectors reload.
+#[test]
+fn a_restart_with_the_same_plan_keeps_the_saved_previous_file() {
+    let (plan, _, _, alpha) = plan();
+    let installed = collector_views_file(&plan);
+    let before = views_file_of_another_plan(&installed, "the plan before", alpha * 2.0);
+    let dir = fresh_view_dir("restart-same-plan");
+    save_installed(&dir, &before).unwrap();
+    let first = save_installed(&dir, &installed).unwrap();
+    let previous_file = std::fs::read(dir.join(PREVIOUS_FILE_NAME)).unwrap();
+    let second = save_installed(&dir, &installed).unwrap();
+    assert_eq!(second, first);
+    assert_eq!(second, [only_match_key(&before)]);
+    assert_eq!(
+        std::fs::read(dir.join(PREVIOUS_FILE_NAME)).unwrap(),
+        previous_file
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plan A, then B, then C before the collectors reload: only B's keys are
+/// kept, so a state a collector still on A sends is only rejected.
+#[test]
+fn after_two_plan_changes_only_the_plan_just_before_gives_old_keys() {
+    let (plan, _, _, alpha) = plan();
+    let plan_c = collector_views_file(&plan);
+    let plan_a = views_file_of_another_plan(&plan_c, "plan A", alpha * 2.0);
+    let plan_b = views_file_of_another_plan(&plan_c, "plan B", alpha * 3.0);
+    let dir = fresh_view_dir("two-plan-changes");
+    save_installed(&dir, &plan_a).unwrap();
+    save_installed(&dir, &plan_b).unwrap();
+    let previous_plan_match_keys = save_installed(&dir, &plan_c).unwrap();
+    assert_ne!(only_match_key(&plan_a), only_match_key(&plan_b));
+    assert_eq!(previous_plan_match_keys, [only_match_key(&plan_b)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The collector-views file the control plane writes for `plan` from
+/// today's collector's capabilities, read back as the data plane reads it.
+fn collector_views_file(plan: &InstallablePlan) -> CollectorViewsFile {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../control-plane/tests/data/collector-capabilities.json");
+    let capabilities =
+        CollectorCapabilities::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let (file, _) = collector_sub_dag(plan, &capabilities).unwrap();
+    serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap()
+}
+
+/// `file` as plan `plan_id` writes it, whose DDSketch views have α `alpha`:
+/// each view's match key has another view state key and the same
+/// selection.
+fn views_file_of_another_plan(
+    file: &CollectorViewsFile,
+    plan_id: &str,
+    alpha: f64,
+) -> CollectorViewsFile {
+    let mut edited = serde_json::to_value(file).unwrap();
+    edited["plan_id"] = plan_id.into();
+    for node in edited["dag"]["nodes"].as_array_mut().unwrap() {
+        if !node["parameters"]["DDSketch"].is_null() {
+            node["parameters"]["DDSketch"]["alpha"] = alpha.into();
+        }
+    }
+    serde_json::from_value(edited).unwrap()
+}
+
+/// The match key of `file`'s one view.
+fn only_match_key(file: &CollectorViewsFile) -> ViewMatchKey {
+    let views = file.views_by_match_key().unwrap();
+    assert_eq!(views.len(), 1);
+    views[0].0.clone()
+}
+
+/// An empty view directory for the test `name` in this process.
+fn fresh_view_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("asap-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
 }
 
 /// A reinstall removed a view of the kept view's selection whose windows
@@ -985,13 +1102,7 @@ fn edited(body: Vec<u8>, edit: impl FnOnce(&mut Metric)) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_collector_views_file_makes_the_chain_a_collector_view() {
     let (plan, node, width_ms, alpha) = plan();
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../control-plane/tests/data/collector-capabilities.json");
-    let capabilities =
-        CollectorCapabilities::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let (file, _) = collector_sub_dag(&plan, &capabilities).unwrap();
-    let file: asap_collector_contract::views_file::CollectorViewsFile =
-        serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
+    let file = collector_views_file(&plan);
     assert_eq!(file.dag.roots, [node]);
     let collector = CollectorViewOptions::from(&file);
     let time_ms = query_time_ms();
@@ -1301,7 +1412,7 @@ async fn windows_of_a_stopped_collector_close_after_the_declared_delay() {
     capabilities["window_close_delay_ms"] = 1_000.into();
     let capabilities = CollectorCapabilities::from_json(&capabilities.to_string()).unwrap();
     let (file, _) = collector_sub_dag(&plan, &capabilities).unwrap();
-    let file: asap_collector_contract::views_file::CollectorViewsFile =
+    let file: CollectorViewsFile =
         serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
     assert_eq!(file.window_close_delay_ms, 1_000);
 
