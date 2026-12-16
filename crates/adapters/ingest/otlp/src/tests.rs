@@ -89,8 +89,7 @@ fn decode_with(
                         .collect(),
                     plan_id: view.plan_id,
                     node_id: view.node_id,
-                    view_state_key: view.view_state_key,
-                    view_selection: view.view_selection,
+                    match_key: view.match_key,
                     collector_instance_id: view.collector_instance_id,
                 })
                 .collect(),
@@ -1083,8 +1082,7 @@ fn a_view_metrics_points_are_states_labeled_as_raw_samples() {
             views: vec![CollectorViewStates {
                 plan_id: "p1".into(),
                 node_id: 1,
-                view_state_key: key.view_state_key,
-                view_selection: key.selection,
+                match_key: key,
                 collector_instance_id: 7,
                 series: vec![CollectorSeriesStates {
                     series: raw_labels.into_iter().collect(),
@@ -1343,11 +1341,10 @@ fn a_state_point_without_a_view_is_rejected_alone() {
     assert!(decoded.rejection_message().unwrap().contains("asap.state"));
 }
 
-/// A sender still on the state attribute's name before `asap.state`
-/// (`sketch.envelope`): its points are rejected and counted as stray
-/// states, not ingested as raw series with the bytes as a label.
+/// A point with a `sketch.envelope` bytes attribute is rejected and counted
+/// as a stray state, not ingested as a raw series labeled by the bytes.
 #[test]
-fn a_legacy_sketch_envelope_point_is_rejected_as_a_stray_state() {
+fn a_sketch_envelope_point_is_rejected_as_a_stray_state() {
     let point = SummaryDataPoint {
         attributes: vec![
             text("region", "a"),
@@ -1360,13 +1357,13 @@ fn a_legacy_sketch_envelope_point_is_rejected_as_a_stray_state() {
         count: 1,
         ..Default::default()
     };
-    let legacy = metric(
+    let enveloped = metric(
         "data",
         Data::Summary(Summary {
             data_points: vec![point],
         }),
     );
-    let decoded = decoded(&encode(&request(vec![legacy]))).unwrap();
+    let decoded = decoded(&encode(&request(vec![enveloped]))).unwrap();
     assert!(decoded.samples.is_empty());
     assert_eq!(decoded.rejected_points(), 1);
     assert_eq!(decoded.state_points_without_view, 1);
@@ -1391,6 +1388,30 @@ fn the_metric_name_wins_over_an_attribute_named_name() {
         decode(&body)[0].labels,
         labels(&[("__name__", "data"), ("region", "a")])
     );
+}
+
+/// On the state path too, a point attribute named `__name__` does not
+/// rename the state's series: `__name__` is the source metric, so the
+/// state finds its view.
+#[test]
+fn the_source_metric_wins_over_an_attribute_named_name_on_a_state() {
+    let body = encode(&request_with(
+        vec![],
+        vec![view_metric(
+            "data",
+            1,
+            view_metadata(1, VIEW_KEY),
+            vec![state_point(
+                vec![text("__name__", "evil"), text("region", "a")],
+                &[1],
+                1,
+            )],
+        )],
+    ));
+    let decoded = decoded(&body).unwrap();
+    let series = &decoded.view_states.views[0].series[0].series;
+    assert_eq!(series["__name__"], "data");
+    assert_eq!(series["region"], "a");
 }
 
 /// The label set each OTLP point gets, over the shared contract crate's
@@ -1498,6 +1519,33 @@ fn labels_follow_the_shared_otlp_to_prometheus_table() {
         labels.sort();
         assert_eq!(labels, pairs(&case["labels"]), "{}", case["name"]);
     }
+}
+
+/// One view's metric under two resources (two pods) is one view of the
+/// request with a series from each: the second resource's metric is found
+/// by its metadata.
+#[test]
+fn one_views_metric_under_two_resources_is_one_view() {
+    let metric = || {
+        view_metric(
+            "data",
+            1,
+            view_metadata(1, VIEW_KEY),
+            vec![state_point(vec![text("region", "a")], &[1], 1)],
+        )
+    };
+    let mut body = request_with(vec![text("service.name", "pod-a")], vec![metric()]);
+    body.resource_metrics
+        .extend(request_with(vec![text("service.name", "pod-b")], vec![metric()]).resource_metrics);
+    let decoded = decode_with(&encode(&body), None, &LabelOptions::default(), &LIMITS).unwrap();
+    let views = &decoded.view_states.views;
+    assert_eq!(views.len(), 1);
+    let jobs: Vec<&str> = views[0]
+        .series
+        .iter()
+        .map(|series| series.series["job"].as_str())
+        .collect();
+    assert_eq!(jobs, ["pod-a", "pod-b"]);
 }
 
 /// A series' states in several views are interned once: the views' series
