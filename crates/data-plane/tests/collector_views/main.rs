@@ -34,7 +34,7 @@ use axum::http::StatusCode;
 use axum::Router;
 use control_plane::collector_views::collector_sub_dag;
 use control_plane::plan_workload;
-use data_plane::collector_views_file::{save_installed, PREVIOUS_FILE_NAME};
+use data_plane::collector_views_file::{start_then_save, PREVIOUS_FILE_NAME};
 use data_plane::engine::EngineOptions;
 use data_plane::{router, DataPlane};
 use otlp::proto::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -870,32 +870,33 @@ async fn answer(app: &Router, time_ms: i64) -> (StatusCode, Value) {
 #[tokio::test(flavor = "multi_thread")]
 async fn windows_a_collector_sends_under_a_views_old_key_are_incomplete() {
     let (plan, node, _, _) = plan();
+    let time_ms = query_time_ms();
     let old_key = other_key(&match_key(&plan, node), "an earlier definition");
-    assert_windows_sent_under_old_key_are_incomplete(vec![old_key.clone()], &old_key).await;
+    let (app, _state) =
+        reinstalled_collector_data_plane(&plan, node, time_ms, vec![old_key.clone()]);
+    assert_windows_sent_under_old_key_are_incomplete(&app, time_ms, &old_key).await;
 }
 
-/// Installs [`plan`] after a plan whose collector views had
-/// `previous_plan_match_keys`; collector instance 1 sends its states under
-/// the view's key and instance 2 under `old_key`. Asserts that instance 2's
-/// states are rejected and that the query reading their windows is refused
-/// as incomplete.
+/// On `app`, a data plane of [`plan`] on a manual clock one second past
+/// `time_ms`, collector instance 1 sends its states under the view's key
+/// and instance 2 under `old_key`. Asserts that instance 2's states are
+/// rejected and that the query reading their windows is refused as
+/// incomplete.
 async fn assert_windows_sent_under_old_key_are_incomplete(
-    previous_plan_match_keys: Vec<ViewMatchKey>,
+    app: &Router,
+    time_ms: i64,
     old_key: &ViewMatchKey,
 ) {
     let (plan, node, width_ms, alpha) = plan();
-    let time_ms = query_time_ms();
-    let (app, _state) =
-        reinstalled_collector_data_plane(&plan, node, time_ms, previous_plan_match_keys);
     let (reloaded, not_reloaded): (Vec<State>, Vec<State>) =
         from_two_instances(states(alpha, width_ms, time_ms))
             .into_iter()
             .partition(|state| state.instance_id == 1);
-    assert_eq!(post(&app, body(&plan, node, width_ms, &reloaded)).await, 0);
+    assert_eq!(post(app, body(&plan, node, width_ms, &reloaded)).await, 0);
     let under_old_key = under_key(body(&plan, node, width_ms, &not_reloaded), old_key);
-    assert_eq!(post(&app, under_old_key).await, not_reloaded.len() as i64);
-    common::barrier(&app, 0).await;
-    let (status, answer) = answer(&app, time_ms).await;
+    assert_eq!(post(app, under_old_key).await, not_reloaded.len() as i64);
+    common::barrier(app, 0).await;
+    let (status, answer) = answer(app, time_ms).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
     let error = answer["error"].as_str().unwrap_or_default();
     assert!(
@@ -904,45 +905,134 @@ async fn assert_windows_sent_under_old_key_are_incomplete(
     );
 }
 
-/// The data plane restarts with another plan over the view directory of
-/// the plan before: the previous plan's keys come from the collector-views
-/// file saved there, with no option naming them. A collector instance that
-/// has not reloaded sends under the previous plan's key, and the windows its
-/// states were for are incomplete.
+/// The data plane of [`collector_options`] for `plan`'s view `node`,
+/// started with the collector-views file `file` and
+/// `previous_plan_match_keys`, on a manual clock one second past `time_ms`.
+/// Errs as the data plane's start does, e.g. when `file` is of another
+/// plan.
+fn data_plane_with_views_file(
+    plan: &InstallablePlan,
+    node: usize,
+    file: &CollectorViewsFile,
+    previous_plan_match_keys: Vec<ViewMatchKey>,
+    time_ms: i64,
+) -> anyhow::Result<(Router, Arc<DataPlane>)> {
+    let options = collector_options(plan, node);
+    let options = EngineOptions {
+        collector: CollectorViewOptions {
+            plan_id: Some(file.plan_id.clone()),
+            previous_plan_match_keys,
+            ..options.collector.clone()
+        },
+        clock: WallClock::manual(time_ms + 1_000),
+        ..options
+    };
+    let state = Arc::new(DataPlane::with_options(
+        serde_json::to_string(plan).unwrap(),
+        "http://127.0.0.1:1".into(),
+        options,
+    )?);
+    Ok((router(state.clone()), state))
+}
+
+/// The data plane starts with another plan over the view directory of the
+/// plan before (`start_then_save`, as the binary starts): the previous
+/// plan's keys come from the collector-views file saved there, with no
+/// option naming them. A collector instance that has not reloaded sends
+/// under the previous plan's key, and the windows its states were for are
+/// incomplete. The plan before is a collector-views file only: its start
+/// does not build a data plane.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_with_another_plan_marks_windows_sent_under_the_saved_plans_keys_incomplete() {
-    let (plan, _, _, alpha) = plan();
+    let (plan, node, _, alpha) = plan();
+    let time_ms = query_time_ms();
     let installed = collector_views_file(&plan);
     let before = views_file_of_another_plan(&installed, "the plan before", alpha * 2.0);
-    let dir = fresh_view_dir("restart-another-plan");
-    assert_eq!(save_installed(&dir, &before).unwrap(), []);
-    let previous_plan_match_keys = save_installed(&dir, &installed).unwrap();
     let old_key = only_match_key(&before);
     assert_ne!(old_key, only_match_key(&installed));
-    assert_eq!(previous_plan_match_keys, std::slice::from_ref(&old_key));
-    assert_windows_sent_under_old_key_are_incomplete(previous_plan_match_keys, &old_key).await;
+    let dir = fresh_view_dir("restart-another-plan");
+    let first_start_keys = start_then_save(&dir, &before, Ok).unwrap();
+    assert_eq!(first_start_keys, []);
+    let (app, _state) = start_then_save(&dir, &installed, |previous_plan_match_keys| {
+        assert_eq!(previous_plan_match_keys, std::slice::from_ref(&old_key));
+        data_plane_with_views_file(&plan, node, &installed, previous_plan_match_keys, time_ms)
+    })
+    .unwrap();
+    assert_windows_sent_under_old_key_are_incomplete(&app, time_ms, &old_key).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A restart with the plan already installed leaves the saved previous
+/// Plan A runs. A start with a collector-views file of a third plan C is
+/// refused (the file is not of the plan installed). The corrected start
+/// with the plan's own file still gets A's keys: the refused start left the
+/// view directory as it was, so windows sent under A's key are incomplete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_start_leaves_the_running_plans_keys_for_the_next_start() {
+    let (plan, node, _, alpha) = plan();
+    let time_ms = query_time_ms();
+    let installed = collector_views_file(&plan);
+    let plan_a = views_file_of_another_plan(&installed, "plan A", alpha * 2.0);
+    let plan_c = views_file_of_another_plan(&installed, "plan C", alpha * 3.0);
+    let a_key = only_match_key(&plan_a);
+    let dir = fresh_view_dir("refused-start");
+    start_then_save(&dir, &plan_a, Ok).unwrap();
+    let refused = start_then_save(&dir, &plan_c, |previous_plan_match_keys| {
+        data_plane_with_views_file(&plan, node, &plan_c, previous_plan_match_keys, time_ms)
+    });
+    let error = format!("{:#}", refused.err().expect("plan C's file is refused"));
+    assert!(
+        error.contains("the collector views are of plan plan C"),
+        "{error}"
+    );
+    let (app, _state) = start_then_save(&dir, &installed, |previous_plan_match_keys| {
+        assert_eq!(previous_plan_match_keys, std::slice::from_ref(&a_key));
+        data_plane_with_views_file(&plan, node, &installed, previous_plan_match_keys, time_ms)
+    })
+    .unwrap();
+    assert_windows_sent_under_old_key_are_incomplete(&app, time_ms, &a_key).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A restart with the same collector views leaves the saved previous
 /// plan's file as it is, so its keys still mark windows after any number of
-/// restarts until the collectors reload.
+/// restarts until the collectors reload. A changed field that is not part
+/// of a view's match key (here the collector's close delay) is the same
+/// collector views.
 #[test]
-fn a_restart_with_the_same_plan_keeps_the_saved_previous_file() {
+fn a_restart_with_the_same_views_keeps_the_saved_previous_file() {
     let (plan, _, _, alpha) = plan();
     let installed = collector_views_file(&plan);
     let before = views_file_of_another_plan(&installed, "the plan before", alpha * 2.0);
-    let dir = fresh_view_dir("restart-same-plan");
-    save_installed(&dir, &before).unwrap();
-    let first = save_installed(&dir, &installed).unwrap();
+    let slower_close = CollectorViewsFile {
+        window_close_delay_ms: installed.window_close_delay_ms + 1_000,
+        ..installed.clone()
+    };
+    let dir = fresh_view_dir("restart-same-views");
+    start_then_save(&dir, &before, Ok).unwrap();
+    let first = start_then_save(&dir, &installed, Ok).unwrap();
     let previous_file = std::fs::read(dir.join(PREVIOUS_FILE_NAME)).unwrap();
-    let second = save_installed(&dir, &installed).unwrap();
+    let second = start_then_save(&dir, &slower_close, Ok).unwrap();
     assert_eq!(second, first);
     assert_eq!(second, [only_match_key(&before)]);
     assert_eq!(
         std::fs::read(dir.join(PREVIOUS_FILE_NAME)).unwrap(),
         previous_file
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One plan id whose collector views changed (here new collector
+/// capabilities gave the view another DDSketch α): the saved file becomes
+/// the previous one, as for another plan.
+#[test]
+fn changed_collector_views_of_one_plan_id_give_the_saved_files_keys() {
+    let (plan, _, _, alpha) = plan();
+    let installed = collector_views_file(&plan);
+    let before = views_file_of_another_plan(&installed, &installed.plan_id, alpha * 2.0);
+    let dir = fresh_view_dir("same-plan-id-new-views");
+    start_then_save(&dir, &before, Ok).unwrap();
+    let previous_plan_match_keys = start_then_save(&dir, &installed, Ok).unwrap();
+    assert_eq!(previous_plan_match_keys, [only_match_key(&before)]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -955,9 +1045,9 @@ fn after_two_plan_changes_only_the_plan_just_before_gives_old_keys() {
     let plan_a = views_file_of_another_plan(&plan_c, "plan A", alpha * 2.0);
     let plan_b = views_file_of_another_plan(&plan_c, "plan B", alpha * 3.0);
     let dir = fresh_view_dir("two-plan-changes");
-    save_installed(&dir, &plan_a).unwrap();
-    save_installed(&dir, &plan_b).unwrap();
-    let previous_plan_match_keys = save_installed(&dir, &plan_c).unwrap();
+    start_then_save(&dir, &plan_a, Ok).unwrap();
+    start_then_save(&dir, &plan_b, Ok).unwrap();
+    let previous_plan_match_keys = start_then_save(&dir, &plan_c, Ok).unwrap();
     assert_ne!(only_match_key(&plan_a), only_match_key(&plan_b));
     assert_eq!(previous_plan_match_keys, [only_match_key(&plan_b)]);
     let _ = std::fs::remove_dir_all(&dir);
