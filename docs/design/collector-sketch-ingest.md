@@ -1121,7 +1121,8 @@ pub fn collector_sub_dag(
 CLI:
 `control_plane --plan <plan.json> --collector-capabilities
 <capabilities.json> --emit-collector-views <collector-views.json>`; the data plane takes
-`--collector-views <collector-views.json>`.
+`--collector-views <collector-views.json>`, and after a reinstall
+`--previous-collector-views <the old collector-views.json>` (decision 14).
 
 ## Worked example: q01
 
@@ -1318,11 +1319,17 @@ reach the backend: 50 samples per series per window become one state.
     collector restarts. Until then its states carry the old `plan_id` and
     node ids; the data plane matches by match key, so views the new plan
     kept go on taking them and only states of dropped or changed views are
-    rejected (`unknown_view`). A rejected state of a view whose key changed
-    (same selection and source metric, from an instance that feeds the
-    installed view nothing in that request) marks the installed view's
-    windows it overlaps incomplete (§8), so they are not answered from the
-    other instances' states alone. A live reload is later work.
+    rejected (`unknown_view`). The data plane started with
+    `--previous-collector-views <old collector-views.json>` knows the old
+    plan's match keys. A rejected state under an old key that no installed
+    view has marks incomplete (§8) the windows it overlaps of the views new
+    in this plan with its selection and source metric, so they are not
+    answered from the other instances' states alone. A view kept from the
+    old plan (its key in both files) takes no old key, so the states of a
+    view the reinstall removed mark nothing. Known limits: a key change
+    that also changes the selection (`job="a"` widened to `job=~"a|b"`)
+    marks nothing, and without the old file no state marks anything. A live
+    reload is later work.
 15. **Accept the collector build's dependency weight.** `asap-types` adds
     `serde_json` and `thiserror` 2 and, with one sketchlib pin, no second
     sketchlib. The executor was measured separately (§7).
