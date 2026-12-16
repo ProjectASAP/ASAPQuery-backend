@@ -23,9 +23,9 @@
 //! bounded by `max_precompute_backlog`: when it is full, the ingest
 //! coordinator waits, the shards' queues fill and Remote Write gets 503
 //! (`max_queued_samples`). In push mode the shards seal a pass's closed
-//! windows in runs of that many, each run once the one before is queued,
-//! so the partials they send ahead of the committer stay bounded however
-//! many windows one watermark closes.
+//! windows in runs of that many (pushed or not), each run once the one
+//! before is queued, so the partials they send ahead of the committer
+//! stay bounded however many windows one watermark closes.
 //!
 //! Each thread records the thread CPU and wall time of its phases in
 //! [`Metrics`], exported on `/metrics`.
@@ -1440,8 +1440,10 @@ fn serve_ingest(
             &closed,
             &snapshot,
             &jobs,
-            (&shards, &through, seal_batch),
-            shared,
+            &shards,
+            &through,
+            seal_batch,
+            &shared.precompute_backlog,
             pushed,
             &mut collector_states,
         ) {
@@ -1562,13 +1564,17 @@ fn serve_ingest(
 /// window with its states, from `collector_states`), waiting while the
 /// backlog is full; `false` once the precompute thread has exited. The
 /// shards seal the pushed windows in runs of `seal_batch`
-/// ([`seal_batches`]), each run just before its windows are queued.
+/// ([`seal_batches`]), each run just before its windows are queued;
+/// `backlog` counts the windows queued.
+#[allow(clippy::too_many_arguments)]
 fn queue_refreshes(
     closed: &[ClosedWindow],
     raw_data: &RawShards,
     jobs: &SyncSender<PrecomputeJob>,
-    (shards, through, seal_batch): (&[Sender<ShardMessage>], &[Option<i64>], usize),
-    shared: &Shared,
+    shards: &[Sender<ShardMessage>],
+    through: &[Option<i64>],
+    seal_batch: usize,
+    backlog: &AtomicU64,
     pushed: &[bool],
     collector_states: &mut HashMap<ClosedWindow, Vec<StagedState>>,
 ) -> bool {
@@ -1581,7 +1587,7 @@ fn queue_refreshes(
                 });
             }
         }
-        if !queue_jobs(run, raw_data, jobs, shared, pushed, collector_states) {
+        if !queue_jobs(run, raw_data, jobs, backlog, pushed, collector_states) {
             return false;
         }
     }
@@ -1624,12 +1630,12 @@ fn queue_jobs(
     closed: &[ClosedWindow],
     raw_data: &RawShards,
     jobs: &SyncSender<PrecomputeJob>,
-    shared: &Shared,
+    backlog: &AtomicU64,
     pushed: &[bool],
     collector_states: &mut HashMap<ClosedWindow, Vec<StagedState>>,
 ) -> bool {
     for &window in closed {
-        shared.precompute_backlog.fetch_add(1, Ordering::SeqCst);
+        backlog.fetch_add(1, Ordering::SeqCst);
         let job = if let Some(states) = collector_states.remove(&window) {
             PrecomputeJob::Collector {
                 window,
@@ -2840,7 +2846,7 @@ mod tests {
     /// in order; each run's `Seal` holds only its pushed windows, and only
     /// the last `Seal` carries `through`.
     #[test]
-    fn a_passs_closed_windows_are_sealed_in_runs() {
+    fn a_pass_seals_its_closed_windows_in_runs() {
         let closed = [
             window(0, 10),
             window(1, 10),
@@ -2877,6 +2883,53 @@ mod tests {
                 through.to_vec()
             ))
         );
+    }
+
+    /// With the backlog full, the shards have the `Seal` of at most one run
+    /// past the windows queued: the next `Seal` goes out once a queued job
+    /// is taken, not all of a pass's windows at once.
+    #[test]
+    fn seals_wait_for_the_backlog() {
+        use std::time::Duration;
+        let (jobs, job_inbox) = sync_channel(1);
+        let (shard, shard_inbox) = channel();
+        let closed: Vec<ClosedWindow> = (1..=4).map(|i| window(0, i * 10)).collect();
+        let backlog = Arc::new(AtomicU64::new(0));
+        let queuing = {
+            let backlog = backlog.clone();
+            std::thread::spawn(move || {
+                queue_refreshes(
+                    &closed,
+                    &Arc::new(Vec::new()),
+                    &jobs,
+                    &[shard],
+                    &[Some(40)],
+                    1,
+                    &backlog,
+                    &[true],
+                    &mut HashMap::new(),
+                )
+            })
+        };
+        let next_seal = |wait: Duration| match shard_inbox.recv_timeout(wait) {
+            Ok(ShardMessage::Seal { windows, through }) => Some((windows, through)),
+            Ok(_) => panic!("only seals are sent"),
+            Err(_) => None,
+        };
+        let long = Duration::from_secs(10);
+        assert_eq!(next_seal(long), Some((vec![window(0, 10)], vec![None])));
+        assert_eq!(next_seal(long), Some((vec![window(0, 20)], vec![None])));
+        assert_eq!(next_seal(Duration::from_millis(200)), None);
+        job_inbox.recv().unwrap();
+        assert_eq!(next_seal(long), Some((vec![window(0, 30)], vec![None])));
+        assert_eq!(next_seal(Duration::from_millis(200)), None);
+        job_inbox.recv().unwrap();
+        assert_eq!(next_seal(long), Some((vec![window(0, 40)], vec![Some(40)])));
+        for _ in 0..2 {
+            job_inbox.recv().unwrap();
+        }
+        assert!(queuing.join().unwrap());
+        assert_eq!(backlog.load(Ordering::SeqCst), 4);
     }
 
     /// A shard's partial that comes before its window's job waits for that
@@ -3110,9 +3163,10 @@ mod tests {
         }
     }
 
-    /// One watermark closing many more pushed windows than the precompute
-    /// backlog holds stores the same views as one that fits in it: the
-    /// shards seal the windows in runs, and no window or sample is lost.
+    /// One watermark closing more pushed windows than the precompute backlog
+    /// holds, and skipping older ones as expired, stores the same views as
+    /// one that fits in it: no window or sample is lost, and once every
+    /// window is sealed the shards drop the skipped windows' instances.
     #[tokio::test]
     async fn pushed_windows_past_the_backlog_store_the_same_views() {
         use common::PlanId;
@@ -3130,7 +3184,20 @@ mod tests {
             running.advance_watermark(600_000).await.unwrap();
             let stats = running.stats();
             assert!(stats.windows_refreshed > 1, "{stats:?}");
+            assert!(stats.windows_skipped_expired > 0, "{stats:?}");
             assert_eq!(stats.windows_failed, 0);
+            let push = running.metrics().push.as_ref().unwrap();
+            let open = || -> u64 {
+                push.open_instances
+                    .iter()
+                    .map(|n| n.load(Ordering::Relaxed))
+                    .sum()
+            };
+            let sealed = Instant::now();
+            while open() > 0 {
+                assert!(sealed.elapsed() < std::time::Duration::from_secs(10));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert_eq!(stats.samples_dropped_late + stats.samples_merged_late, 0);
             let views = running.shared.published.snapshot().1.rows();
             let rows: Vec<(PhysicalASAPNodeId, (i64, i64), Vec<String>)> = views
