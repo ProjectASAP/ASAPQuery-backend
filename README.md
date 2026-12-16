@@ -249,9 +249,9 @@ Collector views: the control plane's `--collector-capabilities caps.json`
 `--workload`). The data plane started with `--collector-views cv.json` does
 not build those views: their states arrive on `/v1/metrics` in metrics named
 `<metric>.asap_view.<node id>`, counted in `asap_collector_states_*` and
-`asap_collector_view_windows_total` on `/metrics`. After a plan reinstall,
-`--previous-collector-views old-cv.json` (the file the collectors that have
-not reloaded still run) makes their states under a changed view's old key
+`asap_collector_view_windows_total` on `/metrics`. The data plane saves
+the file in `--view-dir`; after a restart with another plan, states that
+collectors which have not reloaded send under a changed view's old key
 mark that view's windows incomplete. See docs/design/collector-sketch-ingest.md §6 and §8.
 
 `--cost-inputs costs.json` replaces the Planner's default `CostInputs`
