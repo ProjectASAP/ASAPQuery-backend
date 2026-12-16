@@ -23,11 +23,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use asap_collector_contract::capabilities::CollectorCapabilities;
 use asap_planner::InstallablePlan;
 use asap_sketchlib::DdSketch;
 use axum::http::StatusCode;
 use axum::Router;
-use control_plane::collector_views::{capabilities_from_json, collector_sub_dag};
+use control_plane::collector_views::collector_sub_dag;
 use control_plane::plan_workload;
 use data_plane::engine::EngineOptions;
 use data_plane::{router, DataPlane};
@@ -828,8 +829,9 @@ async fn the_collector_views_file_makes_the_chain_a_collector_view() {
     let (plan, node, width_ms, alpha) = plan();
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../control-plane/tests/data/collector-capabilities.json");
-    let capabilities = capabilities_from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let (file, _) = collector_sub_dag(&plan, &capabilities, &[]).unwrap();
+    let capabilities =
+        CollectorCapabilities::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let (file, _) = collector_sub_dag(&plan, &capabilities).unwrap();
     let file: asap_collector_contract::views_file::CollectorViewsFile =
         serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
     assert_eq!(file.dag.roots, [node]);
@@ -1139,8 +1141,8 @@ async fn windows_of_a_stopped_collector_close_after_the_declared_delay() {
     let mut capabilities: Value =
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     capabilities["window_close_delay_ms"] = 1_000.into();
-    let capabilities = capabilities_from_json(&capabilities.to_string()).unwrap();
-    let (file, _) = collector_sub_dag(&plan, &capabilities, &[]).unwrap();
+    let capabilities = CollectorCapabilities::from_json(&capabilities.to_string()).unwrap();
+    let (file, _) = collector_sub_dag(&plan, &capabilities).unwrap();
     let file: asap_collector_contract::views_file::CollectorViewsFile =
         serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
     assert_eq!(file.window_close_delay_ms, 1_000);
@@ -1414,15 +1416,17 @@ fn the_promote_flag_must_equal_the_collector_views_file() {
     let (plan, _, _, _) = plan();
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../control-plane/tests/data/collector-capabilities.json");
-    let capabilities = capabilities_from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let capabilities =
+        CollectorCapabilities::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
     let promoted = [
         "deployment.environment".to_string(),
         "host.name".to_string(),
     ];
-    let (file, _) = collector_sub_dag(&plan, &capabilities, &promoted).unwrap();
+    let (mut file, _) = collector_sub_dag(&plan, &capabilities).unwrap();
+    file.promote_resource_attributes = promoted.to_vec();
     let promotes = |flag: &[&str]| {
         let flag: Vec<String> = flag.iter().map(|name| name.to_string()).collect();
-        data_plane::otlp_label_options(&flag, Some(&file))
+        otlp::LabelOptions::from_flag(&flag).with_views_file(&file)
     };
     for flag in [&[][..], &["host.name", "deployment.environment"]] {
         assert_eq!(

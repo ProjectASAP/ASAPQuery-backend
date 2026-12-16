@@ -99,6 +99,7 @@ use asap_collector_contract::metadata::{
 use asap_collector_contract::prometheus_labels::{self, AttributeValue};
 use asap_collector_contract::state_sequence::unframe_sequence;
 use asap_collector_contract::view_match::ViewMatchKey;
+use asap_collector_contract::views_file::CollectorViewsFile;
 use common::{CollectorSeriesStates, CollectorViewStates, ViewStateBatch, WindowState};
 use prometheus_remote_write::series_cache::SeriesCache;
 use prometheus_remote_write::wire::{Reader, Value};
@@ -127,6 +128,44 @@ pub struct LabelOptions {
     /// resource, by their OTLP names (`deployment.environment`), as
     /// Prometheus' `otlp.promote_resource_attributes`. Empty: none.
     pub promote_resource_attributes: Vec<String>,
+}
+
+impl LabelOptions {
+    /// The options of `--otlp-promote-resource-attributes` names: each
+    /// trimmed, empty ones left out.
+    pub fn from_flag(names: &[String]) -> Self {
+        Self {
+            promote_resource_attributes: names
+                .iter()
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect(),
+        }
+    }
+
+    /// The options with a collector-views file: the file's list, which the
+    /// collector labels its states' series by, so raw samples are labelled
+    /// alike. `Err` when these options name other attributes (in any
+    /// order); none means the file's.
+    pub fn with_views_file(self, file: &CollectorViewsFile) -> Result<Self, String> {
+        let promoted = &file.promote_resource_attributes;
+        let flag = &self.promote_resource_attributes;
+        let set = |names: &[String]| {
+            names
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        if !flag.is_empty() && set(flag) != set(promoted) {
+            return Err(format!(
+                "--otlp-promote-resource-attributes {flag:?} differs from the collector-views \
+                 file's promote_resource_attributes {promoted:?}: leave the flag out or make it equal"
+            ));
+        }
+        Ok(Self {
+            promote_resource_attributes: promoted.clone(),
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -315,6 +354,7 @@ fn walk<B: SampleBuilder>(
         state_series: caches.state_series,
         state_series_handles: caches.state_series_handles,
         series_of_state: HashMap::new(),
+        view_of_metadata: HashMap::new(),
         decoded: Decoded {
             // Room for one sample per 50 encoded bytes, about one gauge
             // point with a few short attributes.
@@ -447,6 +487,10 @@ struct Walk<'a, B: SampleBuilder> {
     /// Each series' place in `decoded.view_states`: by view index and
     /// index in `state_series_handles`, its index in the view's series.
     series_of_state: HashMap<(usize, u32), usize>,
+    /// Each view metric's place in `decoded.view_states`, by its name and
+    /// encoded metadata: a view's metric repeated under other resources
+    /// (one a pod) is found without parsing its metadata again.
+    view_of_metadata: HashMap<Box<[u8]>, usize>,
     decoded: Decoded<B::Sample, B::Series>,
 }
 
@@ -748,7 +792,7 @@ impl<B: SampleBuilder> Walk<'_, B> {
             .iter()
             .find(|(key, value)| is_sketch_payload(key, value))
         {
-            if matches!(*key, STATE_ATTRIBUTE | LEGACY_STATE_ATTRIBUTE) {
+            if matches!(*key, STATE_ATTRIBUTE | REJECTED_STATE_ATTRIBUTE) {
                 // Not a view's state: rejected alone, counted.
                 self.decoded.state_points_without_view += 1;
             }
@@ -771,6 +815,30 @@ impl<B: SampleBuilder> Walk<'_, B> {
     /// for a metric whose metadata names no view (none of the identity
     /// keys).
     fn view_of(&mut self, name: &str, metadata: &[&[u8]]) -> Result<Option<usize>, OtlpError> {
+        let mut seen = Vec::with_capacity(
+            name.len() + metadata.iter().map(|entry| 4 + entry.len()).sum::<usize>(),
+        );
+        seen.extend_from_slice(name.as_bytes());
+        for entry in metadata {
+            seen.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+            seen.extend_from_slice(entry);
+        }
+        if let Some(&index) = self.view_of_metadata.get(&seen[..]) {
+            return Ok(Some(index));
+        }
+        let index = self.parse_view_of(name, metadata)?;
+        if let Some(index) = index {
+            self.view_of_metadata.insert(seen.into(), index);
+        }
+        Ok(index)
+    }
+
+    /// [`Self::view_of`] for metadata not seen before in the request.
+    fn parse_view_of(
+        &mut self,
+        name: &str,
+        metadata: &[&[u8]],
+    ) -> Result<Option<usize>, OtlpError> {
         let (mut plan_id, mut node_id, mut key, mut selection, mut instance_id) =
             (None, None, None, None, None);
         for entry in metadata {
@@ -799,10 +867,7 @@ impl<B: SampleBuilder> Walk<'_, B> {
             .ok_or_else(|| missing(NODE_ID))?
             .parse()
             .map_err(|e| refused(format!("{NODE_ID}: {e}")))?;
-        let ViewMatchKey {
-            view_state_key,
-            selection: view_selection,
-        } = ViewMatchKey::from_metadata_texts(
+        let match_key = ViewMatchKey::from_metadata_texts(
             &key.ok_or_else(|| missing(VIEW_STATE_KEY))?,
             &selection.ok_or_else(|| missing(VIEW_SELECTION))?,
         )
@@ -824,16 +889,14 @@ impl<B: SampleBuilder> Walk<'_, B> {
             view.node_id == node_id
                 && view.collector_instance_id == collector_instance_id
                 && view.plan_id == plan_id
-                && view.view_state_key == view_state_key
-                && view.view_selection == view_selection
+                && view.match_key == match_key
         }) {
             return Ok(Some(index));
         }
         views.push(CollectorViewStates {
             plan_id,
             node_id,
-            view_state_key,
-            view_selection,
+            match_key,
             collector_instance_id,
             series: Vec::new(),
         });
@@ -952,10 +1015,10 @@ impl<B: SampleBuilder> Walk<'_, B> {
     }
 }
 
-/// The state attribute's name before `asap.state`: a sender still on it
-/// has its points rejected and counted as states without a view, not
-/// ingested as series labelled by the bytes.
-const LEGACY_STATE_ATTRIBUTE: &str = "sketch.envelope";
+/// `sketch.envelope`: a state attribute no current collector sends. A point
+/// carrying it is rejected and counted as a state without a view, so its
+/// bytes never become a label of a raw series.
+const REJECTED_STATE_ATTRIBUTE: &str = "sketch.envelope";
 
 /// Whether an attribute is a sketch payload (a collector state's
 /// `asap.state` included): bytes under one of the sketch payload keys.
@@ -966,7 +1029,7 @@ fn is_sketch_payload(key: &str, value: &AttributeValue) -> bool {
             | "cms.sketch_payload"
             | "countsketch.sketch_payload"
             | STATE_ATTRIBUTE
-            | LEGACY_STATE_ATTRIBUTE
+            | REJECTED_STATE_ATTRIBUTE
     ) && matches!(value, AttributeValue::Bytes(_))
 }
 

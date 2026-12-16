@@ -236,10 +236,15 @@ async fn main() -> anyhow::Result<()> {
             None,
         ),
     };
-    let otlp_label_options = data_plane::otlp_label_options(
-        &args.otlp_promote_resource_attributes,
-        views_file.as_ref(),
-    )?;
+    // Without a collector-views file the flag's names are promoted (a
+    // raw-only deployment follows Prometheus' `promote_resource_attributes`).
+    let mut otlp_label_options =
+        otlp::LabelOptions::from_flag(&args.otlp_promote_resource_attributes);
+    if let Some(file) = &views_file {
+        otlp_label_options = otlp_label_options
+            .with_views_file(file)
+            .map_err(anyhow::Error::msg)?;
+    }
     let forward_timeout = Duration::from_secs(args.forward_timeout_seconds);
     let mut state = DataPlane::with_options(
         plan,
