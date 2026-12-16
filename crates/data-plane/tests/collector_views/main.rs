@@ -473,7 +473,7 @@ async fn queries_sharing_a_merge_of_collector_windows_compute_it_once() {
     let states = states(alpha, width_ms, time_ms);
     assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
     let committed =
-        format!("asap_collector_states_windows_total{{view=\"{node}\",outcome=\"committed\"}}");
+        format!("asap_collector_view_windows_total{{node_id=\"{node}\",outcome=\"committed\"}}");
     wait_for(&state, &committed, (RANGE_MS / width_ms) as f64).await;
 
     let (reference_app, _reference) = data_plane(&plan, no_forward(time_ms - RANGE_MS));
