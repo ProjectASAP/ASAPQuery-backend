@@ -850,7 +850,11 @@ async fn windows_a_collector_sends_under_a_views_old_key_are_incomplete() {
     assert_eq!(post(&app, old_key).await, windows);
     common::barrier(&app, 0).await;
     let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
-    assert_ne!(status, StatusCode::OK, "answered from one instance: {answer}");
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "answered from one instance: {answer}"
+    );
     drop(state);
 }
 

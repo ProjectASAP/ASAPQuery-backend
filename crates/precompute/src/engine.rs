@@ -118,6 +118,9 @@ enum Command {
     /// committed.
     CollectorStates {
         states: Vec<ArrivedState>,
+        /// Windows the request's rejected states leave without a series
+        /// ([`CollectorViews::check`]): marked incomplete.
+        lacking: BTreeSet<ClosedWindow>,
         reply: oneshot::Sender<CollectorStateIngestReport>,
         committed: oneshot::Sender<i64>,
     },
@@ -128,6 +131,7 @@ enum Command {
 /// answer what staging did and when their windows are committed.
 type CollectorRequest = (
     Vec<ArrivedState>,
+    BTreeSet<ClosedWindow>,
     oneshot::Sender<CollectorStateIngestReport>,
     oneshot::Sender<i64>,
 );
@@ -738,8 +742,9 @@ impl InstalledPrecompute {
             return Err(IngestError::Busy);
         }
         let now_ms = self.shared.clock.now_ms();
-        let (states, mut report) = self.collector.check(batch, now_ms, &self.shared.metrics);
-        if states.is_empty() {
+        let (states, lacking, mut report) =
+            self.collector.check(batch, now_ms, &self.shared.metrics);
+        if states.is_empty() && lacking.is_empty() {
             return Ok(report);
         }
         let (reply, done) = oneshot::channel();
@@ -747,6 +752,7 @@ impl InstalledPrecompute {
         self.commands
             .send(Command::CollectorStates {
                 states,
+                lacking,
                 reply,
                 committed,
             })
@@ -1207,10 +1213,11 @@ fn serve_ingest(
                 }
                 Ok(Command::CollectorStates {
                     states,
+                    lacking,
                     reply,
                     committed,
                 }) => {
-                    collector_requests.push((states, reply, committed));
+                    collector_requests.push((states, lacking, reply, committed));
                     moved = true;
                 }
                 Ok(Command::Stop) => break,
@@ -1234,10 +1241,11 @@ fn serve_ingest(
                 }
                 Command::CollectorStates {
                     states,
+                    lacking,
                     reply,
                     committed,
                 } => {
-                    collector_requests.push((states, reply, committed));
+                    collector_requests.push((states, lacking, reply, committed));
                     moved = true;
                 }
                 Command::Stop => break 'serve,
@@ -1275,9 +1283,10 @@ fn serve_ingest(
                     // This pass closes their windows: it is moving.
                     Ok(Command::CollectorStates {
                         states,
+                        lacking,
                         reply,
                         committed,
-                    }) => collector_requests.push((states, reply, committed)),
+                    }) => collector_requests.push((states, lacking, reply, committed)),
                     Ok(Command::Stop) => break 'serve,
                     // A shard that died never answers: stop, failing the
                     // barriers waiting.
@@ -1311,9 +1320,10 @@ fn serve_ingest(
         let mut collector_late: BTreeMap<ClosedWindow, Vec<StagedState>> = BTreeMap::new();
         let mut collector_incomplete = Vec::new();
         let mut collector_committed = Vec::new();
-        for (states, reply, committed) in collector_requests.drain(..) {
+        for (states, lacking, reply, committed) in collector_requests.drain(..) {
             let request =
                 staging.stage(states, &mut ingestion, shared.clock.read(), &shared.metrics);
+            collector_incomplete.extend(staging.mark_incomplete(lacking, &ingestion));
             let _ = reply.send(request.report);
             for (window, states) in request.late {
                 collector_late.entry(window).or_default().extend(states);
