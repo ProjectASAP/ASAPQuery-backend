@@ -60,7 +60,7 @@ impl ArrivedState {
     fn apply_to(&self, state_sequences: &mut StateSequences) -> Applies {
         match state_sequences
             .iter_mut()
-            .find(|l| l.collector_instance_id == self.collector_instance_id)
+            .find(|applied| applied.collector_instance_id == self.collector_instance_id)
         {
             Some(state_sequence) if self.sequence <= state_sequence.last_sequence => {
                 Applies::Duplicate
@@ -106,7 +106,6 @@ struct Held {
     since_ms: i64,
 }
 
-/// One installed collector view.
 /// One series' state of one window, staged until the window commits.
 pub(crate) struct StagedState {
     pub(super) series: &'static Series,
@@ -527,24 +526,24 @@ mod tests {
     use crate::collector::CollectorViewOptions;
 
     /// A committed window keeps the series with a state and only the
-    /// state sequences that differ from its default: a series whose set
-    /// differs is listed, one set back to the default is unlisted, and a
-    /// series added late is present.
+    /// state sequences that differ from its common sequence: a series whose
+    /// set differs is listed, one set back to the common sequence is
+    /// unlisted, and a series added late is present.
     #[test]
     fn committed_state_sequences_list_only_those_off_the_common_one() {
         let state_sequence = |collector_instance_id, last_sequence| StateSequence {
             collector_instance_id,
             last_sequence,
         };
-        let default = state_sequence(1, 0);
+        let common_sequence = state_sequence(1, 0);
         let mut committed = CommittedSequences {
             series: vec![3, 5, 7],
-            common_sequence: default,
+            common_sequence,
             exceptions: BTreeMap::from([(7, smallvec![state_sequence(1, 2)])]),
         };
         committed.set(3, &[state_sequence(1, 1), state_sequence(2, 0)]);
         committed.set(9, &[state_sequence(2, 0)]);
-        committed.set(4, &[default]);
+        committed.set(4, &[common_sequence]);
         assert_eq!(committed.series, [3, 4, 5, 7, 9]);
         assert_eq!(
             committed.exceptions,
@@ -554,12 +553,12 @@ mod tests {
                 (9, smallvec![state_sequence(2, 0)]),
             ])
         );
-        assert_eq!(committed.of_series(4).to_vec(), [default]);
-        assert_eq!(committed.of_series(5).to_vec(), [default]);
+        assert_eq!(committed.of_series(4).to_vec(), [common_sequence]);
+        assert_eq!(committed.of_series(5).to_vec(), [common_sequence]);
         assert_eq!(committed.of_series(6).to_vec(), []);
         assert_eq!(committed.of_series(7).to_vec(), [state_sequence(1, 2)]);
-        committed.set(7, &[default]);
-        assert_eq!(committed.of_series(7).to_vec(), [default]);
+        committed.set(7, &[common_sequence]);
+        assert_eq!(committed.of_series(7).to_vec(), [common_sequence]);
         assert_eq!(committed.exceptions.len(), 2);
     }
 
@@ -699,15 +698,16 @@ mod tests {
     }
 
     /// A committed window's records keep §8's rules while it lists only
-    /// the state sequences that differ from its default: a retry of the
-    /// default record is a duplicate, a series with no state at commit
-    /// takes a late full (not a duplicate of the default), a late delta
-    /// moves a series off the default and its retry is a duplicate, a
-    /// second collector instance id's full adds a state sequence, a delta
-    /// ahead of its base waits for it; past the view's retention the
-    /// window's state sequences are dropped and its records are late.
+    /// the state sequences that differ from its common sequence: a retry of
+    /// the common sequence's record is a duplicate, a series with no state
+    /// at commit takes a late full (not a duplicate of the common
+    /// sequence), a late delta moves a series off the common sequence and
+    /// its retry is a duplicate, a second collector instance id's full adds
+    /// a state sequence, a delta ahead of its base waits for it; past the
+    /// view's retention the window's state sequences are dropped and its
+    /// records are late.
     #[test]
-    fn a_committed_window_lists_only_the_state_sequences_off_its_default() {
+    fn a_committed_window_lists_only_the_state_sequences_off_the_common_sequence() {
         let (mut ingestion, width) = ingestion();
         let metrics = Metrics::new(&[]);
         let mut staging = Staging::default();
