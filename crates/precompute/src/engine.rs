@@ -251,9 +251,11 @@ struct Shared {
     precompute_gate: Mutex<()>,
     metrics: Arc<Metrics>,
     clock: WallClock,
-    /// For tests ([`PrecomputeOptions::routing_delay_after_flush_ms`]).
+    /// For tests: how long the coordinator waits, in ms, after every shard
+    /// answered a flush, before it closes windows and publishes the routing
+    /// ([`InstalledPrecompute::set_routing_delay_after_flush`]).
     #[cfg(feature = "test-hooks")]
-    routing_delay_after_flush: std::time::Duration,
+    routing_delay_after_flush_ms: AtomicU64,
     /// Raw samples sent to the `raw-compress` thread and not yet encoded:
     /// past [`RAW_COMPRESS_QUEUE_SAMPLES`], shards encode their panes
     /// themselves, so a thread that falls behind bounds the panes waiting
@@ -293,11 +295,6 @@ pub struct PrecomputeOptions {
     pub check_task_inputs: bool,
     /// For tests: how long every shard but the first waits per batch.
     pub shard_delay_ms: u64,
-    /// For tests: how long the coordinator waits, after every shard
-    /// answered a flush, before it closes windows and publishes the routing.
-    /// Only with the `test-hooks` feature, so production has no such wait.
-    #[cfg(feature = "test-hooks")]
-    pub routing_delay_after_flush_ms: u64,
     /// How the views of a closed window are built.
     pub precompute_mode: PrecomputeMode,
     /// Push mode: how each shard coalesces samples into morsels.
@@ -442,6 +439,18 @@ pub struct InstalledPrecompute {
 }
 
 impl InstalledPrecompute {
+    /// For tests: makes the ingest coordinator wait `delay`, after every
+    /// shard answered a flush, before it closes windows and publishes the
+    /// routing. Only with the `test-hooks` feature, so production has no
+    /// such wait.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_routing_delay_after_flush(&self, delay: std::time::Duration) {
+        let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.shared
+            .routing_delay_after_flush_ms
+            .store(delay_ms, Ordering::Relaxed);
+    }
+
     /// Starts the threads that run `ingestion` and `precompute`, compiled
     /// from the installed plan; they publish what query runs read to
     /// `published`. With `persisted`, the views stored in its files are
@@ -560,9 +569,7 @@ impl InstalledPrecompute {
             clock: options.clock.clone(),
             raw_compress_queued: AtomicUsize::new(0),
             #[cfg(feature = "test-hooks")]
-            routing_delay_after_flush: std::time::Duration::from_millis(
-                options.routing_delay_after_flush_ms,
-            ),
+            routing_delay_after_flush_ms: AtomicU64::new(0),
         });
         let (commands, command_receiver) = channel();
         let (jobs, job_receiver) = sync_channel(options.max_precompute_backlog.max(1));
@@ -1280,8 +1287,11 @@ fn serve_ingest(
                 }
             }
             #[cfg(feature = "test-hooks")]
-            if !shared.routing_delay_after_flush.is_zero() {
-                std::thread::sleep(shared.routing_delay_after_flush);
+            {
+                let delay_ms = shared.routing_delay_after_flush_ms.load(Ordering::Relaxed);
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
             }
             ingestion.advance_clock(flush_sent.wall_ms);
             if arrived {
@@ -2792,8 +2802,6 @@ mod tests {
             slow_refreshes: Vec::new(),
             check_task_inputs: false,
             shard_delay_ms: 0,
-            #[cfg(feature = "test-hooks")]
-            routing_delay_after_flush_ms: 0,
             precompute_mode: PrecomputeMode::Window,
             push_batching: crate::push::MorselBatching::default(),
             precompute_memory_budget_bytes: None,
