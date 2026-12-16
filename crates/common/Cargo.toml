@@ -15,7 +15,7 @@ asap-types.workspace = true
 # `FallbackClient` is used as `Arc<dyn …>`, so its async method must be
 # object safe; native `async fn` in traits is not.
 async-trait.workspace = true
-# The collector <-> backend contract: `CollectorViewsFile` and the exact
-# state kind bytes `order_sensitive` follows.
+# The collector <-> backend contract: `CollectorViewsFile`, re-exported
+# for the planes that load the collector-views file.
 asap-collector-contract.workspace = true
 thiserror.workspace = true
