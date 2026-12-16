@@ -811,6 +811,49 @@ async fn states_of_an_unchanged_view_from_an_earlier_plan_are_ingested() {
     assert_eq!(answer, expected);
 }
 
+/// After a reinstall that changed a view's key, a collector instance that
+/// has not reloaded the plan still sends the view's states under the old
+/// key. They are rejected, and the windows they were for lack that
+/// instance's series: those windows are incomplete, and a query reading
+/// them is not answered from the other instances' states alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_a_collector_sends_under_a_views_old_key_are_incomplete() {
+    let (plan, node, width_ms, alpha) = plan();
+    let time_ms = query_time_ms();
+    let (app, state) = collector_data_plane(&plan, node);
+    let (reloaded, not_reloaded): (Vec<State>, Vec<State>) = states(alpha, width_ms, time_ms)
+        .into_iter()
+        .map(|state| State {
+            instance_id: if state.job == "a" { 1 } else { 2 },
+            ..state
+        })
+        .partition(|state| state.instance_id == 1);
+    assert_eq!(post(&app, body(&plan, node, width_ms, &reloaded)).await, 0);
+    let old_key = edited(body(&plan, node, width_ms, &not_reloaded), |metric| {
+        let key = metric
+            .metadata
+            .iter_mut()
+            .find(|entry| entry.key == "asap.view_state_key")
+            .unwrap();
+        let Some(any_value::Value::StringValue(text)) =
+            key.value.as_ref().and_then(|value| value.value.clone())
+        else {
+            panic!("the view state key is text");
+        };
+        let mut old: Value = serde_json::from_str(&text).unwrap();
+        old["definition_id"] = Value::from("an earlier definition");
+        key.value = Some(AnyValue {
+            value: Some(any_value::Value::StringValue(old.to_string())),
+        });
+    });
+    let windows = not_reloaded.len() as i64;
+    assert_eq!(post(&app, old_key).await, windows);
+    common::barrier(&app, 0).await;
+    let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
+    assert_ne!(status, StatusCode::OK, "answered from one instance: {answer}");
+    drop(state);
+}
+
 /// `body` with its one metric changed by `edit`.
 fn edited(body: Vec<u8>, edit: impl FnOnce(&mut Metric)) -> Vec<u8> {
     let mut request: ExportMetricsServiceRequest = prost::Message::decode(&body[..]).unwrap();
