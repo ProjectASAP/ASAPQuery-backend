@@ -193,6 +193,8 @@ enum PrecomputeJob {
         raw_data: RawShards,
         states: Vec<StagedState>,
         samples: u64,
+        /// The window is a collector view's ([`Ingestion::is_collector_group`]).
+        collector: bool,
     },
     /// A collector view's window a broken state sequence made incomplete: marked,
     /// with the windows built from it, so no query answers from them.
@@ -1406,6 +1408,7 @@ fn serve_ingest(
                 raw_data,
                 states: Vec::new(),
                 samples: samples.len() as u64,
+                collector: ingestion.is_collector_group(window.group),
             };
             if jobs.send(job).is_err() {
                 break 'serve;
@@ -1417,6 +1420,7 @@ fn serve_ingest(
                 raw_data: Arc::new(vec![Arc::new(ingestion.late_raw_data())]),
                 states,
                 samples: 0,
+                collector: ingestion.is_collector_group(window.group),
             };
             if jobs.send(job).is_err() {
                 break 'serve;
@@ -1942,8 +1946,10 @@ fn serve_precompute(
                     raw_data,
                     states,
                     samples,
+                    collector,
                 }) => {
                     let pending = late.entry(window).or_default();
+                    pending.collector = collector;
                     if precompute.recomputes(window.group) {
                         // The raw data whole, as of the newest pass: it
                         // holds the late samples of the earlier ones.
@@ -2078,6 +2084,8 @@ struct PendingLate {
     raw_data: Vec<Arc<RawData>>,
     states: Vec<StagedState>,
     samples: u64,
+    /// The window is a collector view's.
+    collector: bool,
 }
 
 /// A window persisted after the views are published: its group, range,
@@ -2112,6 +2120,7 @@ fn merge_late(
         raw_data,
         states,
         samples,
+        collector: is_collector_group,
     } = pending;
     // A collector view's late states are its rows' change; a window of it
     // not stored (one before the group's first) is stored with them.
@@ -2130,7 +2139,7 @@ fn merge_late(
             Arc::new(raw_data),
             rows,
             views,
-            options.collector.is_collector_group(window.group),
+            is_collector_group,
             closed_through,
         )
     });

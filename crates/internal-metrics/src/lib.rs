@@ -349,7 +349,8 @@ impl CollectorStateMetrics {
         });
     }
 
-    /// The `asap_collector_states_*` series in the Prometheus text format;
+    /// The `asap_collector_states_*` and `asap_collector_view_windows_total`
+    /// series in the Prometheus text format;
     /// nothing before a state arrived.
     pub fn render(&self, out: &mut String) {
         let views = self.views.lock().unwrap_or_else(|e| e.into_inner());
