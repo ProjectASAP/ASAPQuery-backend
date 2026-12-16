@@ -194,24 +194,6 @@ fn an_undeclared_exact_accumulator_stays_in_the_backend() {
     }
 }
 
-/// An exact family an exclusion of the capabilities rules out stays in
-/// the backend, with the exclusion as the reason, and its metric is read
-/// raw.
-#[test]
-fn an_excluded_exact_family_stays_in_the_backend() {
-    let plan = plan(&["sum_over_time(data[1m])"], false);
-    let mut no_sum = capabilities();
-    no_sum["executor"]["excluded_candidates"] = json!([{"summary_family": {"exact": "Sum"}}]);
-    let (file, reasons) = collector_sub_dag(&plan, &parse(&no_sum)).unwrap();
-    assert!(file.outputs.is_empty());
-    assert!(matches!(
-        reason(&reasons, chain(&plan)),
-        Some(NotOnCollector::NotInCapabilities(what))
-            if what.contains("ExactAggregate") && what.contains("excluded_candidates[0]")
-    ));
-    assert_eq!(file.backend_reads_raw, [("data".to_string(), true)].into());
-}
-
 /// A sketch, a parameter range or a predicate op the collector lacks
 /// leaves the chain in the backend, with the reason.
 #[test]

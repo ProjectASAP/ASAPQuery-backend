@@ -70,7 +70,7 @@ fn decode_with(
                 value,
             })
             .collect(),
-        rejected_points: decoded.rejected_points,
+        delta_sum_points_rejected: decoded.delta_sum_points_rejected,
         sketch_points_without_view: decoded.sketch_points_without_view,
         view_states: decoded.view_states,
     })
@@ -543,7 +543,7 @@ fn delta_sums_are_rejected() {
         names,
         ["cumulative", "cumulative", "unspecified", "h_count"]
     );
-    assert_eq!(decoded.rejected_points, 3);
+    assert_eq!(decoded.rejected_points(), 3);
     assert!(decoded
         .rejection_message()
         .unwrap()
@@ -635,7 +635,7 @@ fn no_recorded_value_points_give_stale_markers() {
             ("s_count", ms, STALE_NAN_BITS),
         ]
     );
-    assert_eq!(decoded.rejected_points, 0);
+    assert_eq!(decoded.rejected_points(), 0);
     assert_eq!(decoded.rejection_message(), None);
 }
 
@@ -1309,7 +1309,7 @@ fn an_envelope_point_without_a_view_is_rejected_alone() {
     let decoded = decoded(&encode(&request(vec![unnamed, raw]))).unwrap();
     assert_eq!(decoded.samples.len(), 1);
     assert_eq!(decoded.samples[0].value, 1.5);
-    assert_eq!(decoded.rejected_points, 2);
+    assert_eq!(decoded.rejected_points(), 2);
     assert_eq!(decoded.sketch_points_without_view, 2);
     assert!(decoded.view_states.is_empty());
     assert!(decoded
