@@ -97,8 +97,7 @@ use asap_collector_contract::metadata::{
 };
 use asap_collector_contract::{prometheus_labels, StateSequence};
 use common::{
-    CollectorSeriesStates, CollectorViewStates, FullOrDelta, LabelSet, ViewStateBatch,
-    ViewStateKey, WindowState,
+    CollectorSeriesStates, CollectorViewStates, LabelSet, ViewStateBatch, ViewStateKey, WindowState,
 };
 use prometheus_remote_write::series_cache::SeriesCache;
 use prometheus_remote_write::wire::{Reader, Value};
@@ -140,7 +139,7 @@ pub enum OtlpError {
     #[error("request has more than {0} points")]
     TooManyPoints(usize),
     /// A collector view's metric whose metadata lacks or misstates the view
-    /// identity, or a `asap.state` point outside such a metric.
+    /// identity, or an `asap.state` point outside such a metric.
     #[error("metric {metric}: view identity: {reason}")]
     ViewIdentity { metric: String, reason: String },
 }
@@ -169,7 +168,7 @@ pub struct Decoded<S> {
     pub samples: Vec<S>,
     /// Points of sums with DELTA temporality, refused.
     pub delta_sum_points_rejected: u64,
-    /// Points with a `asap.state` under a metric whose metadata names
+    /// Points with an `asap.state` under a metric whose metadata names
     /// no view (a sketch exporter sent here), refused.
     pub state_points_without_view: u64,
     /// The collector view states, by view and series, in request order.
@@ -855,12 +854,6 @@ impl<B: SampleBuilder> Walk<'_, B> {
                 metric: name.to_string(),
                 reason: format!("{STATE_ATTRIBUTE}: {reason}"),
             })?;
-        // The frame checked that a full is sequence 0 and a delta's base
-        // the sequence before.
-        let full_or_delta = match sequence.checked_sub(1) {
-            None => FullOrDelta::Full,
-            Some(base_sequence) => FullOrDelta::Delta { base_sequence },
-        };
         if self.decoded.samples.len() >= self.max_points {
             return Err(OtlpError::TooManyPoints(self.point_limit));
         }
@@ -884,7 +877,6 @@ impl<B: SampleBuilder> Walk<'_, B> {
             window_end_ms: (time_nanos / 1_000_000) as i64,
             state_bytes: state_bytes.to_vec(),
             sequence,
-            full_or_delta,
         });
         Ok(())
     }

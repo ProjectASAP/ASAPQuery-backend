@@ -365,7 +365,11 @@ async fn equal_bytes_late_states_with_distinct_sequences_both_merge() {
             .unwrap()
             .asapv1 = record(kind, on_time);
         assert_eq!(post(&app, body(&plan, node, width_ms, &all)).await, 0);
-        wait_for(&state, &committed(node), (RANGE_MS / width_ms) as f64).await;
+        common::barrier(&app, 0).await;
+        assert_eq!(
+            metric(&state, &committed(node)),
+            (RANGE_MS / width_ms) as f64
+        );
         let late_state = |sequence: u64| State {
             job: "a",
             end_ms: before,

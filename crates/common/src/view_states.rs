@@ -53,18 +53,7 @@ pub struct WindowState {
     /// For a full, the state sequence's state so far; for a delta, the state of
     /// the samples since its base.
     pub state_bytes: Vec<u8>,
-    /// Its place in its state sequence: 0 for a full.
+    /// Its place in its state sequence: 0 for a full, else a delta onto
+    /// record `sequence - 1`.
     pub sequence: u64,
-    /// Full or delta, with a delta's base.
-    pub full_or_delta: FullOrDelta,
-}
-
-/// Whether a record starts its state sequence or applies onto its base.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FullOrDelta {
-    /// Sequence 0: the state sequence's state so far.
-    Full,
-    /// The state of the samples since record `base_sequence`, which is
-    /// `sequence - 1`.
-    Delta { base_sequence: u64 },
 }

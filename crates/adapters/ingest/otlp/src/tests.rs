@@ -1,5 +1,4 @@
 use super::*;
-use common::FullOrDelta;
 use proto::collector::metrics::v1::{ExportMetricsServiceRequest, ExportMetricsServiceResponse};
 use proto::common::v1::{any_value, AnyValue, InstrumentationScope, KeyValue};
 use proto::metrics::v1::{
@@ -1075,7 +1074,6 @@ fn a_view_metrics_points_are_states_labeled_as_raw_samples() {
                         window_end_ms: WINDOW_END_MS as i64,
                         state_bytes: vec![1, 2, 3],
                         sequence: 0,
-                        full_or_delta: FullOrDelta::Full,
                     }],
                 }],
             }],
@@ -1187,10 +1185,7 @@ fn sequence_frames_are_decoded_and_checked() {
     let series = &views[0].series[0];
     assert_eq!(views[0].collector_instance_id, 7);
     let record = &series.states[0];
-    assert_eq!(
-        (record.sequence, record.full_or_delta),
-        (3, FullOrDelta::Delta { base_sequence: 2 })
-    );
+    assert_eq!(record.sequence, 3);
     assert_eq!(record.state_bytes, state_bytes);
     assert!(series.labels.keys().all(|name| !name.starts_with("asap")));
     let refused = |metric: Metric| match decoded(&encode(&request(vec![metric]))) {
@@ -1301,7 +1296,7 @@ fn samples_whose_values_hold_separators_are_different_series() {
     assert_eq!(got, want);
 }
 
-/// A `asap.state` point under a metric naming no view (a sketch
+/// An `asap.state` point under a metric naming no view (a sketch
 /// exporter sent here by mistake) is rejected alone and counted; the raw
 /// samples of the same request are ingested.
 #[test]
