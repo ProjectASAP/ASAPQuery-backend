@@ -1,7 +1,239 @@
-diff -ru -x target $ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources/paced-feeder/src/encode.rs paced-feeder/src/encode.rs
---- $ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources/paced-feeder/src/encode.rs	2026-11-20 20:42:30.113822466 +0000
-+++ paced-feeder/src/encode.rs	2026-11-21 16:31:06.745609522 +0000
-@@ -466,6 +466,7 @@
+The paced feeder changes the demo's feeds need (explicit label values, realistic values: Zipf,
+counters with resets, paired counters, cumulative histograms; the remote write request shape),
+against ProjectASAP/ASAPQuery 5f0f00abf31e40a21ebc87a40ba0449796c63b06. scripts/build.sh applies it
+in asap-tools/data-sources with patch -p0.
+
+diff -ruN paced-feeder/README.md paced-feeder/README.md
+--- paced-feeder/README.md
++++ paced-feeder/README.md
+@@ -194,6 +194,25 @@
+ name, as Prometheus requires; it also works against Prometheus'
+ remote-write receiver (`--web.enable-remote-write-receiver`).
+ 
++`--remote-write-shape` sets how a request groups its samples into
++`TimeSeries` messages; the samples, timestamps, requests and pacing are the
++same either way:
++
++- `per-sample` (default): one `TimeSeries` (labels + one sample) per sample,
++  the labels repeated for each. This is what Prometheus' remote write queue
++  manager sends: each shard batches up to `max_samples_per_send` (2,000)
++  samples or waits `batch_send_deadline` (5 s), and `populateTimeSeries`
++  (`storage/remote/queue_manager.go`) gives every pending `TimeSeries`
++  exactly one sample, even when several samples of one series share a
++  request. Prometheus agent mode and vmagent's scrape path send the same shape.
++- `per-series`: one `TimeSeries` per series of the request with all of that
++  series' samples in timestamp order, the labels sent once, as senders that
++  group by series send (e.g. the OpenTelemetry Collector's
++  `prometheusremotewrite` exporter). A request holds whole series of one
++  tick, so a series has `--samples-per-sec` samples per `TimeSeries`; at 1
++  sample per second both shapes encode the same bytes. For records metrics a
++  series is a label-value tuple and value field.
++
+ A record of a records metric becomes one sample per value field, named
+ `<metric>.<field>` (`http.latency`, `http.user_id`), with the record's labels
+ and timestamp. ASAPQuery's SQL mode routes a sample to the aggregations whose
+diff -ruN paced-feeder/src/encode.rs paced-feeder/src/encode.rs
+--- paced-feeder/src/encode.rs
++++ paced-feeder/src/encode.rs
+@@ -5,6 +5,8 @@
+ use crate::records::{RecordMetric, Records};
+ use crate::workload::{Metric, Row, Rows};
+ use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
++use serde::Serialize;
++use std::collections::HashMap;
+ use std::ops::Range;
+ use std::sync::Arc;
+ 
+@@ -27,17 +29,38 @@
+     }
+ }
+ 
++/// How a remote write request groups its samples into `TimeSeries` messages.
++/// Both shapes carry the same samples (series, timestamp, value) in the same
++/// requests; only the encoding differs.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Serialize)]
++#[serde(rename_all = "kebab-case")]
++pub enum RemoteWriteShape {
++    /// One `TimeSeries` (labels + one sample) per sample, the labels repeated
++    /// for every sample. This is what Prometheus' remote write queue manager
++    /// sends (`populateTimeSeries` in `storage/remote/queue_manager.go` gives
++    /// each pending `TimeSeries` exactly one sample), and Prometheus agent
++    /// mode and vmagent's scrape path send the same shape.
++    #[default]
++    PerSample,
++    /// One `TimeSeries` per series of the request, holding all of that
++    /// series' samples of the request in timestamp order, the labels sent
++    /// once. Senders that batch by series signature send this shape, e.g. the
++    /// OpenTelemetry Collector's `prometheusremotewrite` exporter.
++    PerSeries,
++}
++
+ /// Prometheus remote write: a snappy-compressed `WriteRequest` with one
+-/// `TimeSeries` (labels + one sample) per row.
++/// `TimeSeries` per row or per series of the request (see [`RemoteWriteShape`]).
+ pub struct RemoteWriteEncoder {
+     /// Encoded `Label` fields (`TimeSeries` field 1) for each series, sorted by
+     /// label name as Prometheus requires, `__name__` included.
+     series_labels: Vec<Vec<u8>>,
++    shape: RemoteWriteShape,
+ }
+ 
+ impl RemoteWriteEncoder {
+     /// Series of `metric`, sent with `__name__` = `name`.
+-    pub fn new(metric: &Metric, name: &str) -> Self {
++    pub fn new(metric: &Metric, name: &str, shape: RemoteWriteShape) -> Self {
+         let series_labels = metric
+             .series
+             .iter()
+@@ -57,18 +80,30 @@
+                 buf
+             })
+             .collect();
+-        Self { series_labels }
++        Self {
++            series_labels,
++            shape,
++        }
+     }
+ }
+ 
+ impl Encoder for RemoteWriteEncoder {
+     fn encode(&self, rows: &Rows, range: Range<usize>) -> Vec<u8> {
++        let rows = &samples(rows)[range];
++        // Rows are series-major (see `Workload::series_rows`), so a series'
++        // samples of the request are one run, already in timestamp order.
++        let groups: Box<dyn Iterator<Item = &[Row]>> = match self.shape {
++            RemoteWriteShape::PerSample => Box::new(rows.chunks(1)),
++            RemoteWriteShape::PerSeries => Box::new(rows.chunk_by(|a, b| a.series == b.series)),
++        };
+         let mut request = Vec::new();
+         let mut series = Vec::new();
+-        for row in &samples(rows)[range] {
++        for group in groups {
+             series.clear();
+-            series.extend_from_slice(&self.series_labels[row.series]);
+-            encode_sample(row.value, row.timestamp_ms, &mut series);
++            series.extend_from_slice(&self.series_labels[group[0].series]);
++            for row in group {
++                encode_sample(row.value, row.timestamp_ms, &mut series);
++            }
+             encode_bytes_field(1, &series, &mut request);
+         }
+         compress(&request)
+@@ -109,6 +144,7 @@
+     label_values: Vec<Vec<Vec<u8>>>,
+     /// The encoded `__name__` `Label` field of each value field.
+     names: Vec<Vec<u8>>,
++    shape: RemoteWriteShape,
+ }
+ 
+ /// The `__name__` of value field `field` of records metric `metric`.
+@@ -117,7 +153,7 @@
+ }
+ 
+ impl RecordsRemoteWriteEncoder {
+-    pub fn new(metric: Arc<RecordMetric>) -> Self {
++    pub fn new(metric: Arc<RecordMetric>, shape: RemoteWriteShape) -> Self {
+         let mut sorted: Vec<(&str, Option<usize>)> = metric
+             .labels
+             .iter()
+@@ -159,6 +195,18 @@
+             label_values,
+             names,
+             metric,
++            shape,
++        }
++    }
++
++    /// Appends the `Label` fields of value field `field` of a record with
++    /// label value indices `labels`, in name order.
++    fn encode_labels(&self, labels: &[u32], field: usize, series: &mut Vec<u8>) {
++        for label in &self.order {
++            series.extend_from_slice(match label {
++                None => &self.names[field],
++                Some(l) => &self.label_values[*l][labels[*l] as usize],
++            });
+         }
+     }
+ }
+@@ -166,20 +214,47 @@
+ impl Encoder for RecordsRemoteWriteEncoder {
+     fn encode(&self, rows: &Rows, range: Range<usize>) -> Vec<u8> {
+         let mut request = Vec::new();
+-        let mut series = Vec::new();
+-        for_each_record(&self.metric, rows, range, |timestamp_ms, labels, values| {
+-            for (field, &value) in values.iter().enumerate() {
+-                series.clear();
+-                for label in &self.order {
+-                    series.extend_from_slice(match label {
+-                        None => &self.names[field],
+-                        Some(l) => &self.label_values[*l][labels[*l] as usize],
+-                    });
++        match self.shape {
++            RemoteWriteShape::PerSample => {
++                let mut series = Vec::new();
++                for_each_record(&self.metric, rows, range, |timestamp_ms, labels, values| {
++                    for (field, &value) in values.iter().enumerate() {
++                        series.clear();
++                        self.encode_labels(labels, field, &mut series);
++                        encode_sample(value, timestamp_ms, &mut series);
++                        encode_bytes_field(1, &series, &mut request);
++                    }
++                });
++            }
++            RemoteWriteShape::PerSeries => {
++                // A series is a label value tuple and a value field. Records
++                // come in timestamp order, so each series' samples do too.
++                let mut index: HashMap<Vec<u32>, usize> = HashMap::new();
++                let mut series: Vec<Vec<u8>> = Vec::new();
++                let mut key = Vec::new();
++                for_each_record(&self.metric, rows, range, |timestamp_ms, labels, values| {
++                    for (field, &value) in values.iter().enumerate() {
++                        key.clear();
++                        key.extend_from_slice(labels);
++                        key.push(field as u32);
++                        let i = match index.get(key.as_slice()) {
++                            Some(&i) => i,
++                            None => {
++                                let mut buf = Vec::new();
++                                self.encode_labels(labels, field, &mut buf);
++                                series.push(buf);
++                                index.insert(key.clone(), series.len() - 1);
++                                series.len() - 1
++                            }
++                        };
++                        encode_sample(value, timestamp_ms, &mut series[i]);
++                    }
++                });
++                for buf in &series {
++                    encode_bytes_field(1, buf, &mut request);
+                 }
+-                encode_sample(value, timestamp_ms, &mut series);
+-                encode_bytes_field(1, &series, &mut request);
+             }
+-        });
++        }
+         compress(&request)
+     }
+ }
+@@ -332,7 +407,7 @@
+ mod tests {
+     use super::*;
+     use crate::table::series_labels;
+-    use crate::workload::{Kind, LabelSpec, Metric, Workload};
++    use crate::workload::{series_batches, Kind, LabelSpec, Metric, Workload};
+     use prost::Message;
+ 
+     // Mirrors the remote write types in
+@@ -375,6 +450,7 @@
+             cardinality,
+             child_of: child_of.map(str::to_string),
+             skew: None,
++            values: None,
+         };
+         let labels = vec![
+             label("zone", 2, None),
+@@ -390,6 +466,7 @@
              series,
              kind: Kind::Counter,
              seed: 0,
@@ -9,9 +241,203 @@ diff -ru -x target $ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources/paced-feeder/s
          };
          Workload {
              samples_per_sec: 1,
-diff -ru -x target $ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources/paced-feeder/src/table.rs paced-feeder/src/table.rs
---- $ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources/paced-feeder/src/table.rs	2026-11-20 20:42:30.141822796 +0000
-+++ paced-feeder/src/table.rs	2026-11-21 20:49:19.088426624 +0000
+@@ -412,7 +489,7 @@
+         let w = grouped();
+         let rows = w.series_rows(0, 2, 1_700_000_000_000);
+         let request = decode_remote_write(&encode_all(
+-            &RemoteWriteEncoder::new(&w.metrics[0], "data"),
++            &RemoteWriteEncoder::new(&w.metrics[0], "data", RemoteWriteShape::PerSample),
+             &rows,
+         ));
+         assert_eq!(request.timeseries.len(), rows.len());
+@@ -447,7 +524,7 @@
+         let metric = &w.metrics[0];
+         let rows = w.series_rows(0, 0, 1_000);
+         let request = decode_remote_write(&encode_all(
+-            &RemoteWriteEncoder::new(metric, &metric.name),
++            &RemoteWriteEncoder::new(metric, &metric.name, RemoteWriteShape::PerSample),
+             &rows,
+         ));
+         assert_eq!(request.timeseries.len(), 12);
+@@ -561,7 +638,8 @@
+             indices: 1_030..1_040,
+         });
+         let request = decode_remote_write(
+-            &RecordsRemoteWriteEncoder::new(Arc::clone(&metric)).encode(&rows, 2..5),
++            &RecordsRemoteWriteEncoder::new(Arc::clone(&metric), RemoteWriteShape::PerSample)
++                .encode(&rows, 2..5),
+         );
+         assert_eq!(request.timeseries.len(), 6);
+         for (i, pair) in request.timeseries.chunks(2).enumerate() {
+@@ -646,7 +724,8 @@
+         let rows = Rows::Records(metric.tick(2, 0));
+         let range = 0..rows.len();
+         let request = decode_remote_write(
+-            &RecordsRemoteWriteEncoder::new(Arc::clone(&metric)).encode(&rows, range.clone()),
++            &RecordsRemoteWriteEncoder::new(Arc::clone(&metric), RemoteWriteShape::PerSample)
++                .encode(&rows, range.clone()),
+         );
+         let decoded = decode_record_rows(
+             &RecordsRowBinaryEncoder::new(Arc::clone(&metric)).encode(&rows, range),
+@@ -675,6 +754,87 @@
+         }
+     }
+ 
++    type LabeledSample = (Vec<(String, String)>, i64, u64);
++
++    /// Every sample of a request as (sorted labels, timestamp, value bits),
++    /// sorted: the multiset the request carries, whatever its shape.
++    fn sample_multiset(request: &WriteRequest) -> Vec<LabeledSample> {
++        let mut samples: Vec<_> = request
++            .timeseries
++            .iter()
++            .flat_map(|ts| {
++                let labels: Vec<(String, String)> = ts
++                    .labels
++                    .iter()
++                    .map(|l| (l.name.clone(), l.value.clone()))
++                    .collect();
++                ts.samples
++                    .iter()
++                    .map(move |s| (labels.clone(), s.timestamp, s.value.to_bits()))
++            })
++            .collect();
++        samples.sort_unstable();
++        samples
++    }
++
++    /// Samples of each `TimeSeries` are in timestamp order and no two
++    /// `TimeSeries` of the request share labels.
++    fn assert_one_series_per_label_set(request: &WriteRequest) {
++        let mut seen = std::collections::HashSet::new();
++        for ts in &request.timeseries {
++            let labels: Vec<(&str, &str)> = ts
++                .labels
++                .iter()
++                .map(|l| (l.name.as_str(), l.value.as_str()))
++                .collect();
++            assert!(seen.insert(labels), "labels repeated across TimeSeries");
++            assert!(ts
++                .samples
++                .windows(2)
++                .all(|w| w[0].timestamp <= w[1].timestamp));
++        }
++    }
++
++    #[test]
++    fn both_remote_write_shapes_send_the_same_samples() {
++        // 3 samples per second per series, two requests cut between series.
++        let w = Workload::grouped("data", 7, 4, 5, 3, 1.5, 1.0);
++        let metric = &w.metrics[0];
++        let rows = Rows::Samples(w.series_rows(0, 2, 1_700_000_000_000));
++        let encode = |shape, range| {
++            decode_remote_write(
++                &RemoteWriteEncoder::new(metric, "data", shape).encode(&rows, range),
++            )
++        };
++        for range in series_batches(rows.len(), 3, 30) {
++            let per_sample = encode(RemoteWriteShape::PerSample, range.clone());
++            let per_series = encode(RemoteWriteShape::PerSeries, range.clone());
++            assert_eq!(per_sample.timeseries.len(), range.len());
++            assert_eq!(per_series.timeseries.len(), range.len() / 3);
++            assert!(per_series.timeseries.iter().all(|ts| ts.samples.len() == 3));
++            assert_one_series_per_label_set(&per_series);
++            assert_eq!(sample_multiset(&per_sample), sample_multiset(&per_series));
++        }
++    }
++
++    #[test]
++    fn both_remote_write_shapes_send_the_same_records() {
++        let metric = http();
++        let rows = Rows::Records(metric.tick(1, 0));
++        let encode = |shape| {
++            decode_remote_write(
++                &RecordsRemoteWriteEncoder::new(Arc::clone(&metric), shape).encode(&rows, 100..700),
++            )
++        };
++        let per_sample = encode(RemoteWriteShape::PerSample);
++        let per_series = encode(RemoteWriteShape::PerSeries);
++        assert_eq!(per_sample.timeseries.len(), 2 * 600);
++        // Skewed labels repeat, so some series hold several records.
++        assert!(per_series.timeseries.len() < per_sample.timeseries.len());
++        assert_one_series_per_label_set(&per_series);
++        assert_eq!(sample_multiset(&per_sample), sample_multiset(&per_series));
++    }
++
+     #[test]
+     #[should_panic(expected = "a series encoder was given records")]
+     fn series_encoders_reject_records() {
+diff -ruN paced-feeder/src/main.rs paced-feeder/src/main.rs
+--- paced-feeder/src/main.rs
++++ paced-feeder/src/main.rs
+@@ -15,7 +15,7 @@
+ use clap::{Parser, ValueEnum};
+ use encode::{
+     record_columns, row_binary_columns, Encoder, RecordsRemoteWriteEncoder,
+-    RecordsRowBinaryEncoder, RemoteWriteEncoder, RowBinaryEncoder,
++    RecordsRowBinaryEncoder, RemoteWriteEncoder, RemoteWriteShape, RowBinaryEncoder,
+ };
+ use serde::Serialize;
+ use std::sync::Arc;
+@@ -101,6 +101,12 @@
+     /// remote write it counts samples: a record is one per value field.
+     #[arg(long)]
+     batch_rows: Option<usize>,
++    /// How remote write requests group samples into `TimeSeries`:
++    /// `per-sample` (one sample per `TimeSeries`, as Prometheus' queue
++    /// manager sends) or `per-series` (one `TimeSeries` per series of the
++    /// request with all its samples). Same samples and requests either way.
++    #[arg(long, value_enum, default_value_t = RemoteWriteShape::PerSample)]
++    remote_write_shape: RemoteWriteShape,
+     /// Concurrent requests within one tick.
+     #[arg(long, default_value_t = 16)]
+     concurrency: usize,
+@@ -123,6 +129,8 @@
+ #[derive(Debug, Serialize)]
+ struct RunStats {
+     sink: SinkKind,
++    /// Unset for ClickHouse.
++    remote_write_shape: Option<RemoteWriteShape>,
+     /// Unset with `--workload-table`.
+     groups: Option<usize>,
+     series_per_group: Option<usize>,
+@@ -198,7 +206,11 @@
+             .map(|metric| match sink {
+                 SinkKind::RemoteWrite => Target {
+                     request: remote_write(),
+-                    encoder: Box::new(RemoteWriteEncoder::new(metric, &metric.name)),
++                    encoder: Box::new(RemoteWriteEncoder::new(
++                        metric,
++                        &metric.name,
++                        args.remote_write_shape,
++                    )),
+                     batch_rows,
+                 },
+                 SinkKind::Clickhouse => {
+@@ -219,7 +231,10 @@
+             // Remote write's batch counts samples, one per value field.
+             SinkKind::RemoteWrite => Target {
+                 request: remote_write(),
+-                encoder: Box::new(RecordsRemoteWriteEncoder::new(Arc::clone(metric))),
++                encoder: Box::new(RecordsRemoteWriteEncoder::new(
++                    Arc::clone(metric),
++                    args.remote_write_shape,
++                )),
+                 batch_rows: (batch_rows / metric.fields.len()).max(1),
+             },
+             SinkKind::Clickhouse => Target {
+@@ -557,6 +572,8 @@
+     let grouped = args.workload_table.is_none();
+     let run = RunStats {
+         sink: sink_kind,
++        remote_write_shape: matches!(sink_kind, SinkKind::RemoteWrite)
++            .then_some(args.remote_write_shape),
+         groups: args.groups,
+         series_per_group: args.series_per_group,
+         pareto_shape: grouped.then_some(args.pareto_shape),
+diff -ruN paced-feeder/src/table.rs paced-feeder/src/table.rs
+--- paced-feeder/src/table.rs
++++ paced-feeder/src/table.rs
 @@ -54,7 +54,154 @@
  #[serde(deny_unknown_fields)]
  struct GaugeValues {
@@ -287,10 +713,60 @@ diff -ru -x target $ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources/paced-feeder/s
      };
      Ok((metric, spec.samples_per_sec_per_series))
  }
-diff -ru -x target $ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources/paced-feeder/src/workload.rs paced-feeder/src/workload.rs
---- $ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources/paced-feeder/src/workload.rs	2026-11-20 20:42:30.113822466 +0000
-+++ paced-feeder/src/workload.rs	2026-11-21 20:48:57.020163207 +0000
-@@ -66,6 +66,140 @@
+@@ -214,9 +420,13 @@
+     for _ in 0..num_series {
+         let mut values: Vec<String> = Vec::with_capacity(labels.len());
+         for (i, parent) in parents.iter().enumerate() {
+-            values.push(match parent {
++            let own = match &labels[i].values {
++                Some(names) => names[index[i] as usize].clone(),
+                 None => index[i].to_string(),
+-                Some(p) => format!("{}.{}", values[*p], index[i]),
++            };
++            values.push(match parent {
++                None => own,
++                Some(p) => format!("{}.{}", values[*p], own),
+             });
+         }
+         series.push(values);
+@@ -252,6 +462,13 @@
+             "label `{name}` is repeated"
+         );
+         ensure!(label.cardinality > 0, "label `{name}` has cardinality 0");
++        if let Some(values) = &label.values {
++            ensure!(
++                values.len() as u64 == label.cardinality
++                    && values.iter().collect::<HashSet<_>>().len() == values.len(),
++                "label `{name}`: `values` must list `cardinality` distinct values"
++            );
++        }
+         parents.push(match &label.child_of {
+             None => None,
+             Some(parent) => Some(
+@@ -375,6 +592,7 @@
+             cardinality,
+             child_of: child_of.map(str::to_string),
+             skew: None,
++            values: None,
+         }
+     }
+ 
+diff -ruN paced-feeder/src/workload.rs paced-feeder/src/workload.rs
+--- paced-feeder/src/workload.rs
++++ paced-feeder/src/workload.rs
+@@ -46,6 +46,11 @@
+     pub child_of: Option<String>,
+     #[serde(default)]
+     pub skew: Option<f64>,
++    /// The label's values instead of `0`, `1`, … (one per index; a child
++    /// label's value is still prefixed by its parent's), e.g. HTTP status
++    /// codes.
++    #[serde(default)]
++    pub values: Option<Vec<String>>,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq)]
+@@ -61,6 +66,140 @@
      Counter,
  }
  
@@ -431,7 +907,7 @@ diff -ru -x target $ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources/paced-feeder/s
  #[derive(Debug, Clone)]
  pub struct Metric {
      pub name: String,
-@@ -76,6 +210,8 @@
+@@ -71,6 +210,8 @@
      pub scales: Vec<f64>,
      pub kind: Kind,
      pub seed: u64,
@@ -440,7 +916,15 @@ diff -ru -x target $ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources/paced-feeder/s
  }
  
  /// Gauge and counter `metrics` and `records` metrics, sent by one feeder.
-@@ -128,6 +264,7 @@
+@@ -108,6 +249,7 @@
+             cardinality: cardinality as u64,
+             child_of: None,
+             skew: None,
++            values: None,
+         };
+         let metric = Metric {
+             name: name.to_string(),
+@@ -122,6 +264,7 @@
                  pareto_scale,
              },
              seed,
@@ -448,7 +932,7 @@ diff -ru -x target $ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources/paced-feeder/s
          };
          Self {
              samples_per_sec,
-@@ -208,6 +345,9 @@
+@@ -202,6 +345,9 @@
  impl Metric {
      pub fn value(&self, series: usize, sample_index: u64) -> f64 {
          let scale = self.scales[series];
@@ -458,7 +942,7 @@ diff -ru -x target $ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources/paced-feeder/s
          match self.kind {
              // Pareto by inverse transform with `U` uniform in (0, 1], so every
              // value is ≥ `scale · pareto_scale` and positive.
-@@ -223,6 +363,127 @@
+@@ -217,6 +363,127 @@
      }
  }
  
@@ -586,7 +1070,7 @@ diff -ru -x target $ASAPQ_BENCH/ASAPQuery/asap-tools/data-sources/paced-feeder/s
  /// Counter-based uniform draw in (0, 1]: a stateless hash of the inputs, so
  /// any sample can be regenerated independently of the ones before it.
  pub fn unit_uniform(seed: u64, series: u64, sample_index: u64) -> f64 {
-@@ -348,4 +609,83 @@
+@@ -342,4 +609,83 @@
              assert!(values.windows(2).all(|w| w[1] > w[0]));
          }
      }

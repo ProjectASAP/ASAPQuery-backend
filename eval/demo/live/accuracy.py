@@ -8,9 +8,11 @@ Every --every-s seconds, for every query, at the newest evaluation time T on
 the query's interval grid (queries.json interval_ms) that is --behind-s behind
 now: the reference's
 answer (the query unchanged, rate/increase as rate_prometheus /
-increase_prometheus), ASAP's and the loaded VictoriaMetrics' answers (the
-query unchanged, as instant queries at T; a query with `engines` is asked only
-of those, e.g. a VictoriaMetrics-only query is not sent to ASAP). Written for node-exporter's
+increase_prometheus), ASAP's and the loaded VictoriaMetrics' answers, and with
+--vm-tmpfs those of VictoriaMetrics with its data on a memory disk (engine
+victoriametrics-tmpfs) (the query unchanged, as instant queries at T; a query with
+`engines` is asked only of those, e.g. a VictoriaMetrics-only query is not sent to
+ASAP). Written for node-exporter's
 textfile collector (--textfile):
 
   asap_demo_accuracy_max_rel_error{engine,query}       largest relative error over the reference's points;
@@ -82,6 +84,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--asap", required=True)
     ap.add_argument("--vm", required=True)
+    ap.add_argument("--vm-tmpfs", help="VictoriaMetrics with its data on a memory disk (run_live_demo.sh VM_TMPFS=1)")
     ap.add_argument("--reference", required=True, help="the reference VictoriaMetrics (no query load)")
     ap.add_argument("--queries", required=True, help="the live prep's queries.json")
     ap.add_argument("--textfile", required=True)
@@ -107,14 +110,17 @@ def main():
             t = at[q["id"]] = (time.time() - args.behind_s) // every * every
             runs = q.get("engines", ("asap", "victoriametrics"))
             ref_q = PROMETHEUS_RATE.sub(lambda m: f"{m.group(1)}_prometheus(", q["promql"])
+            vm_runs = "victoriametrics" in runs
             jobs[q["id"]] = (pool.submit(instant, args.reference, ref_q, t),
                              pool.submit(instant, args.asap, q["promql"], t) if "asap" in runs else None,
-                             pool.submit(instant, args.vm, q["promql"], t) if "victoriametrics" in runs else None)
+                             pool.submit(instant, args.vm, q["promql"], t) if vm_runs else None,
+                             pool.submit(instant, args.vm_tmpfs, q["promql"], t) if vm_runs and args.vm_tmpfs
+                             else None)
         lines = [f"asap_demo_accuracy_time_seconds {max(at.values())}"]
         for q in queries:
             qid = esc(q["id"])
             t = at[q["id"]]
-            ref, asap, vm = (f.result() if f is not None else None for f in jobs[q["id"]])
+            ref, asap, vm, vm_tmpfs = (f.result() if f is not None else None for f in jobs[q["id"]])
             # Graded only once the reference holds the whole window; the answers are shown from the start.
             warming = t * 1000 - q.get("window_ms", q["lookback_ms"]) < args.reference_start_ms
             if not warming:
@@ -123,7 +129,8 @@ def main():
                 lines.append(f'asap_demo_accuracy_unverified_total{{query="{qid}"}} {unverified[q["id"]]}')
             if ref is None:
                 continue
-            answers = {"asap": asap, "victoriametrics": vm}
+            answers = {"asap": asap, "victoriametrics": vm,
+                       **({"victoriametrics-tmpfs": vm_tmpfs} if args.vm_tmpfs else {})}
             for engine, got in answers.items() if not warming else ():
                 if got is None:  # refused (warming up) or failed: no answer to grade
                     continue

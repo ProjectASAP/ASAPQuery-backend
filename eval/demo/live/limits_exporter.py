@@ -18,6 +18,10 @@ page_cache_bytes), so the dashboard and the reports agree:
   live_data_page_cache_bytes{engine}             the data dir's files resident in the page cache (fincore,
                                                  every --fincore-every-s)
   live_disk_size_bytes{engine}, live_disk_used_bytes{engine}   the engine's fixed-size filesystem
+  live_data_tmpfs_bytes{engine}                  an engine whose data directory is a tmpfs (memory disk): the
+                                                 data it holds there, which memory.current already counts; such
+                                                 an engine has no disk, so its live_disk_used_bytes and
+                                                 live_data_fs_written_bytes_total are 0
   live_enospc_total{engine}                      "No space left on device" lines in the engine's log
   live_data_fs_written_bytes_total{engine}       bytes the cgroup wrote to the engine's data filesystem (io.stat
                                                  wbytes of the filesystem's device); the cgroup is made anew
@@ -35,6 +39,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "harness"))
 from run import cgroup_memory, cgroup_peak_and_psi, page_cache_bytes  # noqa: E402
+
+
+def is_tmpfs(mnt):
+    """Whether `mnt` is the mount point of a tmpfs (/proc/mounts)."""
+    target = os.path.realpath(mnt)
+    return any(f[1] == target and f[2] == "tmpfs"
+               for f in (line.split() for line in read("/proc/mounts").splitlines()) if len(f) > 2)
 
 
 def read(path, default=""):
@@ -98,8 +109,14 @@ def main():
                 out.append(f"live_data_page_cache_bytes{{{lbl}}} {fincore[name]}")
             try:
                 st = os.statvfs(mnt)
-                out.append(f"live_disk_size_bytes{{{lbl}}} {st.f_blocks * st.f_frsize}")
-                out.append(f"live_disk_used_bytes{{{lbl}}} {(st.f_blocks - st.f_bfree) * st.f_frsize}")
+                used = (st.f_blocks - st.f_bfree) * st.f_frsize
+                if is_tmpfs(mnt):  # data in memory: counted by memory.current, none on disk
+                    out.append(f"live_data_tmpfs_bytes{{{lbl}}} {used}")
+                    out.append(f"live_disk_used_bytes{{{lbl}}} 0")
+                    out.append(f"live_data_fs_written_bytes_total{{{lbl}}} 0")
+                else:
+                    out.append(f"live_disk_size_bytes{{{lbl}}} {st.f_blocks * st.f_frsize}")
+                    out.append(f"live_disk_used_bytes{{{lbl}}} {used}")
             except OSError:
                 pass
             try:

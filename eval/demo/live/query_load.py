@@ -2,7 +2,8 @@
 """The live demo's query load: N simulated users, as in the campaign's harness
 (run.py QUERY_USERS): every query is sent at its own interval (queries.json
 interval_ms), to every engine that runs it (a query with `engines` goes only to
-those), at T the newest evaluation time on the query's interval grid that is
+those; an engine named <system>-<variant>, e.g. victoriametrics-tmpfs, runs what
+<system> runs), at T the newest evaluation time on the query's interval grid that is
 --delay-s behind now; user u sends its copy u/N of the interval later than
 user 0. A range query (queries.json `range`) is a range request [T - span, T]
 at its step, any other an instant request at T. Requests
@@ -153,7 +154,8 @@ def main():
     def user_loop(user, q):
         every = q["interval_ms"] / 1000
         offset = user * every / args.users
-        targets = [(e, b) for e, b in engines.items() if e in q.get("engines", engines)]
+        runs = q.get("engines")
+        targets = [(e, b) for e, b in engines.items() if runs is None or e.split("-", 1)[0] in runs]
         nxt = (time.time() // every + 1) * every + offset
         while True:
             time.sleep(max(0.0, nxt - time.time()))

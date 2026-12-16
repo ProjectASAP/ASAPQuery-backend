@@ -13,7 +13,9 @@
   live_feeder_offered_samples_per_second{engine}  what the feeder sends per second
   live_answer_freshness_seconds{engine}       now - the newest sample an answer can see:
                                               VictoriaMetrics `max(timestamp(<gauge>))` asked now with
-                                              latency_offset=1ms (its minimum); ASAP its watermark lag (its /metrics)
+                                              latency_offset=1ms (its minimum); ASAP its watermark lag (its /metrics);
+                                              --vm-tmpfs adds VictoriaMetrics with its data on a memory disk
+                                              (engine victoriametrics-tmpfs) wherever VictoriaMetrics is asked
   live_window_fraction{engine,query}           a planned sample count over a window (e.g.
                                               sum(count_over_time(lat[5m]))) at the newest grid time,
                                               divided by the count the feeder sent into that window
@@ -47,6 +49,7 @@ def main():
     ap.add_argument("--feeder-log", action="append", default=[], metavar="ENGINE=PATH")
     ap.add_argument("--asap", required=True)
     ap.add_argument("--vm", required=True)
+    ap.add_argument("--vm-tmpfs", help="VictoriaMetrics with its data on a memory disk (run_live_demo.sh VM_TMPFS=1)")
     ap.add_argument("--gauge", default="lat")
     ap.add_argument("--series-query", default="max_over_time(lat[30m])",
                     help="a planned per-series query whose one series both engines are asked for")
@@ -58,6 +61,7 @@ def main():
     ap.add_argument("--delay-s", type=float, default=6)
     args = ap.parse_args()
     logs = [tuple(x.split("=", 1)) for x in args.feeder_log]   # (engine, path), several per engine
+    vms = {"victoriametrics": args.vm, **({"victoriametrics-tmpfs": args.vm_tmpfs} if args.vm_tmpfs else {})}
     values, lock = {}, threading.Lock()
     state = {path: {"pos": 0, "overruns": 0} for _, path in logs}
     chosen = {"series": None}
@@ -94,15 +98,16 @@ def main():
             put("live_feeder_overrun_ticks_total", lbl, st["overruns"])
 
     def poll_engines():
-        now = time.time()
-        try:
-            q = urllib.parse.urlencode({"query": f"max(timestamp({args.gauge}))", "time": f"{now:.3f}",
-                                        "latency_offset": "1ms", "nocache": "1"})
-            r = get_json(f"{args.vm}/api/v1/query?{q}")["data"]["result"]
-            if r:
-                put("live_answer_freshness_seconds", {"engine": "victoriametrics"}, now - float(r[0]["value"][1]))
-        except Exception:  # noqa: BLE001 - a missed sample
-            pass
+        for engine, base in vms.items():
+            now = time.time()
+            try:
+                q = urllib.parse.urlencode({"query": f"max(timestamp({args.gauge}))", "time": f"{now:.3f}",
+                                            "latency_offset": "1ms", "nocache": "1"})
+                r = get_json(f"{base}/api/v1/query?{q}")["data"]["result"]
+                if r:
+                    put("live_answer_freshness_seconds", {"engine": engine}, now - float(r[0]["value"][1]))
+            except Exception:  # noqa: BLE001 - a missed sample
+                pass
         try:
             text = urllib.request.urlopen(f"{args.asap}/metrics", timeout=10).read().decode()
             m = re.search(r"^asap_watermark_lag_seconds (\S+)", text, re.M)
@@ -114,7 +119,7 @@ def main():
     def poll_series():
         t = (time.time() - args.delay_s) // args.step_s * args.step_s
         answers = {}
-        for engine, base in (("victoriametrics", args.vm), ("asap", args.asap)):
+        for engine, base in (*vms.items(), ("asap", args.asap)):
             try:
                 q = urllib.parse.urlencode({"query": args.series_query, "time": f"{t:.3f}"})
                 body = get_json(f"{base}/api/v1/query?{q}", timeout=120)
@@ -149,7 +154,7 @@ def main():
         if not args.expected:
             return
         t = (time.time() - args.delay_s) // args.step_s * args.step_s
-        for engine, base in (("victoriametrics", args.vm), ("asap", args.asap)):
+        for engine, base in (*vms.items(), ("asap", args.asap)):
             try:
                 q = urllib.parse.urlencode({"query": args.count_query, "time": f"{t:.3f}"})
                 r = get_json(f"{base}/api/v1/query?{q}", timeout=60)["data"]["result"]

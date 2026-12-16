@@ -9,6 +9,9 @@ process_names:
     cmdline: ['paced_feeder.*127\.0\.0\.1:19714']
   - name: live-data_plane
     cmdline: ['data_plane.*--listen 127\.0\.0\.1:1971']
+  # Before live-victoria-metrics, which would match its port too (the first match wins).
+  - name: live-victoria-metrics-tmpfs
+    cmdline: ['victoria-metrics.*-httpListenAddr=127\.0\.0\.1:19715']
   - name: live-victoria-metrics
     cmdline: ['victoria-metrics.*-httpListenAddr=127\.0\.0\.1:1971']
   - name: live-prometheus

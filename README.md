@@ -294,7 +294,7 @@ not stored) with a Prometheus `execution` error (422,
 | `benchmarks/` | the backend alone: `micro/` benchmarks (examples of `data_plane`) and `scripts/` |
 | `eval/` | comparisons with other systems and the live demo; see [eval/README.md](eval/README.md) |
 | `deployment/` | the backend's Docker image (`Dockerfile`) and Compose file; `monitoring/`: Prometheus, exporters and Grafana for the demo and the comparisons |
-| `docs/` | design documents and `examples/` workloads |
+| `docs/` | design documents, `examples/` workloads, and `guides/` (e.g. [run the demo](docs/guides/run-the-demo.md)) |
 | `scripts/` | CI and the Planner dependency updater |
 
 The layout, its boundaries and its migration steps are in `docs/design/repo-layout.md`
