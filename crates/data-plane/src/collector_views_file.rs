@@ -1,22 +1,22 @@
 //! The collector-views file the data plane runs with (`--collector-views`),
-//! saved in the view directory with the file of the plan installed before
-//! it. After a restart with another plan, collector instances that have not
-//! reloaded still send states under the previous plan's match keys; those
-//! keys mark the windows such states were for incomplete
+//! saved in the view directory with the file of the collector views
+//! installed before it. After a restart with other collector views,
+//! collector instances that have not reloaded still send states under the
+//! previous views' match keys; those keys mark the windows such states were
+//! for incomplete
 //! ([`precompute::collector::CollectorViewOptions::previous_plan_match_keys`]).
 
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
 use asap_collector_contract::view_match::ViewMatchKey;
 use asap_collector_contract::views_file::CollectorViewsFile;
 
-/// The name of the installed plan's collector-views file in the view
-/// directory.
-pub const INSTALLED_FILE_NAME: &str = "collector-views.json";
+/// The name of the installed collector-views file in the view directory.
+const INSTALLED_FILE_NAME: &str = "collector-views.json";
 
-/// The name of the previous plan's collector-views file in the view
-/// directory.
+/// The name of the previous collector-views file in the view directory.
 pub const PREVIOUS_FILE_NAME: &str = "previous-collector-views.json";
 
 /// The collector-views file at `path`.
@@ -26,53 +26,86 @@ pub fn read(path: &Path) -> anyhow::Result<CollectorViewsFile> {
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
-/// Saves `installed` in `view_dir` (created if missing) as
-/// [`INSTALLED_FILE_NAME`] and returns the match keys of the previous plan's
-/// collector views, from [`PREVIOUS_FILE_NAME`]; no previous file gives no
-/// keys.
+/// Starts the data plane through `start`, given the match keys of the
+/// collector views installed before `installed`, and once `start` succeeds
+/// saves `installed` in `view_dir` (created if missing). A start that fails
+/// leaves `view_dir` as it was, so the next start gets the same keys.
 ///
-/// When the saved installed file is of another plan (another `plan_id`),
-/// it first replaces the previous file. A restart with the same plan keeps
-/// the previous file. Only one previous plan is kept: after plan A, then B,
+/// The keys: when the saved file's views differ from `installed`'s (another
+/// set of match keys), the saved file's; otherwise the previous file's; no
+/// such file gives no keys. Saving moves a saved file whose views differ to
+/// the previous file first; a restart with the same views keeps the
+/// previous file. Only one previous file is kept: after views A, then B,
 /// then C, the keys are B's, and states a collector still on A sends are
 /// only rejected.
-pub fn save_installed(
-    view_dir: &Path,
-    installed: &CollectorViewsFile,
-) -> anyhow::Result<Vec<ViewMatchKey>> {
-    std::fs::create_dir_all(view_dir)
-        .with_context(|| format!("creating {}", view_dir.display()))?;
-    let installed_path = view_dir.join(INSTALLED_FILE_NAME);
-    let previous_path = view_dir.join(PREVIOUS_FILE_NAME);
-    if installed_path.exists() && read(&installed_path)?.plan_id != installed.plan_id {
-        std::fs::rename(&installed_path, &previous_path)
-            .with_context(|| format!("renaming {}", installed_path.display()))?;
-    }
-    // Written beside the file and renamed over it: a crash leaves the old
-    // file or the new one, never part of one.
-    let written_path = view_dir.join(format!("{INSTALLED_FILE_NAME}.tmp"));
-    std::fs::write(&written_path, serde_json::to_vec_pretty(installed)?)
-        .with_context(|| format!("writing {}", written_path.display()))?;
-    std::fs::rename(&written_path, &installed_path)
-        .with_context(|| format!("renaming {}", written_path.display()))?;
-    if !previous_path.exists() {
-        return Ok(Vec::new());
-    }
-    let views = read(&previous_path)?
-        .views_by_match_key()
-        .map_err(anyhow::Error::msg)
-        .with_context(|| format!("reading the views of {}", previous_path.display()))?;
-    Ok(views.into_iter().map(|(key, _)| key).collect())
-}
-
-/// Starts the data plane through `start`, given the previous plan's match
-/// keys, with `installed` saved in `view_dir` as [`save_installed`] saves
-/// it.
 pub fn start_then_save<T>(
     view_dir: &Path,
     installed: &CollectorViewsFile,
     start: impl FnOnce(Vec<ViewMatchKey>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let previous_plan_match_keys = save_installed(view_dir, installed)?;
-    start(previous_plan_match_keys)
+    let installed_keys = match_keys(installed, "the installed collector-views file")?;
+    let installed_path = view_dir.join(INSTALLED_FILE_NAME);
+    let previous_path = view_dir.join(PREVIOUS_FILE_NAME);
+    let saved_keys = if installed_path.try_exists()? {
+        let path = installed_path.display().to_string();
+        Some(match_keys(&read(&installed_path)?, &path)?)
+    } else {
+        None
+    };
+    let saved_differs = saved_keys
+        .as_ref()
+        .is_some_and(|saved| !same_keys(saved, &installed_keys));
+    let previous_plan_match_keys = match saved_keys {
+        Some(saved) if saved_differs => saved,
+        _ if previous_path.try_exists()? => {
+            let path = previous_path.display().to_string();
+            match_keys(&read(&previous_path)?, &path)?
+        }
+        _ => Vec::new(),
+    };
+    let started = start(previous_plan_match_keys)?;
+    std::fs::create_dir_all(view_dir)
+        .with_context(|| format!("creating {}", view_dir.display()))?;
+    if saved_differs {
+        std::fs::rename(&installed_path, &previous_path)
+            .with_context(|| format!("renaming {}", installed_path.display()))?;
+    }
+    write_durably(
+        view_dir,
+        &installed_path,
+        &serde_json::to_vec_pretty(installed)?,
+    )?;
+    Ok(started)
+}
+
+/// The match keys of `file`'s views; `what` names the file in an error.
+fn match_keys(file: &CollectorViewsFile, what: &str) -> anyhow::Result<Vec<ViewMatchKey>> {
+    let views = file
+        .views_by_match_key()
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("reading the views of {what}"))?;
+    Ok(views.into_iter().map(|(key, _)| key).collect())
+}
+
+/// Whether two files' match keys are one set (each file's keys are
+/// distinct).
+fn same_keys(a: &[ViewMatchKey], b: &[ViewMatchKey]) -> bool {
+    a.len() == b.len() && a.iter().all(|key| b.contains(key))
+}
+
+/// Writes `bytes` to `path` in `dir` through a temporary file synced
+/// before it is renamed over `path`, then syncs `dir`: after a process
+/// crash or a power loss, `path` holds the old bytes or the new ones.
+fn write_durably(dir: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let temp_path = path.with_extension("json.tmp");
+    let mut temp = std::fs::File::create(&temp_path)
+        .with_context(|| format!("creating {}", temp_path.display()))?;
+    temp.write_all(bytes)
+        .and_then(|()| temp.sync_all())
+        .with_context(|| format!("writing {}", temp_path.display()))?;
+    std::fs::rename(&temp_path, path)
+        .with_context(|| format!("renaming {}", temp_path.display()))?;
+    std::fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))
 }
