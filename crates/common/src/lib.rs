@@ -15,6 +15,7 @@ mod plan;
 mod query_engine;
 mod query_request;
 mod query_result;
+mod summary_state;
 mod view_states;
 
 pub use collector_views_file::CollectorViewsFile;
@@ -26,10 +27,10 @@ pub use query_result::{
     Answer, InstantVector, InstantVectorElement, QueryResult, RangeVector, RangeVectorElement,
     ResultSample, Sample, Table, TableValue,
 };
+pub use summary_state::holds_order_sensitive_state;
 pub use view_states::{
-    exact_state_kind_byte, frame_lineage, order_sensitive, unframe_lineage, view_identity,
-    CollectorSeriesStates, CollectorViewStates, StateKind, ViewStateBatch, ViewStateKey,
-    ViewStateRecord, EXACT_STATE_FORMAT_V1, LINEAGE_FRAME_V1,
+    frame_lineage, unframe_lineage, view_identity, CollectorSeriesStates, CollectorViewStates,
+    StateKind, ViewStateBatch, ViewStateKey, ViewStateRecord, LINEAGE_FRAME_V1,
 };
 
 /// The largest time, in milliseconds either side of the epoch, the data
