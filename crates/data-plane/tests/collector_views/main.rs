@@ -16,7 +16,9 @@
 mod common;
 mod exact;
 
-use common::collector_states::{body, metric, post, text, wait_for, State};
+use common::collector_states::{
+    body, joined, match_key, metric, post, text, under_key, wait_for, State,
+};
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -24,6 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use asap_collector_contract::capabilities::CollectorCapabilities;
+use asap_collector_contract::view_match::ViewMatchKey;
 use asap_planner::InstallablePlan;
 use asap_sketchlib::DdSketch;
 use axum::http::StatusCode;
@@ -37,7 +40,7 @@ use otlp::proto::common::v1::{any_value, AnyValue};
 use otlp::proto::metrics::v1::Metric;
 use precompute::collector::CollectorViewOptions;
 use precompute::engine::PrecomputeMode;
-use precompute::ingestion::{IngestionOptions, RawMetrics};
+use precompute::ingestion::{IngestionOptions, RawMetrics, WallClock};
 use prometheus_remote_write::{Label, Sample, TimeSeries};
 use serde_json::Value;
 
@@ -143,11 +146,11 @@ fn data_plane(plan: &InstallablePlan, options: EngineOptions) -> (Router, Arc<Da
     (router(state.clone()), state)
 }
 
-/// A data plane whose collector builds view `node`, with the server's
-/// default push precompute (the data plane it is compared with builds by
-/// window).
-fn collector_data_plane(plan: &InstallablePlan, node: usize) -> (Router, Arc<DataPlane>) {
-    let options = EngineOptions {
+/// The options of a data plane whose collector builds view `node`, with
+/// the server's default push precompute (the data plane it is compared
+/// with builds by window).
+fn collector_options(plan: &InstallablePlan, node: usize) -> EngineOptions {
+    EngineOptions {
         precompute_mode: PrecomputeMode::Push,
         collector: CollectorViewOptions {
             plan_id: Some(plan.dag.plan_id()),
@@ -156,8 +159,12 @@ fn collector_data_plane(plan: &InstallablePlan, node: usize) -> (Router, Arc<Dat
         },
         ingestion: reading_no_raw_metric(),
         ..no_forward(0)
-    };
-    data_plane(plan, options)
+    }
+}
+
+/// A data plane of [`collector_options`].
+fn collector_data_plane(plan: &InstallablePlan, node: usize) -> (Router, Arc<DataPlane>) {
+    data_plane(plan, collector_options(plan, node))
 }
 
 /// [`collector_data_plane`] on `clock`, persisting its views in
@@ -165,20 +172,35 @@ fn collector_data_plane(plan: &InstallablePlan, node: usize) -> (Router, Arc<Dat
 fn collector_data_plane_on(
     plan: &InstallablePlan,
     node: usize,
-    clock: &precompute::ingestion::WallClock,
+    clock: &WallClock,
     view_dir: Option<&Path>,
 ) -> (Router, Arc<DataPlane>) {
     let options = EngineOptions {
-        precompute_mode: PrecomputeMode::Push,
-        collector: CollectorViewOptions {
-            plan_id: Some(plan.dag.plan_id()),
-            views: BTreeSet::from([node]),
-            ..CollectorViewOptions::default()
-        },
-        ingestion: reading_no_raw_metric(),
         clock: clock.clone(),
         view_dir: view_dir.map(Path::to_path_buf),
-        ..no_forward(0)
+        ..collector_options(plan, node)
+    };
+    data_plane(plan, options)
+}
+
+/// [`collector_data_plane`] installed after a plan whose collector views
+/// had `previous_plan_match_keys`, on a manual clock one second past
+/// `time_ms`: no window closes by the clock during a test, and each
+/// request's windows commit at the next barrier.
+fn reinstalled_collector_data_plane(
+    plan: &InstallablePlan,
+    node: usize,
+    time_ms: i64,
+    previous_plan_match_keys: Vec<ViewMatchKey>,
+) -> (Router, Arc<DataPlane>) {
+    let options = collector_options(plan, node);
+    let options = EngineOptions {
+        collector: CollectorViewOptions {
+            previous_plan_match_keys,
+            ..options.collector.clone()
+        },
+        clock: WallClock::manual(time_ms + 1_000),
+        ..options
     };
     data_plane(plan, options)
 }
@@ -672,7 +694,7 @@ async fn windows_of_a_stopped_collector_close_by_the_clock() {
     let at = stopped_at + 30_000;
     let expected = built_here_without(&plan, at, (stopped_at, at)).await;
 
-    let clock = precompute::ingestion::WallClock::manual(stopped_at + 500);
+    let clock = WallClock::manual(stopped_at + 500);
     let options = EngineOptions {
         precompute_mode: PrecomputeMode::Push,
         collector: CollectorViewOptions {
@@ -811,51 +833,140 @@ async fn states_of_an_unchanged_view_from_an_earlier_plan_are_ingested() {
     assert_eq!(answer, expected);
 }
 
-/// After a reinstall that changed a view's key, a collector instance that
-/// has not reloaded the plan still sends the view's states under the old
-/// key. They are rejected, and the windows they were for lack that
-/// instance's series: those windows are incomplete, and a query reading
-/// them is not answered from the other instances' states alone.
-#[tokio::test(flavor = "multi_thread")]
-async fn windows_a_collector_sends_under_a_views_old_key_are_incomplete() {
-    let (plan, node, width_ms, alpha) = plan();
-    let time_ms = query_time_ms();
-    let (app, state) = collector_data_plane(&plan, node);
-    let (reloaded, not_reloaded): (Vec<State>, Vec<State>) = states(alpha, width_ms, time_ms)
+/// `key` with its view state key's definition changed to `definition_id`:
+/// the key of another view of the same selection.
+fn other_key(key: &ViewMatchKey, definition_id: &str) -> ViewMatchKey {
+    let mut other = key.clone();
+    other.view_state_key.definition_id = definition_id.into();
+    other
+}
+
+/// `states` with job `a`'s from collector instance 1 and job `b`'s from
+/// instance 2.
+fn from_two_instances(states: Vec<State>) -> Vec<State> {
+    states
         .into_iter()
         .map(|state| State {
             instance_id: if state.job == "a" { 1 } else { 2 },
             ..state
         })
-        .partition(|state| state.instance_id == 1);
+        .collect()
+}
+
+/// The answer of [`QUERY`] at `time_ms`: its status and body.
+async fn answer(app: &Router, time_ms: i64) -> (StatusCode, Value) {
+    let (status, _, body) = common::get(app, &common::instant_uri(QUERY, time_ms / 1000)).await;
+    (status, body)
+}
+
+/// After a reinstall that changed a view's key, a collector instance that
+/// has not reloaded the plan still sends the view's states under the old
+/// key. They are rejected, and the windows they were for lack that
+/// instance's series: those windows are incomplete, and a query reading
+/// them is refused rather than answered from the other instances' states
+/// alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_a_collector_sends_under_a_views_old_key_are_incomplete() {
+    let (plan, node, width_ms, alpha) = plan();
+    let time_ms = query_time_ms();
+    let old_key = other_key(&match_key(&plan, node), "an earlier definition");
+    let (app, _state) =
+        reinstalled_collector_data_plane(&plan, node, time_ms, vec![old_key.clone()]);
+    let (reloaded, not_reloaded): (Vec<State>, Vec<State>) =
+        from_two_instances(states(alpha, width_ms, time_ms))
+            .into_iter()
+            .partition(|state| state.instance_id == 1);
     assert_eq!(post(&app, body(&plan, node, width_ms, &reloaded)).await, 0);
-    let old_key = edited(body(&plan, node, width_ms, &not_reloaded), |metric| {
-        let key = metric
-            .metadata
-            .iter_mut()
-            .find(|entry| entry.key == "asap.view_state_key")
-            .unwrap();
-        let Some(any_value::Value::StringValue(text)) =
-            key.value.as_ref().and_then(|value| value.value.clone())
-        else {
-            panic!("the view state key is text");
-        };
-        let mut old: Value = serde_json::from_str(&text).unwrap();
-        old["definition_id"] = Value::from("an earlier definition");
-        key.value = Some(AnyValue {
-            value: Some(any_value::Value::StringValue(old.to_string())),
-        });
-    });
-    let windows = not_reloaded.len() as i64;
-    assert_eq!(post(&app, old_key).await, windows);
+    let under_old_key = under_key(body(&plan, node, width_ms, &not_reloaded), &old_key);
+    assert_eq!(post(&app, under_old_key).await, not_reloaded.len() as i64);
     common::barrier(&app, 0).await;
-    let (status, _, answer) = common::get(&app, &common::instant_uri(QUERY, time_ms / 1000)).await;
-    assert_ne!(
-        status,
-        StatusCode::OK,
-        "answered from one instance: {answer}"
+    let (status, answer) = answer(&app, time_ms).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let error = answer["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("is incomplete (a collector state was lost)"),
+        "{answer}"
     );
-    drop(state);
+}
+
+/// A reinstall removed a view of the kept view's selection whose windows
+/// are half as wide. A collector instance that has not reloaded the plan
+/// sends each removed-view window as it closes, half of them in requests
+/// with no state of the kept view: they are rejected, and the kept view,
+/// which the instance still feeds, answers as the view built here.
+#[tokio::test(flavor = "multi_thread")]
+async fn states_of_a_removed_view_of_other_widths_leave_the_kept_views_windows_complete() {
+    let (plan, node, width_ms, alpha) = plan();
+    let time_ms = query_time_ms();
+    let expected = built_here(&plan, time_ms).await;
+    let kept = match_key(&plan, node);
+    let removed = other_key(&kept, "a removed view");
+    let (app, _state) =
+        reinstalled_collector_data_plane(&plan, node, time_ms, vec![kept, removed.clone()]);
+    let half_ms = width_ms / 2;
+    let kept_states = from_two_instances(states(alpha, width_ms, time_ms));
+    let removed_states: Vec<State> = from_two_instances(states(alpha, half_ms, time_ms))
+        .into_iter()
+        .filter(|state| state.instance_id == 2)
+        .collect();
+    // Each tick's request: the removed view's half-width window closing
+    // then, and the kept view's window when one closes too.
+    let mut rejected = 0;
+    for removed_state in &removed_states {
+        let mut bodies = vec![under_key(
+            body(&plan, node, half_ms, std::slice::from_ref(removed_state)),
+            &removed,
+        )];
+        let closing: Vec<State> = kept_states
+            .iter()
+            .filter(|state| state.end_ms == removed_state.end_ms && state.job == removed_state.job)
+            .cloned()
+            .collect();
+        if !closing.is_empty() {
+            bodies.push(body(&plan, node, width_ms, &closing));
+        }
+        rejected += post(&app, joined(bodies)).await;
+    }
+    assert_eq!(rejected, removed_states.len() as i64);
+    let reloaded: Vec<State> = kept_states
+        .into_iter()
+        .filter(|state| state.instance_id == 1)
+        .collect();
+    assert_eq!(post(&app, body(&plan, node, width_ms, &reloaded)).await, 0);
+    common::barrier(&app, 0).await;
+    let (status, answer) = answer(&app, time_ms).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, expected);
+}
+
+/// A reinstall removed a view of the kept view's selection and width. A
+/// collector instance that has not reloaded the plan emits both views'
+/// windows together, but the request is split in two on its way: the
+/// removed view's states come in one request and the kept view's in the
+/// next. The kept view's windows stay complete and answer as the view built
+/// here.
+#[tokio::test(flavor = "multi_thread")]
+async fn states_of_a_removed_view_in_a_split_request_leave_the_kept_views_windows_complete() {
+    let (plan, node, width_ms, alpha) = plan();
+    let time_ms = query_time_ms();
+    let expected = built_here(&plan, time_ms).await;
+    let kept = match_key(&plan, node);
+    let removed = other_key(&kept, "a removed view");
+    let (app, _state) =
+        reinstalled_collector_data_plane(&plan, node, time_ms, vec![kept, removed.clone()]);
+    let states = from_two_instances(states(alpha, width_ms, time_ms));
+    let not_reloaded: Vec<State> = states
+        .iter()
+        .filter(|state| state.instance_id == 2)
+        .cloned()
+        .collect();
+    let removed_view = under_key(body(&plan, node, width_ms, &not_reloaded), &removed);
+    assert_eq!(post(&app, removed_view).await, not_reloaded.len() as i64);
+    assert_eq!(post(&app, body(&plan, node, width_ms, &states)).await, 0);
+    common::barrier(&app, 0).await;
+    let (status, answer) = answer(&app, time_ms).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, expected);
 }
 
 /// `body` with its one metric changed by `edit`.
@@ -1077,7 +1188,7 @@ async fn a_gap_leaves_the_window_unanswered() {
     let (plan, node, width_ms, alpha) = plan();
     assert!(width_ms <= 10_000, "the newest window is within 10 s");
     let time_ms = query_time_ms();
-    let clock = precompute::ingestion::WallClock::manual(time_ms + 1_000);
+    let clock = WallClock::manual(time_ms + 1_000);
     let (app, state) = collector_data_plane_on(&plan, node, &clock, None);
     // Windows through 10 s before the newest too, for the earlier query.
     let earlier_ms = time_ms - 10_000;
@@ -1161,7 +1272,7 @@ async fn a_restarted_collector_resynchronizes_with_a_full() {
 
     // The restarted instance's full is lost: its delta has no base, and
     // its window is incomplete once the close delay passes.
-    let clock = precompute::ingestion::WallClock::manual(time_ms + 1_000);
+    let clock = WallClock::manual(time_ms + 1_000);
     let (app, state) = collector_data_plane_on(&plan, node, &clock, None);
     assert_eq!(
         post(&app, body(&plan, node, width_ms, &before_restart())).await,
@@ -1197,7 +1308,7 @@ async fn windows_of_a_stopped_collector_close_after_the_declared_delay() {
     let stopped_at = query_time_ms() - 30_000;
     let at = stopped_at + 30_000;
     let expected = built_here_without(&plan, at, (stopped_at, at)).await;
-    let clock = precompute::ingestion::WallClock::manual(stopped_at + 500);
+    let clock = WallClock::manual(stopped_at + 500);
     let options = EngineOptions {
         precompute_mode: PrecomputeMode::Push,
         collector: CollectorViewOptions::from(&file),
@@ -1279,7 +1390,7 @@ async fn an_incomplete_window_stays_incomplete_after_a_restart() {
     let dir =
         std::env::temp_dir().join(format!("asap-collector-incomplete-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let clock = precompute::ingestion::WallClock::manual(time_ms + 1_000);
+    let clock = WallClock::manual(time_ms + 1_000);
     let (app, state) = collector_data_plane_on(&plan, node, &clock, Some(&dir));
     let mut emitted = states(alpha, width_ms, earlier_ms);
     emitted.extend(
