@@ -1,0 +1,36 @@
+{
+  "supported_summaries": [
+    {
+      "summary_type": "DDSketch",
+      "readouts": [
+        "Quantile"
+      ]
+    },
+    {
+      "summary_type": "KLL",
+      "readouts": [
+        "Quantile"
+      ]
+    },
+    {
+      "summary_type": "CountMinSketch",
+      "readouts": [
+        "ItemFrequency",
+        "Total"
+      ]
+    },
+    {
+      "summary_type": "HLL",
+      "readouts": [
+        "Distinct"
+      ]
+    }
+  ],
+  "raw_data_retained": true,
+  "query_time_results_retained": false,
+  "counter_semantics": {
+    "reset_handling": true,
+    "extrapolation": true
+  },
+  "excluded_candidates": []
+}
