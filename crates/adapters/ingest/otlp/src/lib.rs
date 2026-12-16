@@ -159,28 +159,32 @@ impl From<RemoteWriteError> for OtlpError {
 /// (one per ingest thread): collector requests arrive every few seconds,
 /// so a larger one costs one allocation per request instead of memory
 /// held on every thread.
-pub const KEPT_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+const KEPT_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
 
 /// A decoded request.
 #[derive(Debug, PartialEq)]
 pub struct Decoded<S> {
     /// The samples, in request order.
     pub samples: Vec<S>,
-    /// Data points refused, which the reply reports as rejected: the points
-    /// of sums with DELTA temporality, and
-    /// [`Decoded::sketch_points_without_view`].
-    pub rejected_points: u64,
-    /// Of `rejected_points`, those with a `sketch.envelope` under a metric
-    /// whose metadata names no view (a sketch exporter sent here).
+    /// Points of sums with DELTA temporality, refused.
+    pub delta_sum_points_rejected: u64,
+    /// Points with a `sketch.envelope` under a metric whose metadata names
+    /// no view (a sketch exporter sent here), refused.
     pub sketch_points_without_view: u64,
     /// The collector view states, by view and series, in request order.
     pub view_states: ViewStateBatch,
 }
 
 impl<S> Decoded<S> {
+    /// Data points refused, which the reply reports as rejected: each
+    /// reason's count.
+    pub fn rejected_points(&self) -> u64 {
+        self.delta_sum_points_rejected + self.sketch_points_without_view
+    }
+
     /// Why points were rejected, for the reply; `None` when none were.
     pub fn rejection_message(&self) -> Option<String> {
-        let delta = self.rejected_points - self.sketch_points_without_view;
+        let delta = self.delta_sum_points_rejected;
         let mut reasons = Vec::new();
         if delta > 0 {
             reasons.push(format!(
@@ -297,7 +301,7 @@ fn walk<B: SampleBuilder>(
             // Room for one sample per 50 encoded bytes, about one gauge
             // point with a few short attributes.
             samples: Vec::with_capacity(request.len() / 50),
-            rejected_points: 0,
+            delta_sum_points_rejected: 0,
             sketch_points_without_view: 0,
             view_states: ViewStateBatch::default(),
         },
@@ -554,7 +558,7 @@ impl<B: SampleBuilder> Walk<'_, B> {
                 continue;
             };
             if delta_sum {
-                self.decoded.rejected_points += 1;
+                self.decoded.delta_sum_points_rejected += 1;
             } else {
                 self.point(resource, name, kind, metric_ids, point, &mut previous)?;
             }
@@ -736,7 +740,6 @@ impl<B: SampleBuilder> Walk<'_, B> {
         {
             if *key == ENVELOPE_ATTRIBUTE {
                 // Not a view's state: rejected alone, counted.
-                self.decoded.rejected_points += 1;
                 self.decoded.sketch_points_without_view += 1;
             }
             return Ok(None);

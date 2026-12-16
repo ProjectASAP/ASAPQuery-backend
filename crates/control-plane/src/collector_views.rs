@@ -20,14 +20,12 @@ use asap_planner::{
     DeploymentCapabilities, ExecutionTiming, InstallablePlan, InstallablePlanError,
     PhysicalASAPDAG, PhysicalASAPNodeId, SupportedSummary, INSTALLABLE_PLAN_WIRE_VERSION,
 };
-use asap_types::deployment_capabilities::CandidateDescription;
 use asap_types::ir::operator::arguments::{Reduction, Source};
 use asap_types::ir::operator::kind::OperatorKind;
 use asap_types::ir::scalar::{ColumnRef, CompareOpKind, ScalarValue};
 use asap_types::ir::schema::FieldDataType;
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator, ScalarExpr};
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode;
-use asap_types::stages::PhysicalProperties;
 use asap_types::summary_type::{ExactKind, SketchAlgorithm, SummaryInputExpr, SummaryUpdate};
 use common::CollectorViewsFile;
 use serde::Deserialize;
@@ -64,7 +62,8 @@ pub struct CollectorExecutor {
     pub supported_summaries: Vec<CollectorSummary>,
     /// Every other field, with the planner's serde (unknown fields
     /// refused); its own `supported_summaries` is `None`. The rule reads
-    /// the exclusions they expand into for exact accumulator builds.
+    /// none of them: exact accumulators are placed by
+    /// `exact_accumulators` alone.
     pub rest: DeploymentCapabilities,
 }
 
@@ -207,15 +206,6 @@ pub enum NotOnCollector {
     OrderSensitive,
 }
 
-/// Whether `node`'s output holds a state whose value depends on the order
-/// of its samples ([`common::order_sensitive`]).
-fn order_sensitive(node: &PhysicalASAPDAGNode) -> bool {
-    node.output_schema
-        .fields
-        .iter()
-        .any(|field| common::order_sensitive(&field.dtype))
-}
-
 /// Errors reading the capabilities.
 #[derive(Debug, thiserror::Error)]
 pub enum CapabilitiesError {
@@ -281,7 +271,7 @@ pub fn collector_sub_dag(
     let mut reasons: BTreeMap<PhysicalASAPNodeId, NotOnCollector> = BTreeMap::new();
     for &id in &index.bottom_up {
         let node = index.nodes[&id];
-        let reason = order_sensitive(node)
+        let reason = common::holds_order_sensitive_state(&node.output_schema)
             .then_some(NotOnCollector::OrderSensitive)
             .or_else(|| {
                 within_capabilities(node, &index, capabilities)
@@ -615,7 +605,7 @@ fn within_summaries(
     let algorithm = match summary_type {
         FieldDataType::Sketch(algorithm) => algorithm,
         FieldDataType::ExactAggregate(..) => {
-            return within_exact(summary_type, input, node, capabilities)
+            return within_exact(summary_type, input, capabilities)
         }
         _ => return Err(format!("summary {summary_type:?}")),
     };
@@ -648,16 +638,14 @@ fn within_summaries(
     Ok(())
 }
 
-/// An exact accumulator build (`Sum`, `Count`, `Min`, ...) within the
-/// capabilities: its kind is in `exact_accumulators`, it reads each
-/// sample's value (the one input the collector folds into an exact state),
-/// and none of the exclusions the planner's `DeploymentCapabilities`
-/// expands into (`counter_semantics`, `state_not_mergeable_across_windows`,
-/// `excluded_candidates`) matches the node.
+/// An exact accumulator build within the capabilities: its kind is in
+/// `exact_accumulators`, the one statement of which exact accumulators a
+/// collector builds, and it reads each sample's value (the one input the
+/// collector folds into an exact state). The planner's exclusions in
+/// `executor` are not read for it.
 fn within_exact(
     summary_type: &FieldDataType,
     input: &SummaryUpdate,
-    node: &PhysicalASAPDAGNode,
     capabilities: &CollectorCapabilities,
 ) -> Result<(), String> {
     let declared = matches!(
@@ -679,26 +667,7 @@ fn within_exact(
     if !reads_sample_value {
         return Err(format!("input {input:?} of {summary_type:?}"));
     }
-    let candidate = CandidateDescription {
-        operator: &node.payload,
-        parameters: node.parameters.as_ref(),
-        physical_properties: PhysicalProperties::new(node.output_state.timing, node.lifetime)
-            .map_err(|e| e.to_string())?,
-        read_summary_type: None,
-    };
-    match capabilities
-        .executor
-        .rest
-        .exclusions()
-        .into_iter()
-        .find(|excluded| excluded.exclusion.matches(&candidate))
-    {
-        Some(excluded) => Err(format!(
-            "summary {summary_type:?}, excluded by {}",
-            excluded.source
-        )),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// A predicate the collector evaluates: a conjunction of comparisons of a

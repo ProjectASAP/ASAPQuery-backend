@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 
 use super::{
     body, common, data_plane, metric, no_forward, outcome_line as outcome, post, query_time_ms,
-    samples, State, JOBS, RANGE_MS,
+    reading_no_raw_metric, samples, State, JOBS, RANGE_MS,
 };
 
 const QUERIES: [&str; 5] = [
@@ -144,6 +144,7 @@ fn collector_data_plane(
             views: chains.keys().copied().collect(),
             ..CollectorViewOptions::default()
         },
+        ingestion: reading_no_raw_metric(),
         clock: WallClock::manual(time_ms + 1_000),
         ..no_forward(0)
     };

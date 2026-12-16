@@ -42,12 +42,11 @@ use asap_executor::planner::ir::schema::FieldDataType;
 use asap_executor::planner::ir::{ASAPOp, Operator};
 use asap_executor::planner::plan::materialized_view::ViewStateKey;
 use asap_executor::planner::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
+use asap_executor::planner::summary_type::ExactKind;
 use asap_executor::summary_kernels::factory::create_planner_accumulator;
 use asap_executor::values::{Batch, SchemaRef, StateColumn, Value};
 use asap_executor::AggregateCore;
-use common::{
-    exact_state_kind_byte, StateKind, ViewStateBatch, EXACT_STATE_FORMAT_V1, MAX_TIME_MS,
-};
+use common::{StateKind, ViewStateBatch, MAX_TIME_MS};
 use internal_metrics::Metrics;
 use storage::persist::Asapv1Decoder;
 use storage::series_ids::{intern_pairs, Series};
@@ -63,11 +62,6 @@ pub struct CollectorViewOptions {
     /// installing another plan is refused. `None`: not checked.
     pub plan_id: Option<String>,
     pub views: BTreeSet<PhysicalASAPNodeId>,
-    /// The metrics the data plane still reads raw while a collector builds
-    /// `views`: the collector-views file's `backend_reads_raw` entries that
-    /// are true. Read only when `views` is not empty; with no collector
-    /// view, every metric a `Scan` reads is read raw.
-    pub backend_reads_raw: BTreeSet<String>,
     /// While no state arrives, a window closes once its end plus this has
     /// passed on the monotonic clock, counted from the newest state's
     /// window: the collector's window close delay and an allowance for
@@ -95,7 +89,6 @@ impl Default for CollectorViewOptions {
         Self {
             plan_id: None,
             views: BTreeSet::new(),
-            backend_reads_raw: BTreeSet::new(),
             idle_close_ms: DEFAULT_WINDOW_CLOSE_DELAY_MS + CLOCK_SKEW_ALLOWANCE_MS,
             reorder_wait_ms: DEFAULT_WINDOW_CLOSE_DELAY_MS + CLOCK_SKEW_ALLOWANCE_MS,
         }
@@ -111,12 +104,6 @@ impl From<&common::CollectorViewsFile> for CollectorViewOptions {
         Self {
             plan_id: Some(file.plan_id.clone()),
             views: file.outputs.iter().copied().collect(),
-            backend_reads_raw: file
-                .backend_reads_raw
-                .iter()
-                .filter(|(_, read_raw)| **read_raw)
-                .map(|(metric, _)| metric.clone())
-                .collect(),
             idle_close_ms: file
                 .window_close_delay_ms
                 .saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
@@ -324,11 +311,31 @@ struct CollectorView {
 enum StateDecoder {
     /// A sketch: `asap_sketchlib`'s ASAPv1 bytes.
     Asapv1(Asapv1Decoder),
-    /// An exact accumulator (`Sum`, `Count`, `Min`, `Max`) of `family`:
-    /// format version [`EXACT_STATE_FORMAT_V1`], the kind byte
-    /// ([`common::exact_state_kind_byte`]), then its one record in the
-    /// executor's view layout (`StateColumn::view_bytes`).
-    ViewLayout { family: FieldDataType, kind: u8 },
+    /// An exact accumulator of `family` (`Sum`, `Count`, `Min`, `Max`,
+    /// `kind`): format version [`EXACT_STATE_FORMAT_V1`], the kind byte
+    /// ([`exact_state_kind_byte`]), then its one record in the executor's
+    /// view layout (`StateColumn::view_bytes`).
+    ViewLayout {
+        family: FieldDataType,
+        kind: ExactKind,
+    },
+}
+
+/// The format version an exact state's bytes start with:
+/// `[version][kind][record]`, the record in the executor's view layout
+/// (`StateColumn::view_bytes`).
+const EXACT_STATE_FORMAT_V1: u8 = 1;
+
+/// The kind byte of an exact state's bytes: 0 `Sum`, 1 `Count`, 2 `Min`,
+/// 3 `Max`; `None` for a kind a collector sends no state of.
+fn exact_state_kind_byte(kind: ExactKind) -> Option<u8> {
+    match kind {
+        ExactKind::Sum => Some(0),
+        ExactKind::Count => Some(1),
+        ExactKind::Min => Some(2),
+        ExactKind::Max => Some(3),
+        _ => None,
+    }
 }
 
 impl StateDecoder {
@@ -343,7 +350,7 @@ impl StateDecoder {
                 let [EXACT_STATE_FORMAT_V1, found, ref record @ ..] = *bytes else {
                     return None;
                 };
-                if found != *kind {
+                if Some(found) != exact_state_kind_byte(*kind) {
                     return None;
                 }
                 let end = u32::try_from(record.len()).ok()?;
@@ -418,18 +425,23 @@ impl CollectorViews {
                 create_planner_accumulator(summary_type, node.parameters.as_ref(), input)
                     .map_err(fail)?
                     .snapshot_accumulator();
+            // An order-sensitive state (a counter's, an instant rate's) is
+            // not merged from collector partials.
+            if common::holds_order_sensitive_state(&node.output_schema) {
+                return Err(fail(format!(
+                    "its {summary_type:?} state depends on sample order"
+                )));
+            }
             let decoder = match summary_type {
-                // An order-sensitive state (a counter's, an instant
-                // rate's) is not merged from collector partials.
-                FieldDataType::ExactAggregate(kind, _) => match exact_state_kind_byte(*kind) {
-                    Some(byte) => StateDecoder::ViewLayout {
-                        family: summary_type.clone(),
-                        kind: byte,
-                    },
-                    None => {
-                        return Err(fail(format!("its {kind:?} state depends on sample order")))
+                FieldDataType::ExactAggregate(kind, _) => {
+                    if exact_state_kind_byte(*kind).is_none() {
+                        return Err(fail(format!("a collector sends no {kind:?} state")));
                     }
-                },
+                    StateDecoder::ViewLayout {
+                        family: summary_type.clone(),
+                        kind: *kind,
+                    }
+                }
                 _ => StateDecoder::Asapv1(
                     Asapv1Decoder::of_state(&*template)
                         .ok_or_else(|| fail("its state has no ASAPv1 encoding".into()))?,
@@ -1028,7 +1040,7 @@ mod tests {
     use storage::store::ViewStore;
 
     use super::*;
-    use crate::ingestion::IngestionOptions;
+    use crate::ingestion::{IngestionOptions, RawMetrics};
 
     /// The ingestion of a one-chain plan whose chain a collector builds,
     /// and the chain's window width.
@@ -1530,19 +1542,44 @@ mod tests {
                 outputs: vec![chain],
                 dag: plan.dag.clone(),
             };
-            let options = CollectorViewOptions::from(&file);
             let (ingestion, _) = Ingestion::new(
                 &plan.dag,
                 &views,
                 plan.ingestion_refresh_groups().unwrap(),
-                IngestionOptions::default(),
+                IngestionOptions {
+                    raw_metrics: RawMetrics::of_views_file(&file),
+                    ..IngestionOptions::default()
+                },
                 asap_executor::runtime::Limits { max_bytes: 1 << 30 },
-                &options,
+                &CollectorViewOptions::from(&file),
             )
             .unwrap();
             assert_eq!(ingestion.late_raw_data().reads("data"), read_raw);
             assert!(!ingestion.late_raw_data().reads("other"));
         }
+    }
+
+    /// A collector-views file that leaves out a metric a node off the
+    /// collector scans is refused at install: that node's windows would be
+    /// built from no samples.
+    #[test]
+    fn a_file_missing_a_metric_the_backend_scans_is_refused() {
+        let plan = one_query_plan("sum_over_time(data[1m])", false);
+        let views = plan.materialized_views().unwrap();
+        let error = Ingestion::new(
+            &plan.dag,
+            &views,
+            plan.ingestion_refresh_groups().unwrap(),
+            IngestionOptions {
+                raw_metrics: RawMetrics::Listed(BTreeSet::new()),
+                ..IngestionOptions::default()
+            },
+            asap_executor::runtime::Limits { max_bytes: 1 << 30 },
+            &CollectorViewOptions::default(),
+        )
+        .err()
+        .expect("refused");
+        assert!(error.to_string().contains("data"), "{error}");
     }
 
     /// An exact collector view (`sum_over_time`'s `Sum` chain) is
