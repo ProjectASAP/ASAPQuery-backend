@@ -350,7 +350,7 @@ dependencies = [
 [[package]]
 name = "asap-collector-contract"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPCollector?rev=99d0c91a04727a0674dd37a13d68eefabaa491db#99d0c91a04727a0674dd37a13d68eefabaa491db"
+source = "git+https://github.com/ProjectASAP/ASAPCollector?rev=3ab6ccc6cce7c128ec06b8a25038114c6763d774#3ab6ccc6cce7c128ec06b8a25038114c6763d774"
 dependencies = [
  "asap-types",
  "serde",
@@ -883,6 +883,7 @@ dependencies = [
 name = "common"
 version = "0.1.0"
 dependencies = [
+ "asap-collector-contract",
  "asap-planner",
  "asap-types",
  "async-trait",
@@ -920,6 +921,7 @@ dependencies = [
  "clap",
  "common",
  "futures",
+ "otlp",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

@@ -509,8 +509,7 @@ async fn a_raw_only_data_plane_promotes_the_flags_resource_attributes() {
         ],
         ..Default::default()
     });
-    let options =
-        data_plane::otlp_label_options(&[" deployment.environment ".to_string()], None).unwrap();
+    let options = otlp::LabelOptions::from_flag(&[" deployment.environment ".to_string()]);
     let state = Arc::new(
         DataPlane::with_options(
             common::one_query_plan_json(query, SERIES, json!({})),

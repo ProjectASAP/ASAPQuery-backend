@@ -19,7 +19,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use asap_collector_contract::view_match::{first_shared_match_key, ViewMatchKey};
 use asap_collector_contract::views_file::CollectorViewsFile;
 use asap_planner::{
     ExecutionTiming, InstallablePlan, InstallablePlanError, PhysicalASAPDAG, PhysicalASAPNodeId,
@@ -33,42 +32,10 @@ use asap_types::ir::{ASAPOp, NonASAPOp, Operator, ScalarExpr};
 use asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode;
 use asap_types::summary_type::{SketchAlgorithm, SummaryInputExpr, SummaryUpdate};
 
-/// What the collector declares it can run (`--print-capabilities`), as the
-/// shared collector contract crate defines it.
-pub use asap_collector_contract::capabilities::CollectorCapabilities;
 use asap_collector_contract::capabilities::{
-    CollectorSummary, OperatorCapability, PartitionedBy, SummaryInputKind, CAPABILITIES_VERSION,
+    CollectorCapabilities, CollectorSummary, PartitionedBy, ReductionKind, SourceKind,
+    SummaryInputKind,
 };
-
-/// `Err` for a limit of `operator` that does not apply to its kind or
-/// names no variant.
-fn check_operator(operator: &OperatorCapability) -> Result<(), String> {
-    let summary_build = matches!(
-        operator.kind,
-        OperatorKind::SummaryTumblingWindowChain | OperatorKind::SummaryAgg
-    );
-    if !operator.sources.is_empty() && operator.kind != OperatorKind::Scan {
-        return Err(format!("sources on {:?}", operator.kind));
-    }
-    if !operator.reductions.is_empty() && !summary_build {
-        return Err(format!("reductions on {:?}", operator.kind));
-    }
-    if let Some(unknown) = operator
-        .sources
-        .iter()
-        .find(|s| !["TimeSeries", "Table"].contains(&s.as_str()))
-    {
-        return Err(format!("unknown source {unknown}"));
-    }
-    if let Some(unknown) = operator
-        .reductions
-        .iter()
-        .find(|r| !["PerEntity", "Reduce"].contains(&r.as_str()))
-    {
-        return Err(format!("unknown reduction {unknown}"));
-    }
-    Ok(())
-}
 
 /// Why a node is not on the collector, for the command's report.
 #[derive(Debug, Clone, PartialEq)]
@@ -91,59 +58,17 @@ pub enum NotOnCollector {
     OrderSensitive,
 }
 
-/// Errors reading the capabilities.
-#[derive(Debug, thiserror::Error)]
-pub enum CapabilitiesError {
-    #[error("capabilities_version {0} is not {CAPABILITIES_VERSION}")]
-    Version(u32),
-    #[error("{0}")]
-    Parse(#[from] serde_json::Error),
-    #[error("operators: {0}")]
-    Operators(String),
-}
-
-/// The capabilities in `text` (JSON); refuses a version this control plane
-/// does not know, and an operator listed twice or with a limit that does
-/// not apply to it.
-pub fn capabilities_from_json(text: &str) -> Result<CollectorCapabilities, CapabilitiesError> {
-    let capabilities: CollectorCapabilities = serde_json::from_str(text)?;
-    if capabilities.capabilities_version != CAPABILITIES_VERSION {
-        return Err(CapabilitiesError::Version(
-            capabilities.capabilities_version,
-        ));
-    }
-    let mut kinds = BTreeSet::new();
-    for operator in &capabilities.operators {
-        check_operator(operator).map_err(CapabilitiesError::Operators)?;
-        if !kinds.insert(format!("{:?}", operator.kind)) {
-            return Err(CapabilitiesError::Operators(format!(
-                "{:?} listed twice",
-                operator.kind
-            )));
-        }
-    }
-    Ok(capabilities)
-}
-
-/// The entry of operator `kind` in the capabilities, if listed.
-fn operator(
-    capabilities: &CollectorCapabilities,
-    kind: OperatorKind,
-) -> Option<&OperatorCapability> {
-    capabilities.operators.iter().find(|op| op.kind == kind)
-}
-
 /// The installed plan's collector sub-DAG, as the collector-views file
 /// carries it, and why each other node is not on the collector (in node
-/// order; the first rule it fails, in the order (e), (a)–(d)). The file
-/// carries `promote_resource_attributes`, the resource attributes both the
-/// collector and the data plane's OTLP path make labels. Errs for a plan
+/// order; the first rule it fails, in the order (e), (a)–(d)). The file's
+/// `promote_resource_attributes` is empty: the caller sets the resource
+/// attributes both the collector and the data plane's OTLP path make
+/// labels. Errs for a plan
 /// whose views do not derive, or whose cut does not stand as a DAG of its
 /// own.
 pub fn collector_sub_dag(
     plan: &InstallablePlan,
     capabilities: &CollectorCapabilities,
-    promote_resource_attributes: &[String],
 ) -> Result<
     (
         CollectorViewsFile,
@@ -272,31 +197,10 @@ pub fn collector_sub_dag(
         plan_id: dag.plan_id(),
         backend_reads_raw,
         window_close_delay_ms: capabilities.window_close_delay_ms,
-        promote_resource_attributes: promote_resource_attributes.to_vec(),
+        promote_resource_attributes: Vec::new(),
         dag: sub_dag,
     };
     Ok((file, reasons.into_iter().collect()))
-}
-
-/// `Err` naming two collector views of `file` whose match keys are equal.
-/// The data plane refuses to install such a plan, since it cannot tell
-/// their states apart, so the control plane checks before it writes the
-/// file.
-pub fn distinct_match_keys(file: &CollectorViewsFile) -> Result<(), String> {
-    let views: Vec<(ViewMatchKey, PhysicalASAPNodeId)> = file
-        .dag
-        .materialized_views()
-        .map_err(|e| e.to_string())?
-        .iter()
-        .map(|view| (ViewMatchKey::of_view(view), view.node_id))
-        .collect();
-    match first_shared_match_key(&views) {
-        None => Ok(()),
-        Some((first, second)) => Err(format!(
-            "collector views {first} and {second} have one view state key and selection: \
-             their states could not be told apart"
-        )),
-    }
 }
 
 /// The DAG's nodes by id, each node's inputs and consumers, and the nodes
@@ -421,31 +325,27 @@ fn within_capabilities(
     capabilities: &CollectorCapabilities,
 ) -> Result<(), String> {
     let kind = OperatorKind::of(&node.payload);
-    let operator = operator(capabilities, kind).ok_or_else(|| format!("operator {kind:?}"))?;
+    let operator = capabilities
+        .operator(kind)
+        .ok_or_else(|| format!("operator {kind:?}"))?;
     let predicate = |predicate: &ScalarExpr<PhysicalASAPNodeId>| {
         literal_comparisons_only(predicate, &capabilities.predicate_ops)
     };
     let reduction = |reduction: &Reduction| {
-        let name = match reduction {
-            Reduction::PerEntity => "PerEntity",
-            Reduction::Reduce(_) => "Reduce",
-        };
-        if operator.reductions.iter().any(|listed| listed == name) {
+        let listed = ReductionKind::of(reduction);
+        if operator.reductions.contains(&listed) {
             Ok(())
         } else {
-            Err(format!("reduction {name} of {kind:?}"))
+            Err(format!("reduction {listed:?} of {kind:?}"))
         }
     };
     match &node.payload {
         Operator::NonASAP(NonASAPOp::Scan {
             source, predicates, ..
         }) => {
-            let name = match source {
-                Source::TimeSeries { .. } => "TimeSeries",
-                Source::Table { .. } => "Table",
-            };
-            if !operator.sources.iter().any(|listed| listed == name) {
-                return Err(format!("source {name}"));
+            let listed = SourceKind::of(source);
+            if !operator.sources.contains(&listed) {
+                return Err(format!("source {listed:?}"));
             }
             predicates.iter().try_for_each(|p| predicate(&p.0))
         }

@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asap_collector_contract::exact_state::{frame_exact_state, unframe_exact_state};
-use asap_collector_contract::view_match::{first_shared_match_key, ViewMatchKey};
+use asap_collector_contract::view_match::{distinct_match_keys, ViewMatchKey};
 use asap_collector_contract::views_file::CollectorViewsFile;
 use asap_executor::arrow::buffer::{Buffer, ScalarBuffer};
 use asap_executor::planner::ir::schema::FieldDataType;
@@ -194,21 +194,6 @@ struct CollectorView {
     /// window end (`Time`), the series identity, and the labels it keeps
     /// beside it (a grouped query's chain keeps its grouping labels).
     columns: Vec<(usize, ColumnKind)>,
-}
-
-/// `views` (match key, node id), in node order, or an error naming two
-/// views of one match key: their states could not be told apart.
-fn distinct_match_keys(
-    mut views: Vec<(ViewMatchKey, PhysicalASAPNodeId)>,
-) -> anyhow::Result<Vec<(ViewMatchKey, PhysicalASAPNodeId)>> {
-    views.sort_by_key(|&(_, id)| id);
-    if let Some((first, second)) = first_shared_match_key(&views) {
-        anyhow::bail!(
-            "collector views {first} and {second} have one view state key and selection: \
-             their states could not be told apart"
-        );
-    }
-    Ok(views)
 }
 
 /// How a collector view's state bytes are read into its kernel.
@@ -412,7 +397,7 @@ impl CollectorViews {
             let installed = self
                 .view_of_match_key
                 .iter()
-                .find(|(key, _)| key.matches(&states.view_state_key, &states.view_selection))
+                .find(|(key, _)| *key == states.match_key)
                 .map(|&(_, id)| id);
             let collector_instance_id = states.collector_instance_id;
             let mut reject = |reason: &'static str, count: u64, detail: &dyn Fn() -> String| {
@@ -431,8 +416,8 @@ impl CollectorViews {
                     format!(
                         "no collector view of the installed plan has view state key {:?} \
                          and selection {:?} (sent as node {} of plan {})",
-                        states.view_state_key,
-                        states.view_selection,
+                        states.match_key.view_state_key,
+                        states.match_key.selection,
                         states.node_id,
                         states.plan_id
                     )
@@ -708,30 +693,6 @@ pub(crate) mod tests {
             store.bytes()
         };
         assert_eq!(charge(collected), charge(computed));
-    }
-
-    /// Two collector views of one view state key and selection are refused
-    /// (their states could not be told apart); one key with two selections
-    /// (two label matchers) is two views.
-    #[test]
-    fn two_views_of_one_match_key_are_refused() {
-        const KEY: &str = r#"{"definition_id":"4a89","window":{"tumbling":{"width_ms":5000}},"logical_properties":{"parameters":{"DDSketch":{"alpha":0.05}}}}"#;
-        let selection = |job: &str| {
-            format!(
-                r#"[{{"columns":[{{"column":{{"source":{{"TimeSeries":{{"metric":"data"}}}},"scan_ordinal":0,"column":"job"}},"constraint":{{"in":[{{"Utf8":"{job}"}}]}}}}]}}]"#
-            )
-        };
-        let key = |job: &str| ViewMatchKey::from_metadata_texts(KEY, &selection(job)).unwrap();
-        let distinct = distinct_match_keys(vec![(key("b"), 7), (key("a"), 1)]).unwrap();
-        assert_eq!(
-            distinct.iter().map(|&(_, id)| id).collect::<Vec<_>>(),
-            [1, 7]
-        );
-        let error = distinct_match_keys(vec![(key("a"), 1), (key("a"), 7)]).unwrap_err();
-        assert!(
-            error.to_string().contains("collector views 1 and 7"),
-            "{error}"
-        );
     }
 
     /// A collector-views file's declared close delay, plus the skew

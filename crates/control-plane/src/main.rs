@@ -1,11 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use asap_collector_contract::capabilities::CollectorCapabilities;
 use asap_planner::{InstallablePlan, PlanningWorkload};
 use clap::Parser;
-use control_plane::collector_views::{
-    capabilities_from_json, collector_sub_dag, distinct_match_keys,
-};
+use control_plane::collector_views::collector_sub_dag;
 use control_plane::{load_plan, plan_workload, save_plan, save_report, DeploymentInputs};
 
 /// Plan a workload with ASAPPlanner and write the selected plan; or, with
@@ -93,16 +92,15 @@ fn main() -> anyhow::Result<()> {
     {
         let text = std::fs::read_to_string(capabilities)
             .with_context(|| format!("reading {}", capabilities.display()))?;
-        let capabilities = capabilities_from_json(&text)
+        let capabilities = CollectorCapabilities::from_json(&text)
             .with_context(|| format!("parsing {}", capabilities.display()))?;
-        let promote: Vec<String> = args
-            .otlp_promote_resource_attributes
-            .iter()
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .collect();
-        let (file, not_on_collector) = collector_sub_dag(&plan, &capabilities, &promote)?;
-        distinct_match_keys(&file).map_err(anyhow::Error::msg)?;
+        let (mut file, not_on_collector) = collector_sub_dag(&plan, &capabilities)?;
+        file.promote_resource_attributes =
+            otlp::LabelOptions::from_flag(&args.otlp_promote_resource_attributes)
+                .promote_resource_attributes;
+        // The data plane refuses views it cannot tell apart: check before
+        // the collector gets the file.
+        file.views_by_match_key().map_err(anyhow::Error::msg)?;
         let text = serde_json::to_string_pretty(&file)?;
         std::fs::write(out, text).with_context(|| format!("writing {}", out.display()))?;
         for (node, reason) in &not_on_collector {
