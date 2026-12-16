@@ -24,8 +24,8 @@ use prometheus_remote_write::{Label, Sample, TimeSeries};
 use serde_json::{json, Value};
 
 use super::{
-    body, common, data_plane, metric, no_forward, post, query_time_ms, samples, State, JOBS,
-    RANGE_MS,
+    body, common, data_plane, metric, no_forward, outcome_line as outcome, post, query_time_ms,
+    samples, State, JOBS, RANGE_MS,
 };
 
 const QUERIES: [&str; 5] = [
@@ -174,10 +174,6 @@ async fn answers(app: &Router, time_ms: i64) -> Vec<Value> {
         out.push(body);
     }
     out
-}
-
-fn outcome(node: usize, outcome: &str) -> String {
-    format!("asap_collector_states_total{{view=\"{node}\",outcome=\"{outcome}\"}}")
 }
 
 fn committed(node: usize) -> String {
