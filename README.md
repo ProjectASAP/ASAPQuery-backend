@@ -250,7 +250,7 @@ Collector views: the control plane's `--collector-capabilities caps.json`
 not build those views: their states arrive on `/v1/metrics` in metrics named
 `<metric>.asap_view.<node id>`, counted in `asap_collector_states_*` and
 `asap_collector_view_windows_total` on `/metrics`. The data plane saves
-the file in `--view-dir`; after a restart with another plan, states that
+the file in `--view-dir` once started; after a restart with another plan, states that
 collectors which have not reloaded send under a changed view's old key
 mark that view's windows incomplete. See docs/design/collector-sketch-ingest.md §6 and §8.
 
