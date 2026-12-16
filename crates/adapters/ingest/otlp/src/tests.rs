@@ -1230,7 +1230,8 @@ fn collector_key_label_sets() -> Vec<Vec<(String, String)>> {
         .filter(|set| {
             !set.is_empty()
                 && set.iter().all(|(name, value)| {
-                    prometheus_labels::label_name(name).as_deref() == Some(name) && !value.is_empty()
+                    prometheus_labels::label_name(name).as_deref() == Some(name)
+                        && !value.is_empty()
                 })
         })
         .collect()
