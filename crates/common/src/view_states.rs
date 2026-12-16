@@ -9,15 +9,15 @@ pub use asap_types::plan::materialized_view::ViewStateKey;
 use crate::PhysicalASAPNodeId;
 
 /// The collector states of one request: what an ingest adapter hands the
-/// precompute engine, each series as `L`, the adapter's series handle
-/// (interned once per request, as a raw sample's series is). Here
+/// precompute engine, each series as `Series`, the adapter's series
+/// handle (interned as a raw sample's series is). Here
 /// because the adapter depends only on `common` and builds it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ViewStateBatch<L> {
-    pub views: Vec<CollectorViewStates<L>>,
+pub struct ViewStateBatch<Series> {
+    pub views: Vec<CollectorViewStates<Series>>,
 }
 
-impl<L> Default for ViewStateBatch<L> {
+impl<Series> Default for ViewStateBatch<Series> {
     fn default() -> Self {
         Self { views: Vec::new() }
     }
@@ -26,7 +26,7 @@ impl<L> Default for ViewStateBatch<L> {
 /// One collector view's states (Schema tier): the view identity its
 /// metric's metadata carries.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CollectorViewStates<L> {
+pub struct CollectorViewStates<Series> {
     /// `PhysicalASAPDAG::plan_id()` of the plan the collector loaded; for logs only.
     pub plan_id: String,
     /// The view's node in that plan; for logs only (node ids change with the plan).
@@ -37,16 +37,17 @@ pub struct CollectorViewStates<L> {
     /// The collector instance that sent the states (`asap.collector_instance_id`):
     /// a restarted collector has a new instance id, and new state sequences (§8).
     pub collector_instance_id: u64,
-    pub series: Vec<CollectorSeriesStates<L>>,
+    pub series: Vec<CollectorSeriesStates<Series>>,
 }
 
 /// One series' states (Dictionary tier).
 #[derive(Debug, Clone, PartialEq)]
-pub struct CollectorSeriesStates<L> {
-    /// The series, its labels built as the adapter builds a raw sample's;
-    /// `__name__` is the source metric (the metric's name before
+pub struct CollectorSeriesStates<Series> {
+    /// The series as the adapter's builder interned it (in the data plane
+    /// a `&'static Series`): its labels built as for a raw sample,
+    /// `__name__` the source metric (the metric's name before
     /// `.asap_view.`).
-    pub labels: L,
+    pub series: Series,
     pub states: Vec<WindowState>,
 }
 

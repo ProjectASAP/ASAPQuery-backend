@@ -97,8 +97,7 @@ use asap_collector_contract::metadata::{
 };
 use asap_collector_contract::{prometheus_labels, StateSequence};
 use common::{
-    CollectorSeriesStates, CollectorViewStates, ViewStateBatch, ViewStateKey,
-    WindowState,
+    CollectorSeriesStates, CollectorViewStates, ViewStateBatch, ViewStateKey, WindowState,
 };
 use prometheus_remote_write::series_cache::SeriesCache;
 use prometheus_remote_write::wire::{Reader, Value};
@@ -162,22 +161,22 @@ impl From<RemoteWriteError> for OtlpError {
 /// held on every thread.
 const KEPT_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
 
-/// A decoded request: samples `S`, collector states by series `L` (the
+/// A decoded request: its samples, and its collector states by series (the
 /// builder's series handles).
 #[derive(Debug, PartialEq)]
-pub struct Decoded<S, L> {
+pub struct Decoded<Sample, Series> {
     /// The samples, in request order.
-    pub samples: Vec<S>,
+    pub samples: Vec<Sample>,
     /// Points of sums with DELTA temporality, refused.
     pub delta_sum_points_rejected: u64,
     /// Points with an `asap.state` under a metric whose metadata names
     /// no view (a sketch exporter sent here), refused.
     pub state_points_without_view: u64,
     /// The collector view states, by view and series, in request order.
-    pub view_states: ViewStateBatch<L>,
+    pub view_states: ViewStateBatch<Series>,
 }
 
-impl<S, L> Decoded<S, L> {
+impl<Sample, Series> Decoded<Sample, Series> {
     /// Data points refused, which the reply reports as rejected: each
     /// reason's count.
     pub fn rejected_points(&self) -> u64 {
@@ -217,6 +216,12 @@ pub struct Decoder<B: SampleBuilder> {
     builder: B,
     /// Where a point's cache key is built, kept between points.
     key_buffer: Vec<u8>,
+    /// The series of collector states, interned once and kept between
+    /// requests as `series` is: by the bytes of their resource's labels,
+    /// source metric and point attributes (the state's bytes left out),
+    /// their index in `state_series_handles`.
+    state_series: SeriesCache<u32>,
+    state_series_handles: Vec<B::Series>,
 }
 
 impl<B: SampleBuilder> Decoder<B> {
@@ -227,6 +232,8 @@ impl<B: SampleBuilder> Decoder<B> {
             metric_ids: HashMap::new(),
             builder,
             key_buffer: Vec::new(),
+            state_series: SeriesCache::new(),
+            state_series_handles: Vec::new(),
         }
     }
 
@@ -249,11 +256,15 @@ impl<B: SampleBuilder> Decoder<B> {
             metric_ids,
             builder,
             key_buffer,
+            state_series,
+            state_series_handles,
         } = self;
         let caches = Caches {
             series,
             metric_ids,
             key_buffer,
+            state_series,
+            state_series_handles,
         };
         let decoded = if gzip {
             gunzip(body, limits.max_decompressed_bytes, decompressed)
@@ -274,12 +285,14 @@ impl<B: SampleBuilder> Decoder<B> {
     }
 }
 
-/// A decoder's series cache, its metric numbers and its key buffer
+/// A decoder's series caches, its metric numbers and its key buffer
 /// ([`Decoder`]), lent to a walk.
 struct Caches<'a, S: Copy> {
     series: &'a mut SeriesCache<S>,
     metric_ids: &'a mut HashMap<Box<[u8]>, u32>,
     key_buffer: &'a mut Vec<u8>,
+    state_series: &'a mut SeriesCache<u32>,
+    state_series_handles: &'a mut Vec<S>,
 }
 
 /// The samples of the uncompressed request `request` ([`Decoder::decode`]).
@@ -298,8 +311,8 @@ fn walk<B: SampleBuilder>(
         options,
         max_points: limits.max_points,
         point_limit: limits.max_points,
-        state_series: SeriesCache::new(),
-        state_series_handles: Vec::new(),
+        state_series: caches.state_series,
+        state_series_handles: caches.state_series_handles,
         series_of_state: HashMap::new(),
         decoded: Decoded {
             // Room for one sample per 50 encoded bytes, about one gauge
@@ -427,12 +440,9 @@ struct Walk<'a, B: SampleBuilder> {
     /// left of it for samples once the collector states decoded so far
     /// took their share (so the samples' check stays one compare).
     point_limit: usize,
-    /// The series of the request's collector states, interned once per
-    /// request whatever the number of views: by the bytes of their
-    /// resource's labels, source metric and point attributes (the state's
-    /// bytes left out), their index in `state_series_handles`.
-    state_series: SeriesCache<u32>,
-    state_series_handles: Vec<B::Series>,
+    /// The decoder's collector-state series ([`Decoder`]).
+    state_series: &'a mut SeriesCache<u32>,
+    state_series_handles: &'a mut Vec<B::Series>,
     /// Each series' place in `decoded.view_states`: by view index and
     /// index in `state_series_handles`, its index in the view's series.
     series_of_state: HashMap<(usize, u32), usize>,
@@ -912,20 +922,20 @@ impl<B: SampleBuilder> Walk<'_, B> {
                     .map(|(name, value)| (name.as_str(), value.as_str()))
                     .collect();
                 let handle = u32::try_from(self.state_series_handles.len())
-                    .expect("fewer than 2^32 series in a request");
+                    .expect("fewer than 2^32 collector-state series");
                 self.state_series_handles.push(self.builder.intern(&labels));
                 self.state_series.insert(&self.key_buffer[..], handle);
                 handle
             }
         };
-        let handles = &self.state_series_handles;
+        let handles = &*self.state_series_handles;
         let series = &mut self.decoded.view_states.views[view].series;
         let index = *self
             .series_of_state
             .entry((view, handle))
             .or_insert_with(|| {
                 series.push(CollectorSeriesStates {
-                    labels: handles[handle as usize],
+                    series: handles[handle as usize],
                     // Almost always one state a series in a request.
                     states: Vec::with_capacity(1),
                 });
