@@ -342,11 +342,16 @@ impl ResourceLabels {
             let (1, Value::Bytes(attribute)) = (field, value) else {
                 continue;
             };
-            let (key, value) = key_value(attribute)?;
-            attributes.push((key, value.text().into_owned()));
+            attributes.push(key_value(attribute)?);
         }
+        // Borrowed for string values: only another value type's text is
+        // allocated.
+        let texts: Vec<(&str, std::borrow::Cow<'_, str>)> = attributes
+            .iter()
+            .map(|(key, value)| (*key, value.text()))
+            .collect();
         let labels = prometheus_labels::ResourceLabels::new(
-            attributes.iter().map(|(key, value)| (*key, value.as_ref())),
+            texts.iter().map(|(key, text)| (*key, text.as_ref())),
             &options.promote_resource_attributes,
         );
         let mut key_prefix = Vec::new();
