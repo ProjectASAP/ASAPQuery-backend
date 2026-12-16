@@ -54,7 +54,9 @@ use storage::persist::Asapv1Decoder;
 use storage::series_ids::{intern_pairs, Series};
 use storage::store::ColumnKind;
 
-use crate::ingestion::{ClockReading, ClosedWindow, Computed, DagIndex, Ingestion, Precompute};
+use crate::ingestion::{
+    ClockReading, ClosedWindow, Computed, DagIndex, Ingestion, KeptWindows, Precompute,
+};
 
 /// Which views of the installed plan a collector builds, and how long after
 /// a window's end, with no state arriving, it closes on the clock.
@@ -724,21 +726,15 @@ pub(crate) struct StagedRequest {
 
 /// What applying one record needs of the ingestion, read once per request.
 struct WindowsNow {
-    /// Per group, its windows ending after this are kept.
-    kept_after: Vec<Option<i64>>,
+    /// Which windows are still kept.
+    kept: KeptWindows,
     /// Per group, its windows ending at or before this are closed.
     closed_through: Vec<Option<i64>>,
 }
 
-/// Whether group `group`'s window ending `end_ms` is still kept, by
-/// [`Ingestion::kept_after_ms`]: every window is before the group's first.
-fn kept(kept_after: &[Option<i64>], group: usize, end_ms: i64) -> bool {
-    kept_after[group].is_none_or(|after| end_ms > after)
-}
-
 impl WindowsNow {
     fn kept(&self, &(group, end): &(usize, i64)) -> bool {
-        kept(&self.kept_after, group, end)
+        self.kept.keeps(group, end)
     }
 
     fn closed(&self, group: usize, end_ms: i64) -> bool {
@@ -772,7 +768,7 @@ impl Staging {
             ingestion.start_collector_group(group, end_ms);
         }
         let windows = WindowsNow {
-            kept_after: ingestion.kept_after_ms(),
+            kept: ingestion.kept_windows(),
             closed_through: ingestion.refreshed_through(),
         };
         // Committed windows no longer kept take no more states.
@@ -961,10 +957,10 @@ impl Staging {
         if expired.is_empty() {
             return Vec::new();
         }
-        let kept_after = ingestion.kept_after_ms();
+        let kept_windows = ingestion.kept_windows();
         let mut marked = Vec::new();
         for (group, end_ms) in expired {
-            let kept = kept(&kept_after, group, end_ms);
+            let kept = kept_windows.keeps(group, end_ms);
             let keys: Vec<HeldKey> = self
                 .held
                 .range((group, end_ms, 0, 0)..=(group, end_ms, u32::MAX, u64::MAX))
@@ -1203,9 +1199,6 @@ mod tests {
         assert_eq!(charge(collected), charge(computed));
     }
 
-    /// A record of the one series' state sequence of epoch `epoch` in the window
-    /// ending `end_ms` of group `group`: sequence `sequence`, a full when 0,
-    /// else a delta on the record before.
     /// A committed window's state sequences stay sorted by series, each series'
     /// state sequences adjacent, as series and epochs are added and replaced.
     #[test]
@@ -1237,6 +1230,9 @@ mod tests {
         assert_eq!(series_range(&state_sequences, 9), 4..5);
     }
 
+    /// A record of the one series' state sequence of epoch `epoch` in the window
+    /// ending `end_ms` of group `group`: sequence `sequence`, a full when 0,
+    /// else a delta on the record before.
     fn record(group: usize, end_ms: i64, epoch: u64, sequence: u64) -> ArrivedState {
         ArrivedState {
             group,
