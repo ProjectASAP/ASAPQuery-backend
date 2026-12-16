@@ -127,7 +127,7 @@ fn decode(body: &[u8]) -> usize {
         .iter()
         .flat_map(|view| &view.series)
         .map(|series| {
-            std::hint::black_box(series.labels);
+            std::hint::black_box(series.series);
             series.states.len()
         })
         .sum()

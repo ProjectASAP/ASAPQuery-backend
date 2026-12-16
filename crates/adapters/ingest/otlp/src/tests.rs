@@ -82,7 +82,7 @@ fn decode_with(
                         .series
                         .into_iter()
                         .map(|states| CollectorSeriesStates {
-                            labels: series[states.labels].iter().cloned().collect(),
+                            series: series[states.series].iter().cloned().collect(),
                             states: states.states,
                         })
                         .collect(),
@@ -1089,7 +1089,7 @@ fn a_view_metrics_points_are_states_labeled_as_raw_samples() {
                 view_state_key,
                 collector_instance_id: 7,
                 series: vec![CollectorSeriesStates {
-                    labels: raw_labels.into_iter().collect(),
+                    series: raw_labels.into_iter().collect(),
                     states: vec![WindowState {
                         window_start_ms: WINDOW_END_MS as i64 - 5_000,
                         window_end_ms: WINDOW_END_MS as i64,
@@ -1208,7 +1208,7 @@ fn sequence_frames_are_decoded_and_checked() {
     let record = &series.states[0];
     assert_eq!(record.sequence, 3);
     assert_eq!(record.state_bytes, state_bytes);
-    assert!(series.labels.keys().all(|name| !name.starts_with("asap")));
+    assert!(series.series.keys().all(|name| !name.starts_with("asap")));
     let refused = |metric: Metric| match decoded(&encode(&request(vec![metric]))) {
         Err(OtlpError::ViewIdentity { reason, .. }) => reason,
         other => panic!("not refused: {other:?}"),
@@ -1281,7 +1281,7 @@ fn states_whose_values_hold_separators_are_different_series() {
         let mut want: LabelSet = set.iter().cloned().collect();
         want.insert("__name__".into(), "data".into());
         want.insert("job".into(), "api-gateway".into());
-        assert_eq!(series.labels, want);
+        assert_eq!(series.series, want);
         assert_eq!(series.states[0].state_bytes, [i as u8]);
     }
 }
@@ -1416,11 +1416,12 @@ fn labels_follow_the_shared_otlp_to_prometheus_table() {
     }
 }
 
-/// A series' states in several views of one request are interned once:
-/// the views' series share one handle, labeled as a raw sample of the same
-/// attributes is (the state's bytes are not part of its key).
+/// A series' states in several views are interned once: the views' series
+/// share one handle, labeled as a raw sample of the same attributes is
+/// (the state's bytes are not part of its key), and the decoder keeps it
+/// for the collector's next request.
 #[test]
-fn a_series_in_several_views_is_interned_once_per_request() {
+fn a_series_in_several_views_is_interned_once() {
     let other_key = VIEW_KEY.replace("0.05", "0.01");
     let a = vec![text("region", "a")];
     let body = encode(&request(vec![
@@ -1445,9 +1446,16 @@ fn a_series_in_several_views_is_interned_once_per_request() {
         .view_states
         .views
         .iter()
-        .flat_map(|view| view.series.iter().map(|series| series.labels))
+        .flat_map(|view| view.series.iter().map(|series| series.series))
         .collect();
     assert_eq!(handles, [0, 0]);
+    assert_eq!(decoder.builder.series.len(), 1);
+    // The collector's next request: the decoder still has the series, so
+    // it is not translated or interned again.
+    let again = decoder
+        .decode(&body, None, &LabelOptions::default(), &LIMITS)
+        .unwrap();
+    assert_eq!(again.view_states.views[0].series[0].series, 0);
     assert_eq!(decoder.builder.series.len(), 1);
     assert_eq!(
         decoder.builder.series[0],
