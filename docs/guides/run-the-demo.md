@@ -35,6 +35,75 @@ the guide does not cover it.
 Planning is offline: the demo reports the planning time and memory once,
 apart from the cost of the systems.
 
+## Architecture
+
+The figure below shows every process `eval/demo/run_live_demo.sh start`
+runs, on one machine, and how data flows between them.
+
+```mermaid
+flowchart LR
+  subgraph offline["Offline, once"]
+    wl["workload manifest<br/>eval/workloads/demo48"] --> planner["ASAPPlanner<br/>(prepare.py)"]
+    planner --> plan["plan.json"]
+  end
+
+  subgraph feed["Feeders (AUX_CPUS)"]
+    fa["paced_feeder × FEEDER_SHARDS"]
+    fv["paced_feeder × FEEDER_SHARDS"]
+    ft["paced_feeder × FEEDER_SHARDS"]
+    fr["paced_feeder"]
+  end
+
+  subgraph systems["Systems under test (one cgroup each with LIMITS=1)"]
+    asap["ASAP data plane<br/>data_plane --no-forward"]
+    vm["VictoriaMetrics<br/>data on disk"]
+    vmt["VictoriaMetrics (memory disk)<br/>data on tmpfs, VM_TMPFS=1"]
+  end
+
+  ref["reference VictoriaMetrics<br/>no query load"]
+  prom["Prometheus 3.5<br/>exact, EXACT=1"]
+
+  plan -- "installed at start" --> asap
+  fa -- "Remote Write" --> asap
+  fv -- "Remote Write" --> vm
+  ft -- "Remote Write" --> vmt
+  fr -- "Remote Write" --> ref
+
+  load["query_load.py<br/>simulated users"] -- "PromQL" --> asap & vm & vmt
+  acc["accuracy.py"] -- "same queries" --> asap & vm & vmt & ref
+
+  subgraph mon["Monitoring"]
+    proxy["proxy.py<br/>one per system, logs requests"]
+    mp["Prometheus :19090"]
+    exp["ingest / limits / node /<br/>process exporters"]
+    graf["Grafana :13000<br/>dashboard asap-demo"]
+  end
+
+  graf --> proxy --> asap & vm & vmt
+  acc -- "error per query (textfile)" --> exp
+  mp -- "scrape" --> exp & load & asap & vm & vmt
+  graf -- "cost, latency, error panels" --> mp
+```
+
+Every feeder of every system uses the same seed and start time, so all
+systems receive identical samples. The reference VictoriaMetrics gets its
+own feeder and no query load; its answers are the truth for the accuracy
+panels.
+
+Inside the ASAP data plane, four stages, each with its own thread pool,
+turn the stream into the views the plan asks for. Queries read only those
+views, never the raw samples:
+
+```mermaid
+flowchart LR
+  rw["Remote Write"] --> ingest["1 Ingest<br/>shards by series hash,<br/>watermark"]
+  ingest -- "window closes" --> pre["2 Precompute<br/>per refresh group:<br/>sketches, exact aggregates;<br/>wider windows merged from narrower"]
+  pre --> store["3 View store<br/>new windows in memory,<br/>older ones in files read by mmap"]
+  store --> q["4 Queries<br/>plan's query-time part,<br/>result cache"]
+  q --> api["HTTP query API"]
+  plan["plan.json"] -. "install: ingestion-time views<br/>and query-time roots" .-> pre & q
+```
+
 ## 1. Prerequisites
 
 | Need | Version or size |
