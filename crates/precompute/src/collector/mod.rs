@@ -181,8 +181,6 @@ pub mod outcome {
 /// One installed collector view.
 struct CollectorView {
     group: usize,
-    /// Its view state key and selection: what its states name it by.
-    match_key: ViewMatchKey,
     /// The metric its `Scan` reads: its rows' `__name__`.
     source_metric: String,
     width_ms: i64,
@@ -198,10 +196,10 @@ struct CollectorView {
 }
 
 /// The most windows of an installed view one state sent under an old key
-/// marks lacking: a state's window is at most this many of the view's
+/// marks incomplete: a state's window is at most this many of the view's
 /// (a key change that narrowed the window that much), and a longer one,
 /// which no collector sends, marks none.
-const MAX_LACKING_WINDOWS_PER_STATE: i64 = 1024;
+const MAX_INCOMPLETE_WINDOWS_PER_STATE: i64 = 1024;
 
 /// How a collector view's state bytes are read into its kernel.
 enum StateDecoder {
@@ -240,6 +238,18 @@ impl StateDecoder {
     }
 }
 
+/// What [`CollectorViews::check`] makes of one request's states.
+pub(crate) struct CheckedStates {
+    /// The states that pass every check, decoded.
+    pub(crate) arrived: Vec<ArrivedState>,
+    /// The windows of installed views that the request's rejected states
+    /// leave without a series ([`CollectorViews::incomplete_windows`]): they
+    /// are marked incomplete.
+    pub(crate) incomplete_windows: BTreeSet<ClosedWindow>,
+    /// The rejected states, by reason.
+    pub(crate) report: CollectorStateIngestReport,
+}
+
 /// The installed plan's collector views: what checks a state and turns
 /// staged states into a window's rows.
 pub(crate) struct CollectorViews {
@@ -275,6 +285,7 @@ impl CollectorViews {
         let index = DagIndex::new(dag);
         let groups = precompute.views();
         let mut installed = HashMap::new();
+        let mut match_keys = Vec::new();
         for group in (0..groups.len()).filter(|&group| ingestion.is_collector_group(group)) {
             let [(view, schema)] = groups[group].as_slice() else {
                 unreachable!("a collector view's group holds that view alone")
@@ -356,11 +367,11 @@ impl CollectorViews {
                     "its rows are not a series identity and a state".into(),
                 ));
             };
+            match_keys.push((ViewMatchKey::of_view(view), id));
             installed.insert(
                 id,
                 CollectorView {
                     group,
-                    match_key: ViewMatchKey::of_view(view),
                     source_metric,
                     width_ms,
                     decoder,
@@ -371,12 +382,7 @@ impl CollectorViews {
             );
         }
         Ok(Self {
-            view_of_match_key: distinct_match_keys(
-                installed
-                    .iter()
-                    .map(|(&id, view)| (view.match_key.clone(), id))
-                    .collect(),
-            )?,
+            view_of_match_key: distinct_match_keys(match_keys)?,
             view_of_group: installed
                 .iter()
                 .map(|(&id, view)| (view.group, id))
@@ -387,24 +393,18 @@ impl CollectorViews {
         })
     }
 
-    /// The states of `batch` that pass every check, decoded, at wall-clock
-    /// time `now_ms`; the windows of installed views that states sent under
-    /// a view's old key leave without a series ([`Self::lacking_windows`]);
-    /// and the report of those rejected (counted in `metrics`, each view
-    /// and reason logged at most once a minute).
+    /// What `batch` holds at wall-clock time `now_ms` ([`CheckedStates`]);
+    /// each rejection is counted in `metrics`, and each view and reason is
+    /// logged at most once a minute.
     pub fn check(
         &self,
         batch: ViewStateBatch<&'static Series>,
         now_ms: i64,
         metrics: &Metrics,
-    ) -> (
-        Vec<ArrivedState>,
-        BTreeSet<ClosedWindow>,
-        CollectorStateIngestReport,
-    ) {
+    ) -> CheckedStates {
         let mut report = CollectorStateIngestReport::default();
         let mut arrived = Vec::new();
-        let mut lacking = BTreeSet::new();
+        let mut incomplete_windows = BTreeSet::new();
         // The installed views each collector instance feeds in this batch.
         let fed: BTreeSet<(u64, PhysicalASAPNodeId)> = batch
             .views
@@ -441,7 +441,7 @@ impl CollectorViews {
                         states.plan_id
                     )
                 });
-                lacking.extend(self.lacking_windows(&states, &fed, now_ms));
+                incomplete_windows.extend(self.incomplete_windows(&states, &fed, now_ms));
                 continue;
             };
             let view = &self.views[&node_id];
@@ -489,7 +489,11 @@ impl CollectorViews {
                 }
             }
         }
-        (arrived, lacking, report)
+        CheckedStates {
+            arrived,
+            incomplete_windows,
+            report,
+        }
     }
 
     /// The installed view of states naming `match_key`, if any.
@@ -509,14 +513,14 @@ impl CollectorViews {
     /// (one that does has reloaded, and the states are of a view the
     /// reinstall removed); its windows overlapping each state's window up
     /// to now count.
-    fn lacking_windows(
+    fn incomplete_windows(
         &self,
         states: &CollectorViewStates<&'static Series>,
         fed: &BTreeSet<(u64, PhysicalASAPNodeId)>,
         now_ms: i64,
     ) -> Vec<ClosedWindow> {
         let newest_ms = now_ms.saturating_add(self.max_future_ms).min(MAX_TIME_MS);
-        let mut lacking = Vec::new();
+        let mut incomplete = Vec::new();
         for &(ref key, id) in &self.view_of_match_key {
             if key.selection != states.match_key.selection
                 || fed.contains(&(states.collector_instance_id, id))
@@ -537,14 +541,14 @@ impl CollectorViews {
                     start < end
                         && start >= -MAX_TIME_MS
                         && end <= newest_ms
-                        && (end - start) / view.width_ms < MAX_LACKING_WINDOWS_PER_STATE
+                        && (end - start) / view.width_ms < MAX_INCOMPLETE_WINDOWS_PER_STATE
                 })
                 .collect();
             for (start, end) in windows {
                 // The view's windows `(e − width, e]` overlapping `(start, end]`.
                 let mut window_end = (start.div_euclid(view.width_ms) + 1) * view.width_ms;
                 while window_end - view.width_ms < end && window_end <= newest_ms {
-                    lacking.push(ClosedWindow {
+                    incomplete.push(ClosedWindow {
                         group: view.group,
                         end_ms: window_end,
                     });
@@ -552,7 +556,7 @@ impl CollectorViews {
                 }
             }
         }
-        lacking
+        incomplete
     }
 
     fn log_rejection(
