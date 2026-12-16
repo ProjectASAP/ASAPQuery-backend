@@ -1121,9 +1121,9 @@ pub fn collector_sub_dag(
 CLI:
 `control_plane --plan <plan.json> --collector-capabilities
 <capabilities.json> --emit-collector-views <collector-views.json>`; the data plane takes
-`--collector-views <collector-views.json>` and saves it in `--view-dir`,
-where a restart with another plan finds the previous plan's file
-(decision 14).
+`--collector-views <collector-views.json>` and, once started, saves it in
+`--view-dir`, where a restart with other collector views finds the
+previous file (decision 14).
 
 ## Worked example: q01
 
@@ -1320,25 +1320,27 @@ reach the backend: 50 samples per series per window become one state.
     collector restarts. Until then its states carry the old `plan_id` and
     node ids; the data plane matches by match key, so views the new plan
     kept go on taking them and only states of dropped or changed views are
-    rejected (`unknown_view`). The data plane saves the collector-views
-    file it runs with as `collector-views.json` in `--view-dir`. When it
-    starts with another plan (another `plan_id`), the saved file becomes
-    `previous-collector-views.json`, whose match keys are the old plan's;
-    a restart with the same plan keeps that file. A rejected state under
-    an old key that no installed view has marks incomplete (§8) the windows it overlaps of the views new
-    in this plan with its selection and source metric, so they are not
-    answered from the other instances' states alone. A view kept from the
-    old plan (its key in both files) takes no old key, so the states of a
-    view the reinstall removed mark nothing. Known limits: a key change
-    that also changes the selection (`job="a"` widened to `job=~"a|b"`)
-    marks nothing. Only one previous plan is kept: after plan A, then B,
-    then C before the collectors reload, the old keys are B's, and states
-    of a collector still on A are only rejected. With
-    `--no-view-persistence` no file is saved and no state marks anything;
-    on the first start over an empty view directory there are no old keys.
-    A wrong previous file (one the collectors never ran) can only mark
-    windows wrongly, which refuses their queries rather than answering them
-    low. A live reload is later work.
+    rejected (`unknown_view`). Once the data plane has started with a
+    collector-views file, it saves the file as `collector-views.json` in
+    `--view-dir`; a start that fails changes nothing there. When the saved
+    file's match keys differ from those of the file it starts with (another
+    plan, or new collector views of one plan), the saved file becomes
+    `previous-collector-views.json`, and its match keys are the old ones; a
+    restart with the same views keeps that file. A rejected state under an
+    old key that no installed view has marks incomplete (§8) the windows it
+    overlaps of the views new in this plan with its selection and source
+    metric, so they are not answered from the other instances' states
+    alone. A view kept from the old plan (its key in both files) takes no
+    old key, so the states of a view the reinstall removed mark nothing.
+    Known limits, where windows such states were for answer low from the
+    other instances' states: a key change that also changes the selection
+    (`job="a"` widened to `job=~"a|b"`) marks nothing; only one previous
+    file is kept, so after views A, then B, then C before the collectors
+    reload, the old keys are B's and states of a collector still on A are
+    only rejected; with `--no-view-persistence`, or after the view
+    directory is deleted, there are no old keys. A previous file with keys
+    the collectors never ran marks windows that lack nothing: their queries
+    are refused though an answer was possible. A live reload is later work.
 15. **Accept the collector build's dependency weight.** `asap-types` adds
     `serde_json` and `thiserror` 2 and, with one sketchlib pin, no second
     sketchlib. The executor was measured separately (§7).
