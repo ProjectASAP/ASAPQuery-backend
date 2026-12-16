@@ -203,6 +203,7 @@ pub mod outcome {
     pub const EMPTY: &str = "empty";
 }
 
+/// One installed collector view.
 struct CollectorView {
     group: usize,
     view_state_key: ViewStateKey,
