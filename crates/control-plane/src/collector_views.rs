@@ -664,11 +664,14 @@ fn within_exact(
     node: &PhysicalASAPDAGNode,
     capabilities: &CollectorCapabilities,
 ) -> Result<(), String> {
-    let sample_value = SummaryUpdate {
-        item: None,
-        weight: SummaryInputExpr::Column(ColumnRef::SampleValue),
-    };
-    if *input != sample_value {
+    let reads_sample_value = matches!(
+        input,
+        SummaryUpdate {
+            item: None,
+            weight: SummaryInputExpr::Column(ColumnRef::SampleValue),
+        }
+    );
+    if !reads_sample_value {
         return Err(format!("input {input:?} of {summary_type:?}"));
     }
     let candidate = CandidateDescription {
