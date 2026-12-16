@@ -26,9 +26,9 @@ impl ViewStateBatch {
 /// metric's metadata carries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollectorViewStates {
-    /// `PhysicalASAPDAG::plan_id()` of the plan the collector loaded, and
-    /// the view's node in it: for logs only, as they change with the plan.
+    /// `PhysicalASAPDAG::plan_id()` of the plan the collector loaded; for logs only.
     pub plan_id: String,
+    /// The view's node in that plan; for logs only (node ids change with the plan).
     pub node_id: PhysicalASAPNodeId,
     /// The view's `MaterializedView::view_state_key()`, as the collector
     /// read it from its copy of the plan: what finds the installed view.
