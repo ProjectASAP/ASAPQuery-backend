@@ -64,7 +64,7 @@ pub(crate) use staging::{ArrivedState, StagedState, Staging};
 
 /// Which views of the installed plan a collector builds, and how long after
 /// a window's end, with no state arriving, it closes on the clock.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CollectorViewOptions {
     /// The plan the views were cut from (`PhysicalASAPDAG::plan_id()`):
     /// installing another plan is refused. `None`: not checked.
@@ -77,6 +77,10 @@ pub struct CollectorViewOptions {
     /// came before its base is held this long before its window is marked
     /// incomplete.
     pub close_wait_ms: u64,
+    /// The match keys of the collector views of the plan installed before
+    /// this one: a collector instance that has not reloaded the plan still
+    /// sends states under them. Empty: none known.
+    pub previous_plan_match_keys: Vec<ViewMatchKey>,
 }
 
 /// The default collector's window close delay.
@@ -94,6 +98,7 @@ impl Default for CollectorViewOptions {
             plan_id: None,
             views: BTreeSet::new(),
             close_wait_ms: DEFAULT_WINDOW_CLOSE_DELAY_MS + CLOCK_SKEW_ALLOWANCE_MS,
+            previous_plan_match_keys: Vec::new(),
         }
     }
 }
@@ -110,6 +115,7 @@ impl From<&CollectorViewsFile> for CollectorViewOptions {
             close_wait_ms: file
                 .window_close_delay_ms
                 .saturating_add(CLOCK_SKEW_ALLOWANCE_MS),
+            previous_plan_match_keys: Vec::new(),
         }
     }
 }

@@ -25,7 +25,7 @@ use crate::installer::PlanInstaller;
 use crate::metrics_endpoint::Gauges;
 
 /// How the engine ingests samples and runs queries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EngineOptions {
     /// Lateness, future bound and first-window checks of ingestion.
     pub ingestion: IngestionOptions,

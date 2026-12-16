@@ -119,6 +119,58 @@ pub fn body(plan: &InstallablePlan, node: usize, width_ms: i64, states: &[State]
     prost::Message::encode_to_vec(&request)
 }
 
+/// The match key of view `node` of `plan`: what its states name it by.
+pub fn match_key(plan: &InstallablePlan, node: usize) -> ViewMatchKey {
+    let view = plan
+        .materialized_views()
+        .unwrap()
+        .into_iter()
+        .find(|view| view.node_id == node)
+        .unwrap();
+    ViewMatchKey::of_view(&view)
+}
+
+/// `body` with its states sent under `key`: a view's states as a collector
+/// instance on another plan sends them.
+pub fn under_key(body: Vec<u8>, key: &ViewMatchKey) -> Vec<u8> {
+    let (key, selection) = key.to_metadata_texts().unwrap();
+    let mut request: ExportMetricsServiceRequest = prost::Message::decode(&body[..]).unwrap();
+    for metric in &mut request.resource_metrics[0].scope_metrics[0].metrics {
+        for entry in &mut metric.metadata {
+            match entry.key.as_str() {
+                "asap.view_state_key" => *entry = text("asap.view_state_key", &key),
+                "asap.view_selection" => *entry = text("asap.view_selection", &selection),
+                _ => {}
+            }
+        }
+    }
+    prost::Message::encode_to_vec(&request)
+}
+
+/// One OTLP body with the metrics of `bodies`, in order: one request of a
+/// collector that emits several views at once.
+pub fn joined(bodies: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut metrics: Vec<Metric> = Vec::new();
+    for body in bodies {
+        let request: ExportMetricsServiceRequest = prost::Message::decode(&body[..]).unwrap();
+        for resource in request.resource_metrics {
+            for scope in resource.scope_metrics {
+                metrics.extend(scope.metrics);
+            }
+        }
+    }
+    let request = ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            scope_metrics: vec![ScopeMetrics {
+                metrics,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    prost::Message::encode_to_vec(&request)
+}
+
 /// Posts an OTLP body; returns the reply's rejected points.
 pub async fn post(app: &Router, body: Vec<u8>) -> i64 {
     let response = app
