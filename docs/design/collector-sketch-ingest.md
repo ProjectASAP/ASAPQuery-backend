@@ -1318,7 +1318,11 @@ reach the backend: 50 samples per series per window become one state.
     collector restarts. Until then its states carry the old `plan_id` and
     node ids; the data plane matches by match key, so views the new plan
     kept go on taking them and only states of dropped or changed views are
-    rejected (`unknown_view`). A live reload is later work.
+    rejected (`unknown_view`). A rejected state of a view whose key changed
+    (same selection and source metric, from an instance that feeds the
+    installed view nothing in that request) marks the installed view's
+    windows it overlaps incomplete (§8), so they are not answered from the
+    other instances' states alone. A live reload is later work.
 15. **Accept the collector build's dependency weight.** `asap-types` adds
     `serde_json` and `thiserror` 2 and, with one sketchlib pin, no second
     sketchlib. The executor was measured separately (§7).
