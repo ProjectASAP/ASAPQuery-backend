@@ -1154,8 +1154,8 @@ fn a_bad_view_identity_refuses_the_request() {
 
 /// A state point's sequence frame: a delta carries its sequence and base,
 /// the state's bytes are those behind the frame, and the frame is no label.
-/// A bare ASAPv1 state (a collector from before the frame), another frame
-/// version and a frame that disagrees with itself refuse the request.
+/// A bare ASAPv1 state, which has no sequence frame, another frame version
+/// and a frame that disagrees with itself refuse the request.
 #[test]
 fn sequence_frames_are_decoded_and_checked() {
     let with_envelope = |envelope: Vec<u8>| {
