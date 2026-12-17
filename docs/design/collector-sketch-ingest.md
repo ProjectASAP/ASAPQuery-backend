@@ -877,31 +877,39 @@ repeated full twice. A state of a window past retention is dropped
 | delta, base `n − 1` | last applied = `n − 1` | applied: merged into the window |
 | delta | none (its full has not come: a new instance id, or a backend restart) | **held** for its base |
 | delta | last applied < `n − 1` (its base has not come) | **held** for its base |
-| held delta | its base not applied within the base wait | **incomplete** until its base applies within retention |
+| held delta, closed window | its base not applied | window **incomplete** until its held records apply within retention |
 
 A delta is never merged onto a plausible base of another instance id or sequence.
 
-**Base wait.** A collector may export concurrently (several requests
+**Held records.** A collector may export concurrently (several requests
 in flight, and retries), so a state sequence's records can arrive out of order. A
 delta whose base has not been applied is held, per state sequence and sequence,
 and is applied as soon as its base is, followed by the records held after
-it. A repeat of a held record is a duplicate. Only when one has been held
-for the collector's declared `window_close_delay_ms` (copied into the
-collector-views file, decision 29) plus the same 2 s clock-skew allowance as
-the idle close, on the data plane's monotonic clock, with its base still
-missing does its window become incomplete. The held records stay until
-their window leaves retention: a base that comes later (a collector
-retrying it past the wait) is applied with the records held after it, and
-once no record of the window is held, the window is **repaired**: its
-mark, and the marks of the windows built from it, are taken back after its
-late states merge, so it answers as if the base had come on time. A window
-still open when its last held record applies keeps its mark. The buffer
-holds a window's records for at most its retention. While a record is
-held, a query of its window answers from the records applied so far, as it
-does for an open window. Held records live in memory only: after a backend
-restart their state sequences' bases are unknown, so the deltas that come next
-are held and, with no full to apply, make their windows incomplete after
-the wait.
+it. A repeat of a held record is a duplicate. While a window is open, a
+query of it answers from the records applied so far, as for any open
+window. A closed window with a held record answers without that record,
+so it is marked **incomplete**: when the window closes with a record held,
+or when a record is held for a window already closed. The held records
+stay until their window leaves retention (then they are dropped,
+`dropped_late`). A base that comes later (a collector retrying it) is
+applied with the records held after it, and once no record of the window
+is held, the window is **repaired**: its mark is taken back after its
+late states merge, and so are the marks of the windows built from it,
+each once its change is stored. A window built from it that was not
+stored (it closed while the window it reads was marked, so its run
+failed) is computed whole from the views as they now stand when its runs
+read views alone; otherwise it stays not stored, and a query reading it
+is refused as for any window not stored. So a repaired window answers as
+if each base had come in order.
+
+One collector instance holds at most 20,000 records (about 3 KB each: a
+2.1 KB DDSketch state and its place in the held map, so about 60 MB; one
+request of 10,000 series' deltas whose fulls are all late holds 10,000). A
+record past the cap is dropped, as one whose base never comes, and its
+window is marked incomplete for good. Held records live in memory only;
+the marks are written to the view files, so a window closed with a held
+record is read back incomplete after a restart, and the deltas that come
+after a restart are held until their windows leave retention.
 
 **Incomplete windows.** A `(view, series, window)` whose state sequence broke
 makes the view's window **incomplete**: the backend marks it, and the
@@ -913,12 +921,15 @@ forwards the query to the fallback store and no plausible result is
 returned from the plan. Cached results that read the window become stale.
 A mark for a lost or rejected state stays until the window leaves the
 view's retention; later records of the window are no longer applied, since
-none can clear it. A mark for a missing base stays until the base applies
-(repaired, above); the store counts each window's marks, so a repair takes
-back only its own mark. The view files keep no repair: a restarted backend
-reads a repaired window back incomplete. Each record
-that breaks a state sequence, or comes for an incomplete window, is counted
-(`incomplete`); a record held is counted `held` when it is held.
+none can clear it. A mark for a held record stays until the window's held
+records apply (repaired, above). The store counts each window's marks, and
+a repair takes back as many as the marks for held records it repairs: two
+repairs of one window that merge in one late merge take back two. The view
+files keep no repair: a restarted backend reads a repaired window back
+incomplete, refused rather than answered low. Each record dropped for a
+broken state sequence (held past the cap, held for a window marked for
+good, or coming for one) is counted `incomplete`; a record held is
+counted `held` when it is held.
 
 **Resynchronization.** The reference protocol resynchronizes a broken
 state sequence with a full checkpoint. Collector views have no channel from the
@@ -938,8 +949,8 @@ collector sends a full checkpoint at these points, and no other:
 
 **Delivery.** v1 delivery is at-least-once: the collector's OTLP exporter
 retries a request that failed (a timeout, a 5xx or 429 reply) and the
-backend drops the repeats by `(instance id, sequence)`; the base wait holds
-a retried request's successors until it arrives. The backend never asks
+backend drops the repeats by `(instance id, sequence)`; the held records
+hold a retried request's successors until it arrives. The backend never asks
 the collector for a full state: there is no resync request (decision 32).
 
 A broken state sequence is not repaired: the samples of the lost record are not
@@ -952,7 +963,7 @@ state for the view's retention; it is future work.
 **Composition with the other paths.** A full of a window the idle clock
 closed empty (§6, No states) is a new state sequence and merges in through the
 late merge path; a delta for it with no full is held, and its window is
-incomplete from the end of the base wait until a full comes. A
+incomplete until a full comes. A
 window stored behind the newest (§6, Order) keeps its state sequences like any
 other. States past retention are dropped (`dropped_late`) before any
 state sequence rule.
@@ -1041,8 +1052,7 @@ The sequence frame is the contract's `frame_sequence(sequence,
 state_bytes)` and `unframe_sequence(bytes) -> Result<(sequence,
 state_bytes), String>`.
 `CollectorViewOptions` gains `close_wait_ms`, the file's
-`window_close_delay_ms` plus the 2 s skew allowance (the idle close and the
-base wait), and `backend_reads_raw`, the file's metrics marked `true`.
+`window_close_delay_ms` plus the 2 s skew allowance (the idle close), and `backend_reads_raw`, the file's metrics marked `true`.
 
 ### `crates/precompute` (`precompute::collector`)
 
@@ -1408,8 +1418,8 @@ reach the backend: 50 samples per series per window become one state.
     base (the sequence frame in `asap.state`, decision 34). A delta is the
     state of the samples since its base, merged by the view's kernel. The
     backend applies a delta only on its exact base, holding one that comes
-    early (decision 31); a base still missing after the base wait marks the
-    window incomplete and queries reading it are forwarded. A full at every
+    early (decision 31); a closed window with a held record is marked
+    incomplete until it applies, and queries reading it are forwarded. A full at every
     window and every collector restart resynchronizes; open windows are
     emitted every `open_window_emit_interval_ms` when set (off by default).
 29. **The backend closes idle collector windows after the collector's
@@ -1420,12 +1430,14 @@ reach the backend: 50 samples per series per window become one state.
     from a window it knows is incomplete. `FORMAT_VERSION` goes from 5 to 6;
     version 6 reads version 5 segments, and a version 5 data plane sets
     version 6 segments aside.
-31. **A receiver base wait.** A delta before its base is held, and its
-    window is marked incomplete only after `window_close_delay_ms` plus the
-    2 s skew allowance, the collector's own bound on its records' spread.
-    Concurrent exports deliver records out of order, and treating each early
-    record as a gap would make windows incomplete that every record reaches.
-    Held records live in memory only; a restart drops them.
+31. **Held records mark a closed window until they apply.** A delta before
+    its base is held until its window leaves retention, at most 20,000 per
+    collector instance. A closed window with a held record is marked
+    incomplete, since it would answer without the record, and the mark is
+    taken back once every held record of the window applies. Concurrent
+    exports deliver records out of order; the mark refuses the window for
+    that short time instead of answering low. Held records live in memory
+    only; the marks survive a restart.
 32. **v1 delivery is at-least-once, with no resync request.** The exporter
     retries, and the backend drops repeats by `(instance id, sequence)`. A
     resync would need a backend-to-collector channel and every window's

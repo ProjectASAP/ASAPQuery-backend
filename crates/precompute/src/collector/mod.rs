@@ -20,17 +20,18 @@
 //!    into it later: [`crate::ingestion::Precompute::merge_late`]). A
 //!    record already applied is a duplicate. A delta that comes before its
 //!    base (a collector exporting concurrently, or retrying) is held,
-//!    waiting for its base, and applied when its base is. Once one has waited the
-//!    collector's declared close delay plus the skew allowance with its
-//!    base still missing
-//!    ([`Staging::expire_held`]), its window is marked incomplete
-//!    ([`crate::ingestion::Precompute::mark_incomplete`], kept in the view
-//!    files across a restart), so no query answers from it. The records
-//!    stay held while the window is kept: once each has applied, the mark
-//!    is taken back after the window's late states merge. A state of an
-//!    installed view rejected for its name or bytes, or one that does not
-//!    merge, marks its window incomplete for good, and its later records
-//!    are dropped. A state of a window past retention is dropped as late.
+//!    waiting for its base while its window is kept, and applied when its
+//!    base is. A closed window with a held record (held after the window
+//!    closed, or when it closes: [`Staging::mark_held_at_close`]) is marked
+//!    incomplete ([`crate::ingestion::Precompute::mark_incomplete`], kept
+//!    in the view files across a restart), so no query answers from it;
+//!    once its held records have all applied, the mark is taken back after
+//!    the window's late states merge. One instance holds at most a fixed
+//!    number of records; one past that is dropped, and its window marked
+//!    incomplete for good. So is the window of a state of an installed
+//!    view rejected for its name or bytes, or one that does not merge; its
+//!    later records are dropped. A state of a window past retention is
+//!    dropped as late.
 //! 3. The windows a request staged close when the request ends
 //!    ([`crate::ingestion`]): their staged states become the window's rows
 //!    ([`CollectorViews::rows`]), committed by the precompute committer as
@@ -76,9 +77,7 @@ pub struct CollectorViewOptions {
     /// The collector's declared window close delay plus the clock-skew
     /// allowance, on the monotonic clock. While no state arrives, a window
     /// closes once its end plus this has passed, counted from the newest
-    /// state's window (states of it coming later merge in); a record that
-    /// came before its base is held this long before its window is marked
-    /// incomplete (until the base comes).
+    /// state's window (states of it coming later merge in).
     pub close_wait_ms: u64,
     /// The match keys of the collector views of the plan installed before
     /// this one: a collector instance that has not reloaded the plan still
@@ -109,8 +108,7 @@ impl Default for CollectorViewOptions {
 impl From<&CollectorViewsFile> for CollectorViewOptions {
     /// The collector views a collector-views file lists, of its plan;
     /// windows close on the clock after the collector's declared close
-    /// delay plus the skew allowance, and a record is held for its base
-    /// as long.
+    /// delay plus the skew allowance.
     fn from(file: &CollectorViewsFile) -> Self {
         Self {
             plan_id: Some(file.plan_id.clone()),
@@ -174,10 +172,10 @@ pub mod outcome {
     pub const MERGED_LATE: &str = "merged_late";
     /// Its window was past its view's retention when it arrived.
     pub const DROPPED_LATE: &str = "dropped_late";
-    /// Held for its base (counted again when applied or not).
+    /// Held for its base (counted again when applied or dropped).
     pub const HELD: &str = "held";
-    /// Not applied: its base never came within the base wait, or its
-    /// window is incomplete.
+    /// Dropped for a broken state sequence: held past its instance's cap,
+    /// held for a window marked incomplete for good, or of such a window.
     pub const INCOMPLETE: &str = "incomplete";
     /// Staged for a window skipped as past the view's retention.
     pub const EXPIRED: &str = "expired";
@@ -828,7 +826,7 @@ pub(crate) mod tests {
     }
 
     /// A collector-views file's declared close delay, plus the skew
-    /// allowance, is the idle close and the base wait.
+    /// allowance, is the idle close.
     #[test]
     fn the_idle_close_is_the_files_close_delay_plus_skew() {
         let plan = one_query_plan("sum_over_time(data[1m])", false);
