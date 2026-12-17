@@ -1299,4 +1299,33 @@ mod tests {
         assert_eq!(outcome.report.rejected.get(reject::MERGE), Some(&1));
         assert_eq!(outcome.incomplete, [ClosedWindow { group: 0, end_ms }]);
     }
+
+    /// One collector instance holds at most 20,000 records: the one past
+    /// that is dropped, as one whose base never comes, and its window is
+    /// to mark incomplete for good.
+    #[test]
+    fn records_held_past_an_instances_cap_mark_their_window_for_good() {
+        let cap = 20_000;
+        let (mut ingestion, width) = ingestion();
+        let mut staging = Staging::default();
+        let end_ms = 100 * width;
+        let window = ClosedWindow { group: 0, end_ms };
+        stage(
+            &mut staging,
+            vec![record(0, end_ms, 1, 0)],
+            &mut ingestion,
+            at(0),
+        );
+        for window in ingestion.close() {
+            staging.take(window);
+        }
+        // Sequence 1 never comes: each later one is held.
+        let ahead: Vec<ArrivedState> = (2..=cap + 2)
+            .map(|sequence| record(0, end_ms, 1, sequence))
+            .collect();
+        let (outcome, counted) = stage(&mut staging, ahead, &mut ingestion, at(100));
+        assert_eq!(counted.held, cap);
+        assert_eq!(counted.incomplete, 1);
+        assert_eq!(outcome.incomplete, [window]);
+    }
 }
