@@ -25,9 +25,12 @@
 //!    base still missing
 //!    ([`Staging::expire_held`]), its window is marked incomplete
 //!    ([`crate::ingestion::Precompute::mark_incomplete`], kept in the view
-//!    files across a restart), so no query answers from it, and its later
-//!    records are dropped. A state of a window past retention is dropped
-//!    as late.
+//!    files across a restart), so no query answers from it. The records
+//!    stay held while the window is kept: once each has applied, the mark
+//!    is taken back after the window's late states merge. A state of an
+//!    installed view rejected for its name or bytes, or one that does not
+//!    merge, marks its window incomplete for good, and its later records
+//!    are dropped. A state of a window past retention is dropped as late.
 //! 3. The windows a request staged close when the request ends
 //!    ([`crate::ingestion`]): their staged states become the window's rows
 //!    ([`CollectorViews::rows`]), committed by the precompute committer as
@@ -75,7 +78,7 @@ pub struct CollectorViewOptions {
     /// closes once its end plus this has passed, counted from the newest
     /// state's window (states of it coming later merge in); a record that
     /// came before its base is held this long before its window is marked
-    /// incomplete.
+    /// incomplete (until the base comes).
     pub close_wait_ms: u64,
     /// The match keys of the collector views of the plan installed before
     /// this one: a collector instance that has not reloaded the plan still
@@ -249,8 +252,10 @@ pub(crate) struct CheckedStates {
     /// The states that pass every check, decoded.
     pub(crate) arrived: Vec<ArrivedState>,
     /// The windows of installed views that the request's rejected states
-    /// leave without a series ([`CollectorViews::incomplete_windows`]): they
-    /// are marked incomplete.
+    /// leave without a series: those sent under an old key
+    /// ([`CollectorViews::incomplete_windows`]), and those of states of an
+    /// installed view rejected for their name or bytes. They are marked
+    /// incomplete.
     pub(crate) incomplete_windows: BTreeSet<ClosedWindow>,
     /// The rejected states, by reason.
     pub(crate) report: CollectorStateIngestReport,
@@ -470,21 +475,38 @@ impl CollectorViews {
                 continue;
             };
             let view = &self.views[&node_id];
+            // Whether `record` is of one of the view's windows up to now.
+            let of_a_window = |record: &common::WindowState| {
+                let end_ms = record.window_end_ms;
+                end_ms.rem_euclid(view.width_ms) == 0
+                    && record.window_start_ms == end_ms - view.width_ms
+                    && end_ms <= now_ms.saturating_add(self.max_future_ms).min(MAX_TIME_MS)
+                    && end_ms >= -MAX_TIME_MS
+            };
+            // A state rejected past the window check leaves its window
+            // without its series: the window is incomplete.
+            let window_of = |record: &common::WindowState| ClosedWindow {
+                group: view.group,
+                end_ms: record.window_end_ms,
+            };
             for series in states.series {
                 if series.series.labels().get("__name__") != Some(&view.source_metric) {
                     reject(reject::NAME, series.states.len() as u64, &|| {
                         format!("a series' __name__ is not {}", view.source_metric)
                     });
+                    incomplete_windows.extend(
+                        series
+                            .states
+                            .iter()
+                            .filter(|record| of_a_window(record))
+                            .map(window_of),
+                    );
                     continue;
                 }
                 let interned = series.series;
                 for record in series.states {
                     let end_ms = record.window_end_ms;
-                    if end_ms.rem_euclid(view.width_ms) != 0
-                        || record.window_start_ms != end_ms - view.width_ms
-                        || end_ms > now_ms.saturating_add(self.max_future_ms).min(MAX_TIME_MS)
-                        || end_ms < -MAX_TIME_MS
-                    {
+                    if !of_a_window(&record) {
                         reject(reject::WINDOW, 1, &|| {
                             format!(
                                 "window ({}, {end_ms}] is not one of its {} ms windows up to now",
@@ -497,6 +519,7 @@ impl CollectorViews {
                         reject(reject::DECODE, 1, &|| {
                             "the bytes are not a state of the view's summary".into()
                         });
+                        incomplete_windows.insert(window_of(&record));
                         continue;
                     };
                     metrics

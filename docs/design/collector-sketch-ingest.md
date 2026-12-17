@@ -617,7 +617,11 @@ The ingest engine then, per view and record:
 4. **Decode.** Decodes the state bytes into the view's kernel: ASAPv1 for a
    sketch; for an exact accumulator `[1][kind][record]` (§1), whose version
    must be 1 and kind the view's; failure → rejected (`reason="decode"`). A state that does not merge with the one
-   already staged is rejected (`reason="merge"`).
+   already staged is rejected (`reason="merge"`). A state rejected for its
+   name, its bytes or a failed merge leaves its window without its series,
+   so that window is marked **incomplete** (§8), as a broken state
+   sequence's window is. A state rejected for its window names no window of
+   the view and marks nothing.
 5. **Stage, dedup, merge, commit**, below.
 
 Every rejection increments `asap_collector_states_rejected_total{node_id,
@@ -873,7 +877,7 @@ repeated full twice. A state of a window past retention is dropped
 | delta, base `n − 1` | last applied = `n − 1` | applied: merged into the window |
 | delta | none (its full has not come: a new instance id, or a backend restart) | **held** for its base |
 | delta | last applied < `n − 1` (its base has not come) | **held** for its base |
-| held delta | its base not applied within the base wait | **incomplete** |
+| held delta | its base not applied within the base wait | **incomplete** until its base applies within retention |
 
 A delta is never merged onto a plausible base of another instance id or sequence.
 
@@ -885,9 +889,14 @@ it. A repeat of a held record is a duplicate. Only when one has been held
 for the collector's declared `window_close_delay_ms` (copied into the
 collector-views file, decision 29) plus the same 2 s clock-skew allowance as
 the idle close, on the data plane's monotonic clock, with its base still
-missing does its window become incomplete; the window's
-other held records are then dropped. A record waits at most that long,
-which bounds the buffer to the records of that long. While a record is
+missing does its window become incomplete. The held records stay until
+their window leaves retention: a base that comes later (a collector
+retrying it past the wait) is applied with the records held after it, and
+once no record of the window is held, the window is **repaired**: its
+mark, and the marks of the windows built from it, are taken back after its
+late states merge, so it answers as if the base had come on time. A window
+still open when its last held record applies keeps its mark. The buffer
+holds a window's records for at most its retention. While a record is
 held, a query of its window answers from the records applied so far, as it
 does for an open window. Held records live in memory only: after a backend
 restart their state sequences' bases are unknown, so the deltas that come next
@@ -902,8 +911,12 @@ cover it), in the view store, and writes the marks to the view files
 fails as one reading a window not stored (`NotReady`), so the dispatcher
 forwards the query to the fallback store and no plausible result is
 returned from the plan. Cached results that read the window become stale.
-The mark stays until the window leaves the view's retention; later records
-of the window are no longer applied, since none can clear it. Each record
+A mark for a lost or rejected state stays until the window leaves the
+view's retention; later records of the window are no longer applied, since
+none can clear it. A mark for a missing base stays until the base applies
+(repaired, above); the store counts each window's marks, so a repair takes
+back only its own mark. The view files keep no repair: a restarted backend
+reads a repaired window back incomplete. Each record
 that breaks a state sequence, or comes for an incomplete window, is counted
 (`incomplete`); a record held is counted `held` when it is held.
 
@@ -939,7 +952,7 @@ state for the view's retention; it is future work.
 **Composition with the other paths.** A full of a window the idle clock
 closed empty (§6, No states) is a new state sequence and merges in through the
 late merge path; a delta for it with no full is held, and its window is
-incomplete if no full comes within the base wait. A
+incomplete from the end of the base wait until a full comes. A
 window stored behind the newest (§6, Order) keeps its state sequences like any
 other. States past retention are dropped (`dropped_late`) before any
 state sequence rule.
@@ -1004,8 +1017,9 @@ pub struct WindowState {
 `CollectorViewsFile` is in the contract crate (`asap_collector_contract::views_file`): `installable_plan_wire_version`, `plan_id`, `backend_reads_raw` (per metric a `Scan` reads: whether a node off the collector, or a query-time `Scan`, still reads its raw samples), `window_close_delay_ms` (the capabilities' value, copied: the data plane closes a stopped collector's windows after it plus a skew allowance) `promote_resource_attributes` (the resource attributes promoted to labels, §4) and `dag`, the collector sub-DAG whose `roots` are the collector views.
 
 `storage::ViewStore` gains the incomplete marks (§8): `mark_incomplete(view,
-end_ms)`, and a read of a range holding a marked window fails as a read of a
-missing window does. The view files keep them (decision 30): a record head
+end_ms)` adds a mark, `unmark_incomplete(view, end_ms)` takes one back (a
+repaired window), and a read of a range holding a window with a mark fails
+as a read of a missing window does. The view files keep them (decision 30): a record head
 lists the views whose window it marks incomplete, and a record may hold
 marks alone; `ViewFiles::mark_incomplete(group, range_ms, views)` appends
 one per retention, and `ViewFiles::index` collects them for the restarted

@@ -100,6 +100,11 @@ impl ArrivedState {
 /// A held record's state sequence: `(group, window end, series id, instance id)`.
 type HeldKey = (usize, i64, u32, u64);
 
+/// The held keys of window `(group, end_ms)`.
+fn held_keys_of((group, end_ms): (usize, i64)) -> std::ops::RangeInclusive<HeldKey> {
+    (group, end_ms, 0, 0)..=(group, end_ms, u32::MAX, u64::MAX)
+}
+
 /// A record held for its base, since monotonic `since_ms`.
 struct Held {
     state: ArrivedState,
@@ -129,10 +134,14 @@ pub(crate) struct Staging {
     /// records are no longer applied.
     incomplete: BTreeSet<(usize, i64)>,
     /// The records that came before their base, by state sequence and sequence,
-    /// waiting for their base. Each is applied when its base is, or marks its
-    /// window incomplete once the base wait passes
-    /// ([`Self::expire_held`]).
+    /// waiting for their base while their window is kept. Each is applied
+    /// when its base is, and marks its window incomplete once the base
+    /// wait passes ([`Self::expire_held`]).
     held: BTreeMap<HeldKey, BTreeMap<u64, Held>>,
+    /// The windows the base wait marked incomplete, while kept: their
+    /// records still apply, and once none of theirs is held, the window is
+    /// repaired ([`StageOutcome::repaired`]).
+    marked_missing_base: BTreeSet<(usize, i64)>,
 }
 
 /// A committed window's state sequences. At commit almost every series
@@ -215,6 +224,13 @@ pub(crate) struct StageOutcome {
     pub report: CollectorStateIngestReport,
     /// States of closed windows still kept, by window, to merge into them.
     pub late: BTreeMap<ClosedWindow, Vec<StagedState>>,
+    /// The windows a rejected state leaves without its series (`merge`):
+    /// to mark incomplete.
+    pub incomplete: Vec<ClosedWindow>,
+    /// The windows of `late` the base wait marked incomplete whose held
+    /// records have all applied: their mark is taken back once `late`
+    /// merges, so they answer as if each base had come on time.
+    pub repaired: BTreeSet<ClosedWindow>,
 }
 
 /// What applying one record needs of the ingestion, read once per request.
@@ -268,6 +284,8 @@ impl Staging {
         self.committed_window_sequences
             .retain(|window, _| windows.kept(window));
         self.incomplete.retain(|window| windows.kept(window));
+        self.marked_missing_base
+            .retain(|window| windows.kept(window));
         let mut newest: BTreeMap<usize, i64> = BTreeMap::new();
         for arrived in states {
             if !windows.closed(arrived.group, arrived.end_ms) {
@@ -292,7 +310,27 @@ impl Staging {
         for (group, end_ms) in newest {
             ingestion.collector_arrived(group, end_ms, now);
         }
+        // A window marked for a missing base with no record held any more:
+        // repaired by its late states. One still open keeps its mark.
+        let no_longer_held: Vec<(usize, i64)> = self
+            .marked_missing_base
+            .iter()
+            .copied()
+            .filter(|&window| !self.holds_records_of(window))
+            .collect();
+        for (group, end_ms) in no_longer_held {
+            self.marked_missing_base.remove(&(group, end_ms));
+            let window = ClosedWindow { group, end_ms };
+            if outcome.late.contains_key(&window) {
+                outcome.repaired.insert(window);
+            }
+        }
         outcome
+    }
+
+    /// Whether a record of `(group, end_ms)` is held.
+    fn holds_records_of(&self, window: (usize, i64)) -> bool {
+        self.held.range(held_keys_of(window)).next().is_some()
     }
 
     /// Applies one record (see [`Self::stage`]); what it did to its
@@ -406,6 +444,10 @@ impl Staging {
                                 .collector_states
                                 .rejected(Some(view), reject::MERGE, 1);
                             tracing::warn!(view, %error, "a collector state does not merge with the staged one");
+                            outcome.incomplete.push(ClosedWindow {
+                                group: arrived.group,
+                                end_ms: arrived.end_ms,
+                            });
                             return None;
                         }
                     },
@@ -415,80 +457,97 @@ impl Staging {
         Some(applies)
     }
 
-    /// Gives up on the records held longer than the base wait at `now`
-    /// (their base never came): each one's window, if still kept, is marked
-    /// incomplete, and every record held for it is dropped, counted
-    /// `incomplete` (or `dropped_late` for a window past retention).
-    /// Returns the windows newly marked, for the view store.
+    /// Marks incomplete the windows with a record held longer than the
+    /// base wait at `now` (its base has not come), once each, counting
+    /// their held records `incomplete`. The records stay held: a base that
+    /// comes while the window is kept repairs it ([`Self::stage`]). Drops
+    /// the records held for a window past retention, counted
+    /// `dropped_late`. Returns the windows newly marked, for the view
+    /// store.
     pub fn expire_held(
         &mut self,
         ingestion: &Ingestion,
         now: ClockReading,
         metrics: &Metrics,
     ) -> Vec<ClosedWindow> {
-        let wait_ms = ingestion.collector_close_wait_ms();
-        let expired: BTreeSet<(usize, i64)> = self
-            .held
-            .iter()
-            .filter(|(_, held)| {
-                held.values()
-                    .any(|h| now.monotonic_ms.saturating_sub(h.since_ms) >= wait_ms)
-            })
-            .map(|(&(group, end_ms, ..), _)| (group, end_ms))
-            .collect();
-        if expired.is_empty() {
-            return Vec::new();
-        }
         let kept_windows = ingestion.kept_windows();
-        for &(group, end_ms) in &expired {
+        self.held.retain(|&(group, end_ms, ..), held| {
             let kept = kept_windows.keeps(group, end_ms);
-            let keys: Vec<HeldKey> = self
-                .held
-                .range((group, end_ms, 0, 0)..=(group, end_ms, u32::MAX, u64::MAX))
-                .map(|(&key, _)| key)
-                .collect();
-            for key in keys {
-                for held in self
-                    .held
-                    .remove(&key)
-                    .into_iter()
-                    .flat_map(|h| h.into_values())
-                {
-                    let what = if kept {
-                        outcome::INCOMPLETE
-                    } else {
-                        outcome::DROPPED_LATE
-                    };
+            if !kept {
+                for held in held.values() {
                     metrics
                         .collector_states
-                        .outcome(held.state.node_id, what, 1);
+                        .outcome(held.state.node_id, outcome::DROPPED_LATE, 1);
+                }
+            }
+            kept
+        });
+        let wait_ms = ingestion.collector_close_wait_ms();
+        let mut expired = Vec::new();
+        for (&(group, end_ms, ..), held) in &self.held {
+            if self.marked_missing_base.contains(&(group, end_ms))
+                || !held
+                    .values()
+                    .any(|h| now.monotonic_ms.saturating_sub(h.since_ms) >= wait_ms)
+            {
+                continue;
+            }
+            self.marked_missing_base.insert((group, end_ms));
+            expired.push(ClosedWindow { group, end_ms });
+        }
+        for window in &expired {
+            for held in self
+                .held
+                .range(held_keys_of((window.group, window.end_ms)))
+                .map(|(_, held)| held)
+            {
+                for held in held.values() {
+                    metrics
+                        .collector_states
+                        .outcome(held.state.node_id, outcome::INCOMPLETE, 1);
                 }
             }
         }
-        self.mark_incomplete(
-            expired
-                .into_iter()
-                .map(|(group, end_ms)| ClosedWindow { group, end_ms }),
-            ingestion,
-        )
+        expired
     }
 
-    /// Marks `windows` incomplete, those still kept; returns the ones not
-    /// marked before, for the committer to mark in the store. A record of a
-    /// window marked is not applied.
+    /// Marks `windows` incomplete, those still kept, for good: their held
+    /// records are dropped, counted `incomplete` once, and a mark of the base
+    /// wait on them is no longer repaired. Returns the ones not marked
+    /// before, for the committer to mark in the store. A record of a window
+    /// marked is not applied.
     pub fn mark_incomplete(
         &mut self,
         windows: impl IntoIterator<Item = ClosedWindow>,
         ingestion: &Ingestion,
+        metrics: &Metrics,
     ) -> Vec<ClosedWindow> {
         let kept_windows = ingestion.kept_windows();
-        windows
+        let marked: Vec<ClosedWindow> = windows
             .into_iter()
             .filter(|window| {
                 kept_windows.keeps(window.group, window.end_ms)
                     && self.incomplete.insert((window.group, window.end_ms))
             })
-            .collect()
+            .collect();
+        for window in &marked {
+            let key = (window.group, window.end_ms);
+            // The base wait counted its held records already.
+            let counted = self.marked_missing_base.remove(&key);
+            let keys: Vec<HeldKey> = self
+                .held
+                .range(held_keys_of(key))
+                .map(|(&key, _)| key)
+                .collect();
+            for held in keys.iter().filter_map(|key| self.held.remove(key)) {
+                for held in held.into_values().filter(|_| !counted) {
+                    metrics
+                        .collector_states
+                        .outcome(held.state.node_id, outcome::INCOMPLETE, 1);
+                }
+            }
+        }
+        marked
     }
 
     /// The states staged for `window`, removed, for it to commit; empty
@@ -529,7 +588,7 @@ impl Staging {
 
 #[cfg(test)]
 mod tests {
-    use asap_executor::summary_kernels::DDSketchAccumulator;
+    use asap_executor::summary_kernels::{DDSketchAccumulator, KmvAccumulator};
     use storage::series_ids::intern_pairs;
 
     use super::*;
@@ -1086,17 +1145,19 @@ mod tests {
 
     /// A held record whose base has not come once the base wait (the
     /// collector's declared close delay plus the skew allowance) has passed
-    /// marks its window
-    /// incomplete, once, and the window's other held records are dropped;
-    /// later records of the window are not applied. Before the wait,
-    /// nothing is marked; other windows are untouched.
+    /// marks its window incomplete, once; before the wait, nothing is
+    /// marked, and other windows are untouched. The records stay held: once
+    /// the bases come and every held record of the window applies, the
+    /// window is repaired by its late states. A window still open when
+    /// that happens is not.
     #[test]
-    fn a_base_missing_past_the_base_wait_marks_its_window_incomplete() {
+    fn a_base_missing_past_the_base_wait_marks_its_window_until_it_comes() {
         let (mut ingestion, width) = ingestion();
         let wait = CollectorViewOptions::default().close_wait_ms as i64;
         let metrics = Metrics::new(&[]);
         let mut staging = Staging::default();
         let (first, second, third) = (100 * width, 101 * width, 102 * width);
+        let window = |end_ms| ClosedWindow { group: 0, end_ms };
         staging.stage(
             vec![record(0, first, 1, 0), record(0, second, 1, 0)],
             &mut ingestion,
@@ -1106,8 +1167,8 @@ mod tests {
         for window in ingestion.close() {
             staging.take(window);
         }
-        // A gap in the first window (sequence 1 lost), and a new instance id's
-        // delta whose full was lost.
+        // A gap in the first window (sequence 1 not come yet), and a new
+        // instance id's delta whose full has not come.
         let (_, counted) = stage(
             &mut staging,
             vec![record(0, first, 1, 2), record(0, first, 2, 1)],
@@ -1120,25 +1181,37 @@ mod tests {
             .is_empty());
         assert_eq!(
             staging.expire_held(&ingestion, at(100 + wait), &metrics),
-            [ClosedWindow {
-                group: 0,
-                end_ms: first
-            }]
+            [window(first)]
         );
-        assert!(staging.held.is_empty());
-        // Its base, late: the window is incomplete, nothing is applied.
+        assert!(staging
+            .expire_held(&ingestion, at(200 + wait), &metrics)
+            .is_empty());
+        assert_eq!(staging.held.len(), 2, "held while the window is kept");
+        // One base, late: it and the record held after it merge, but the
+        // other instance's delta is still held.
         let (outcome, counted) = stage(
             &mut staging,
             vec![record(0, first, 1, 1), record(0, second, 1, 1)],
             &mut ingestion,
             at(200 + wait),
         );
-        assert_eq!((counted.incomplete, counted.merged_late), (1, 1));
+        assert_eq!((counted.incomplete, counted.merged_late), (0, 3));
         assert_eq!(
-            outcome.late.keys().map(|w| w.end_ms).collect::<Vec<_>>(),
-            [second]
+            outcome.late.keys().copied().collect::<Vec<_>>(),
+            [window(first), window(second)]
         );
-        // An open window's delta whose full never comes.
+        assert!(outcome.repaired.is_empty());
+        // The other base: nothing of the window is held, it is repaired.
+        let (outcome, counted) = stage(
+            &mut staging,
+            vec![record(0, first, 2, 0)],
+            &mut ingestion,
+            at(300 + wait),
+        );
+        assert_eq!(counted.merged_late, 2);
+        assert_eq!(outcome.repaired, BTreeSet::from([window(first)]));
+        // An open window's delta whose full comes after the wait: the
+        // window is staged, not late, and keeps its mark.
         staging.stage(
             vec![record(0, third, 1, 1)],
             &mut ingestion,
@@ -1147,13 +1220,83 @@ mod tests {
         );
         assert_eq!(
             staging.expire_held(&ingestion, at(300 + 2 * wait), &metrics),
-            [ClosedWindow {
-                group: 0,
-                end_ms: third
-            }]
+            [window(third)]
         );
-        assert!(staging
-            .expire_held(&ingestion, at(400 + 2 * wait), &metrics)
-            .is_empty());
+        let (outcome, counted) = stage(
+            &mut staging,
+            vec![record(0, third, 1, 0)],
+            &mut ingestion,
+            at(400 + 2 * wait),
+        );
+        assert_eq!((counted.staged, counted.merged), (1, 1));
+        assert!(outcome.repaired.is_empty());
+        assert!(staging.marked_missing_base.is_empty());
+    }
+
+    /// A window marked incomplete for good drops the records held for it,
+    /// and a later base no longer repairs it.
+    #[test]
+    fn a_window_marked_for_good_drops_its_held_records() {
+        let (mut ingestion, width) = ingestion();
+        let wait = CollectorViewOptions::default().close_wait_ms as i64;
+        let metrics = Metrics::new(&[]);
+        let mut staging = Staging::default();
+        let first = 100 * width;
+        let window = ClosedWindow {
+            group: 0,
+            end_ms: first,
+        };
+        staging.stage(
+            vec![record(0, first, 1, 0)],
+            &mut ingestion,
+            at(0),
+            &metrics,
+        );
+        for window in ingestion.close() {
+            staging.take(window);
+        }
+        stage(
+            &mut staging,
+            vec![record(0, first, 1, 2)],
+            &mut ingestion,
+            at(100),
+        );
+        assert_eq!(
+            staging.expire_held(&ingestion, at(100 + wait), &metrics),
+            [window]
+        );
+        assert_eq!(
+            staging.mark_incomplete([window], &ingestion, &metrics),
+            [window]
+        );
+        assert!(staging.held.is_empty());
+        let (outcome, counted) = stage(
+            &mut staging,
+            vec![record(0, first, 1, 1)],
+            &mut ingestion,
+            at(200 + wait),
+        );
+        assert_eq!((counted.incomplete, counted.merged_late), (1, 0));
+        assert!(outcome.repaired.is_empty());
+    }
+
+    /// A state that does not merge with the one staged (rejected, `merge`)
+    /// leaves its window without its series: the window is to mark
+    /// incomplete.
+    #[test]
+    fn a_state_that_does_not_merge_makes_its_window_incomplete() {
+        let (mut ingestion, width) = ingestion();
+        let mut staging = Staging::default();
+        let end_ms = 100 * width;
+        let mut other_kernel = record(0, end_ms, 2, 0);
+        other_kernel.state = Arc::new(KmvAccumulator::new(16));
+        let (outcome, _) = stage(
+            &mut staging,
+            vec![record(0, end_ms, 1, 0), other_kernel],
+            &mut ingestion,
+            at(0),
+        );
+        assert_eq!(outcome.report.rejected.get(reject::MERGE), Some(&1));
+        assert_eq!(outcome.incomplete, [ClosedWindow { group: 0, end_ms }]);
     }
 }

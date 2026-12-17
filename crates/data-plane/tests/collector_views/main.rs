@@ -1380,10 +1380,10 @@ async fn open_window_deltas_answer_and_end_at_the_close_answer() {
 }
 
 /// A delta whose base never came (sequence 2 after 0) is held for it; once
-/// the collector's close delay passes without it, it is not applied: the
-/// window is incomplete, and a query reading it is not answered from the
-/// plan, nor after a later full of another instance id; a query that does not
-/// read it still answers.
+/// the collector's close delay passes without it, the window is
+/// incomplete, and a query reading it is not answered from the plan, nor
+/// after a later full of another instance id (it merges, but the base is
+/// still missing); a query that does not read it still answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gap_leaves_the_window_unanswered() {
     let (plan, node, width_ms, alpha) = plan();
@@ -1424,7 +1424,8 @@ async fn a_gap_leaves_the_window_unanswered() {
         post(&app, body(&plan, node, width_ms, &[other_instance])).await,
         0
     );
-    assert_eq!(metric(&state, &outcome_line(node, "incomplete")), 2.0);
+    assert_eq!(metric(&state, &outcome_line(node, "merged_late")), 1.0);
+    assert_eq!(metric(&state, &outcome_line(node, "incomplete")), 1.0);
     let (status, _, _) = common::get(&app, &newest).await;
     assert_ne!(status, StatusCode::OK);
     let (status, _, earlier) =

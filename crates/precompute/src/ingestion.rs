@@ -1768,6 +1768,20 @@ impl Precompute {
         marked
     }
 
+    /// Takes back one [`Self::mark_incomplete`] of `window` in `views`: a
+    /// collector view window whose missing base came within retention and
+    /// merged. Each window keeps any other mark it holds.
+    pub(crate) fn unmark_incomplete(&self, window: ClosedWindow, views: &mut Arc<ViewStore>) {
+        let store = Arc::make_mut(views);
+        for group in self.readers_of(window.group) {
+            let run = &self.runs[group];
+            let end = run.window_end(window.end_ms);
+            for view in &run.views {
+                store.unmark_incomplete(view.node_id, end);
+            }
+        }
+    }
+
     /// Takes the late samples `raw_data` of the committed `window` into it,
     /// and the change into the committed windows of the groups reading its
     /// views, transitively ([`Self::late_ready`] must hold), in plan order

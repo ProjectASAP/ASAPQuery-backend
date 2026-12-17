@@ -196,6 +196,10 @@ enum PrecomputeJob {
         samples: u64,
         /// The window is a collector view's ([`Ingestion::is_collector_group`]).
         collector: bool,
+        /// The states hold the base of each record held in the collector
+        /// view's window when the base wait marked it incomplete: once
+        /// merged, that mark is taken back (`StageOutcome::repaired`).
+        repaired: bool,
     },
     /// A collector view's window a broken state sequence made incomplete: marked,
     /// with the windows built from it, so no query answers from them.
@@ -1304,6 +1308,7 @@ fn serve_ingest(
         // The collector states this pass took: their windows close below.
         let mut collector_late: BTreeMap<ClosedWindow, Vec<StagedState>> = BTreeMap::new();
         let mut collector_incomplete = Vec::new();
+        let mut collector_repaired = BTreeSet::new();
         let mut collector_committed = Vec::new();
         for request in collector_requests.drain(..) {
             let outcome = staging.stage(
@@ -1312,8 +1317,17 @@ fn serve_ingest(
                 shared.clock.read(),
                 &shared.metrics,
             );
-            collector_incomplete
-                .extend(staging.mark_incomplete(request.incomplete_windows, &ingestion));
+            collector_incomplete.extend(
+                staging.mark_incomplete(
+                    request
+                        .incomplete_windows
+                        .into_iter()
+                        .chain(outcome.incomplete),
+                    &ingestion,
+                    &shared.metrics,
+                ),
+            );
+            collector_repaired.extend(outcome.repaired);
             let _ = request.reply.send(outcome.report);
             for (window, states) in outcome.late {
                 collector_late.entry(window).or_default().extend(states);
@@ -1410,8 +1424,16 @@ fn serve_ingest(
                 states: Vec::new(),
                 samples: samples.len() as u64,
                 collector: ingestion.is_collector_group(window.group),
+                repaired: false,
             };
             if jobs.send(job).is_err() {
+                break 'serve;
+            }
+        }
+        // The marks first: a repair queued below takes back a mark only
+        // after the committer has every mark queued before it.
+        for window in collector_incomplete {
+            if jobs.send(PrecomputeJob::Incomplete { window }).is_err() {
                 break 'serve;
             }
         }
@@ -1422,13 +1444,9 @@ fn serve_ingest(
                 states,
                 samples: 0,
                 collector: ingestion.is_collector_group(window.group),
+                repaired: collector_repaired.contains(&window),
             };
             if jobs.send(job).is_err() {
-                break 'serve;
-            }
-        }
-        for window in collector_incomplete {
-            if jobs.send(PrecomputeJob::Incomplete { window }).is_err() {
                 break 'serve;
             }
         }
@@ -1948,9 +1966,11 @@ fn serve_precompute(
                     states,
                     samples,
                     collector,
+                    repaired,
                 }) => {
                     let pending = late.entry(window).or_default();
                     pending.collector = collector;
+                    pending.repaired |= repaired;
                     if precompute.recomputes(window.group) {
                         // The raw data whole, as of the newest pass: it
                         // holds the late samples of the earlier ones.
@@ -2087,6 +2107,9 @@ struct PendingLate {
     samples: u64,
     /// The window is a collector view's.
     collector: bool,
+    /// The states repair the window: its base-wait mark is taken back
+    /// once they merge.
+    repaired: bool,
 }
 
 /// A window persisted after the views are published: its group, range,
@@ -2105,7 +2128,8 @@ type ToPersist = (
 /// and how many samples they hold) into it and into the windows built from
 /// it, and queues the changed windows to be written again. Samples whose
 /// window is no longer stored, or whose merge fails, are dropped and
-/// counted.
+/// counted. A repaired collector window's base-wait mark is taken back
+/// once its states merge, and kept when the merge fails.
 #[allow(clippy::too_many_arguments)]
 fn merge_late(
     precompute: &Precompute,
@@ -2122,6 +2146,7 @@ fn merge_late(
         states,
         samples,
         collector: is_collector_group,
+        repaired,
     } = pending;
     // A collector view's late states are its rows' change; a window of it
     // not stored (one before the group's first) is stored with them.
@@ -2147,6 +2172,9 @@ fn merge_late(
     let mut stats = shared.stats.lock().unwrap_or_else(|e| e.into_inner());
     match merged {
         Ok(changed) => {
+            if repaired {
+                precompute.unmark_incomplete(window, views);
+            }
             let merged_any = changed.iter().any(|c| !c.rows.is_empty());
             if merged_any {
                 stats.samples_merged_late += samples;
