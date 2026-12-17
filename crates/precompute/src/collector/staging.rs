@@ -27,6 +27,9 @@ pub(crate) struct ArrivedState {
     /// record `sequence - 1`.
     pub sequence: u64,
     pub state: Arc<dyn AggregateCore>,
+    /// The length of its encoded state, in bytes: what it counts, while
+    /// held, against [`MAX_HELD_BYTES`].
+    pub state_bytes: usize,
 }
 
 /// How far one state sequence of a `(view, series, window)` is applied: a
@@ -112,6 +115,14 @@ fn held_keys_of((group, end_ms): (usize, i64)) -> std::ops::RangeInclusive<HeldK
 /// dropped, as one whose base never comes, and its window is marked
 /// incomplete for good.
 const MAX_HELD_RECORDS_PER_INSTANCE: usize = 20_000;
+
+/// The most bytes the held records of every collector instance together
+/// count: each its encoded state plus [`HELD_RECORD_BYTES`].
+const MAX_HELD_BYTES: usize = 64 << 20;
+
+/// What a held record counts besides its encoded state: its place in the
+/// held maps (a state sequence's first record allocates about 0.9 KB).
+const HELD_RECORD_BYTES: usize = 1 << 10;
 
 /// One series' state of one window, staged until the window commits.
 pub(crate) struct StagedState {
@@ -700,6 +711,7 @@ mod tests {
             collector_instance_id,
             sequence,
             state: Arc::new(DDSketchAccumulator::new(0.05)),
+            state_bytes: 100,
         }
     }
 
@@ -1342,6 +1354,28 @@ mod tests {
         assert_eq!(counted.held, cap);
         assert_eq!(counted.incomplete, 1);
         assert_eq!(outcome.incomplete, [window]);
+    }
+
+    /// The records held, of every collector instance together, count at
+    /// most [`MAX_HELD_BYTES`]: once two instances' records reach it, the
+    /// next one, of a third, is dropped, as one whose base never comes,
+    /// and its window is to mark incomplete for good.
+    #[test]
+    fn records_held_past_the_byte_cap_mark_their_window_for_good() {
+        let (mut ingestion, width) = ingestion();
+        let mut staging = Staging::default();
+        let end_ms = 100 * width;
+        // Each instance's delta before its full, half the cap each.
+        let ahead: Vec<ArrivedState> = (1..=3)
+            .map(|instance| ArrivedState {
+                state_bytes: MAX_HELD_BYTES / 2 - HELD_RECORD_BYTES,
+                ..record(0, end_ms, instance, 1)
+            })
+            .collect();
+        let (outcome, counted) = stage(&mut staging, ahead, &mut ingestion, at(0));
+        assert_eq!(counted.held, 2);
+        assert_eq!(counted.incomplete, 1);
+        assert_eq!(outcome.incomplete, [ClosedWindow { group: 0, end_ms }]);
     }
 
     /// The records held for a window that leaves retention are dropped,

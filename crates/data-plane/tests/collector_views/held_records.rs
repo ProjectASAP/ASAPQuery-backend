@@ -189,3 +189,113 @@ async fn a_window_committed_with_a_held_record_is_refused_after_a_restart() {
     assert_ne!(status, StatusCode::OK, "{answer}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A delta held after its window and the wider level reading it are
+/// stored marks both until its base comes; then the query answers as when
+/// every record came in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_held_after_its_levels_commit_is_refused_until_its_base_comes() {
+    let (plan, node, width_ms, alpha) = plan_for(&common::inputs(false));
+    let level_ms = level_width_ms(&plan);
+    let time_ms = query_time_ms();
+    let level_end = time_ms - time_ms.rem_euclid(level_ms) - level_ms;
+    let w_end = level_end - level_ms + width_ms;
+    let whole = samples("a", w_end - width_ms, w_end);
+    let parts = thirds(&whole);
+    let full_samples: Vec<(i64, f64)> = parts[0]
+        .iter()
+        .copied()
+        .chain(high_samples(w_end))
+        .collect();
+    let base = record(alpha, "a", w_end, parts[1], 1, 1);
+    let delta = record(alpha, "a", w_end, parts[2], 1, 2);
+    let mut emitted = states(alpha, width_ms, time_ms);
+    let at = emitted
+        .iter()
+        .position(|s| s.job == "a" && s.end_ms == w_end)
+        .unwrap();
+    emitted[at] = record(alpha, "a", w_end, &full_samples, 1, 0);
+    let in_order = [emitted.clone(), vec![base.clone(), delta.clone()]];
+    let expected = on_time_answer(&plan, node, width_ms, time_ms, &in_order).await;
+
+    let clock = WallClock::manual(time_ms + 1_000);
+    let (app, _state) = collector_data_plane_on(&plan, node, &clock, None);
+    assert_eq!(post(&app, body(&plan, node, width_ms, &emitted)).await, 0);
+    clock.set(time_ms + 1_000 + close_wait_ms());
+    common::barrier(&app, 0).await;
+    let (status, stored) = answer(&app, time_ms).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(post(&app, body(&plan, node, width_ms, &[delta])).await, 0);
+    common::barrier(&app, 0).await;
+    let (status, refused) = answer(&app, time_ms).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(post(&app, body(&plan, node, width_ms, &[base])).await, 0);
+    common::barrier(&app, 0).await;
+    let (status, answer) = answer(&app, time_ms).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, expected);
+}
+
+/// One ingest pass that repairs a window twice (its first held record's
+/// base comes, then a later delta is held and its base comes too) takes
+/// back both marks: the window then answers as when its records came in
+/// order. The requests reach the coordinator while it waits 1 s inside
+/// the pass before, so the next pass takes them together, in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_repairs_of_a_window_in_one_pass_take_back_both_marks() {
+    let (plan, node, width_ms, alpha) = plan();
+    let time_ms = query_time_ms();
+    let whole = samples("a", time_ms - width_ms, time_ms);
+    let parts = thirds(&whole);
+    let base_samples: Vec<(i64, f64)> = parts[1]
+        .iter()
+        .copied()
+        .chain(high_samples(time_ms))
+        .collect();
+    let late = |sequence, samples: &[(i64, f64)]| record(alpha, "a", time_ms, samples, 1, sequence);
+    let (base, delta) = (late(1, &base_samples), late(2, parts[2]));
+    let (second_base, second_delta) = (late(3, &whole[..1]), late(4, &whole[1..2]));
+    let mut emitted = states(alpha, width_ms, time_ms);
+    let newest = emitted
+        .iter()
+        .position(|s| s.job == "a" && s.end_ms == time_ms)
+        .unwrap();
+    emitted[newest] = late(0, parts[0]);
+    let in_order = [
+        emitted.clone(),
+        vec![
+            base.clone(),
+            delta.clone(),
+            second_base.clone(),
+            second_delta.clone(),
+        ],
+    ];
+    let expected = on_time_answer(&plan, node, width_ms, time_ms, &in_order).await;
+
+    let clock = WallClock::manual(time_ms + 1_000);
+    let (app, state) = collector_data_plane_on(&plan, node, &clock, None);
+    // The request that closes the window holds the delta: marked once.
+    emitted.push(delta);
+    assert_eq!(post(&app, body(&plan, node, width_ms, &emitted)).await, 0);
+    common::barrier(&app, 0).await;
+    state
+        .engine
+        .set_routing_delay_after_flush(std::time::Duration::from_secs(1));
+    let waiting = {
+        let app = app.clone();
+        tokio::spawn(async move { common::barrier(&app, 0).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // In one pass: the base repairs it; the second delta, held, marks it
+    // again; its base repairs it again.
+    let (repaired, held, repaired_again) = tokio::join!(
+        post(&app, body(&plan, node, width_ms, &[base])),
+        post(&app, body(&plan, node, width_ms, &[second_delta])),
+        post(&app, body(&plan, node, width_ms, &[second_base])),
+    );
+    assert_eq!((repaired, held, repaired_again), (0, 0, 0));
+    waiting.await.unwrap();
+    let (status, answer) = answer(&app, time_ms).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, expected);
+}
