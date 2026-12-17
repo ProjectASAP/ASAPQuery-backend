@@ -29,7 +29,7 @@ pub(crate) struct ArrivedState {
     pub state: Arc<dyn AggregateCore>,
     /// The length of its encoded state, in bytes: what it counts, while
     /// held, against [`MAX_HELD_BYTES`].
-    pub state_bytes: usize,
+    pub encoded_state_len_bytes: usize,
 }
 
 /// How far one state sequence of a `(view, series, window)` is applied: a
@@ -60,7 +60,7 @@ enum Applies {
 impl ArrivedState {
     /// What it counts against [`MAX_HELD_BYTES`] while held.
     fn held_bytes(&self) -> usize {
-        self.state_bytes + HELD_RECORD_BYTES
+        self.encoded_state_len_bytes + HELD_RECORD_BYTES
     }
 
     /// Applies this record to `state_sequences` (the series' state sequences in its
@@ -704,7 +704,7 @@ mod tests {
             collector_instance_id,
             sequence,
             state: Arc::new(DDSketchAccumulator::new(0.05)),
-            state_bytes: 100,
+            encoded_state_len_bytes: 100,
         }
     }
 
@@ -1332,7 +1332,7 @@ mod tests {
         // Each instance's delta before its full, half the cap each.
         let ahead: Vec<ArrivedState> = (1..=3)
             .map(|instance| ArrivedState {
-                state_bytes: MAX_HELD_BYTES / 2 - HELD_RECORD_BYTES,
+                encoded_state_len_bytes: MAX_HELD_BYTES / 2 - HELD_RECORD_BYTES,
                 ..record(0, end_ms, instance, 1)
             })
             .collect();

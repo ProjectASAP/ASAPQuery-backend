@@ -531,7 +531,7 @@ impl CollectorViews {
                         collector_instance_id,
                         sequence: record.sequence,
                         state,
-                        state_bytes: record.state_bytes.len(),
+                        encoded_state_len_bytes: record.state_bytes.len(),
                     });
                 }
             }
