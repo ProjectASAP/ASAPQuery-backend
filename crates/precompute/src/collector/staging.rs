@@ -58,6 +58,11 @@ enum Applies {
 }
 
 impl ArrivedState {
+    /// What it counts against [`MAX_HELD_BYTES`] while held.
+    fn held_bytes(&self) -> usize {
+        self.state_bytes + HELD_RECORD_BYTES
+    }
+
     /// Applies this record to `state_sequences` (the series' state sequences in its
     /// window), §8's receiver rules.
     fn apply_to(&self, state_sequences: &mut StateSequences) -> Applies {
@@ -108,16 +113,18 @@ fn held_keys_of((group, end_ms): (usize, i64)) -> std::ops::RangeInclusive<HeldK
     (group, end_ms, 0, 0)..=(group, end_ms, u32::MAX, u64::MAX)
 }
 
-/// The most records one collector instance has held for their bases:
-/// about 3 KB each (a DDSketch state of about 2.1 KB and its place in the
-/// held map), so about 60 MB per instance. One request of 10,000 series'
-/// deltas whose fulls are all late holds 10,000. A record past the cap is
-/// dropped, as one whose base never comes, and its window is marked
-/// incomplete for good.
-const MAX_HELD_RECORDS_PER_INSTANCE: usize = 20_000;
-
-/// The most bytes the held records of every collector instance together
-/// count: each its encoded state plus [`HELD_RECORD_BYTES`].
+/// The most bytes the records held for their bases count, over every
+/// collector instance together: each its encoded state plus
+/// [`HELD_RECORD_BYTES`]. 64 MiB holds over 20,000 DDSketch α 0.05
+/// records (a state takes about 2.1 KB in memory, less encoded), so two
+/// requests of 10,000 series' deltas whose fulls are all late; and it
+/// bounds larger summaries (KLL) and restarted collectors (new instance
+/// ids) alike. A decoded state may take a few times its encoding (a
+/// DDSketch's counts are 8 bytes each in memory), so held memory is a
+/// small multiple of the cap. A record past the cap is dropped, as one
+/// whose base never comes, and its window is marked incomplete for good:
+/// while the cap is reached, every record that comes before its base is,
+/// until held records apply or leave retention.
 const MAX_HELD_BYTES: usize = 64 << 20;
 
 /// What a held record counts besides its encoded state: its place in the
@@ -152,9 +159,8 @@ pub(crate) struct Staging {
     /// group's: [`Self::drop_held_past_retention`]). Each is applied when
     /// its base is.
     held: BTreeMap<HeldKey, BTreeMap<u64, ArrivedState>>,
-    /// How many records each collector instance holds, at most
-    /// [`MAX_HELD_RECORDS_PER_INSTANCE`].
-    held_per_instance: HashMap<u64, usize>,
+    /// The bytes the held records count, at most [`MAX_HELD_BYTES`].
+    held_bytes: usize,
     /// The closed windows with a held record, marked incomplete for it:
     /// their records still apply, and once none of theirs is held, the
     /// window is repaired ([`StageOutcome::repaired`]).
@@ -242,7 +248,7 @@ pub(crate) struct StageOutcome {
     /// States of closed windows still kept, by window, to merge into them.
     pub late: BTreeMap<ClosedWindow, Vec<StagedState>>,
     /// The windows a rejected state leaves without its series (`merge`),
-    /// or a held record past its instance's cap: to mark incomplete for
+    /// or a held record past the byte cap: to mark incomplete for
     /// good ([`Staging::mark_incomplete`]).
     pub incomplete: Vec<ClosedWindow>,
     /// The closed windows a record was just held for: marked incomplete
@@ -349,7 +355,7 @@ impl Staging {
         if held.is_empty() {
             self.held.remove(&key);
         }
-        self.forget_held(key.3, 1);
+        self.held_bytes -= released.held_bytes();
         Some(released)
     }
 
@@ -360,20 +366,8 @@ impl Staging {
             .remove(&key)
             .map(|held| held.into_values().collect())
             .unwrap_or_default();
-        self.forget_held(key.3, released.len());
+        self.held_bytes -= released.iter().map(ArrivedState::held_bytes).sum::<usize>();
         released
-    }
-
-    /// Takes `count` records off collector instance `instance`'s held count.
-    fn forget_held(&mut self, instance: u64, count: usize) {
-        if let std::collections::hash_map::Entry::Occupied(mut held) =
-            self.held_per_instance.entry(instance)
-        {
-            *held.get_mut() -= count.min(*held.get());
-            if *held.get() == 0 {
-                held.remove();
-            }
-        }
     }
 
     /// Applies one record (see [`Self::stage`]); what it did to its
@@ -426,8 +420,7 @@ impl Staging {
                     group: arrived.group,
                     end_ms: arrived.end_ms,
                 };
-                let (held_key, instance) = (arrived.held_key(), arrived.collector_instance_id);
-                let held_by_instance = self.held_per_instance.get(&instance).copied();
+                let held_key = arrived.held_key();
                 if self
                     .held
                     .get(&held_key)
@@ -436,7 +429,7 @@ impl Staging {
                     metrics
                         .collector_states
                         .outcome(view, outcome::DUPLICATE, 1);
-                } else if held_by_instance.unwrap_or(0) >= MAX_HELD_RECORDS_PER_INSTANCE {
+                } else if self.held_bytes + arrived.held_bytes() > MAX_HELD_BYTES {
                     // Past the cap: dropped as a record whose base never
                     // comes.
                     metrics
@@ -445,11 +438,11 @@ impl Staging {
                     outcome.incomplete.push(window);
                 } else {
                     metrics.collector_states.outcome(view, outcome::HELD, 1);
+                    self.held_bytes += arrived.held_bytes();
                     self.held
                         .entry(held_key)
                         .or_default()
                         .insert(arrived.sequence, arrived);
-                    *self.held_per_instance.entry(instance).or_default() += 1;
                     // A closed window answers without the record: it is
                     // marked until the record applies.
                     if closed && self.marked_missing_base.insert(key) {
@@ -1183,7 +1176,7 @@ mod tests {
         );
         assert_eq!((counted.held, counted.staged, counted.merged), (1, 1, 1));
         assert!(staging.marked_missing_base.is_empty());
-        assert!(staging.held_per_instance.is_empty());
+        assert_eq!(staging.held_bytes, 0);
     }
 
     /// A record held for a closed window marks the window, once, and a
@@ -1261,7 +1254,7 @@ mod tests {
         );
         assert_eq!(counted.merged_late, 2);
         assert_eq!(outcome.repaired, BTreeSet::from([window(third)]));
-        assert!(staging.held_per_instance.is_empty());
+        assert_eq!(staging.held_bytes, 0);
     }
 
     /// A window marked incomplete for good drops the records held for it,
@@ -1327,35 +1320,6 @@ mod tests {
         assert_eq!(outcome.incomplete, [ClosedWindow { group: 0, end_ms }]);
     }
 
-    /// One collector instance holds at most 20,000 records: the one past
-    /// that is dropped, as one whose base never comes, and its window is
-    /// to mark incomplete for good.
-    #[test]
-    fn records_held_past_an_instances_cap_mark_their_window_for_good() {
-        let cap = MAX_HELD_RECORDS_PER_INSTANCE as u64;
-        let (mut ingestion, width) = ingestion();
-        let mut staging = Staging::default();
-        let end_ms = 100 * width;
-        let window = ClosedWindow { group: 0, end_ms };
-        stage(
-            &mut staging,
-            vec![record(0, end_ms, 1, 0)],
-            &mut ingestion,
-            at(0),
-        );
-        for window in ingestion.close() {
-            staging.take(window);
-        }
-        // Sequence 1 never comes: each later one is held.
-        let ahead: Vec<ArrivedState> = (2..=cap + 2)
-            .map(|sequence| record(0, end_ms, 1, sequence))
-            .collect();
-        let (outcome, counted) = stage(&mut staging, ahead, &mut ingestion, at(100));
-        assert_eq!(counted.held, cap);
-        assert_eq!(counted.incomplete, 1);
-        assert_eq!(outcome.incomplete, [window]);
-    }
-
     /// The records held, of every collector instance together, count at
     /// most [`MAX_HELD_BYTES`]: once two instances' records reach it, the
     /// next one, of a third, is dropped, as one whose base never comes,
@@ -1379,7 +1343,7 @@ mod tests {
     }
 
     /// The records held for a window that leaves retention are dropped,
-    /// counted `dropped_late`, and no longer count against their instance.
+    /// counted `dropped_late`, and no longer count against the byte cap.
     #[test]
     fn records_held_for_a_window_past_retention_are_dropped() {
         let (mut ingestion, width) = ingestion();
@@ -1404,7 +1368,7 @@ mod tests {
         ingestion.close();
         staging.drop_held_past_retention(&ingestion, &metrics);
         assert!(staging.held.is_empty());
-        assert!(staging.held_per_instance.is_empty());
+        assert_eq!(staging.held_bytes, 0);
         assert_eq!(
             metrics
                 .collector_states

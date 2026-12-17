@@ -902,11 +902,18 @@ read views alone; otherwise it stays not stored, and a query reading it
 is refused as for any window not stored. So a repaired window answers as
 if each base had come in order.
 
-One collector instance holds at most 20,000 records (about 3 KB each: a
-2.1 KB DDSketch state and its place in the held map, so about 60 MB; one
-request of 10,000 series' deltas whose fulls are all late holds 10,000). A
-record past the cap is dropped, as one whose base never comes, and its
-window is marked incomplete for good. Held records live in memory only;
+The held records of every collector instance together count at most
+64 MiB: each counts its encoded state plus 1 KiB for its place in the held
+maps. 64 MiB holds over 20,000 DDSketch α 0.05 records (a state takes
+about 2.1 KB in memory, less encoded), so two requests of 10,000 series'
+deltas whose fulls are all late, and the cap bounds larger summaries
+(KLL) and restarted collectors, which come with new instance ids, alike.
+A decoded state may take a few times its encoding, so held memory is a
+small multiple of the cap. A record past the cap is dropped, as one whose
+base never comes, and its window is marked incomplete for good. While the
+cap is reached, every record that comes before its base is dropped and
+its window marked for good, until held records apply or leave retention.
+Held records live in memory only;
 the marks are written to the view files, so a window closed with a held
 record is read back incomplete after a restart, and the deltas that come
 after a restart are held until their windows leave retention.
@@ -924,7 +931,8 @@ view's retention; later records of the window are no longer applied, since
 none can clear it. A mark for a held record stays until the window's held
 records apply (repaired, above). The store counts each window's marks, and
 a repair takes back as many as the marks for held records it repairs: two
-repairs of one window that merge in one late merge take back two. The view
+repairs of one window, in one ingest pass or merged in one late merge,
+take back two. The view
 files keep no repair: a restarted backend reads a repaired window back
 incomplete, refused rather than answered low. Each record dropped for a
 broken state sequence (held past the cap, held for a window marked for
@@ -1431,8 +1439,8 @@ reach the backend: 50 samples per series per window become one state.
     version 6 reads version 5 segments, and a version 5 data plane sets
     version 6 segments aside.
 31. **Held records mark a closed window until they apply.** A delta before
-    its base is held until its window leaves retention, at most 20,000 per
-    collector instance. A closed window with a held record is marked
+    its base is held until its window leaves retention; held records count
+    at most 64 MiB over every collector instance. A closed window with a held record is marked
     incomplete, since it would answer without the record, and the mark is
     taken back once every held record of the window applies. Concurrent
     exports deliver records out of order; the mark refuses the window for

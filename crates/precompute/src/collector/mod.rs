@@ -174,7 +174,7 @@ pub mod outcome {
     pub const DROPPED_LATE: &str = "dropped_late";
     /// Held for its base (counted again when applied or dropped).
     pub const HELD: &str = "held";
-    /// Dropped for a broken state sequence: held past its instance's cap,
+    /// Dropped for a broken state sequence: held past the byte cap,
     /// held for a window marked incomplete for good, or of such a window.
     pub const INCOMPLETE: &str = "incomplete";
     /// Staged for a window skipped as past the view's retention.

@@ -1308,7 +1308,9 @@ fn serve_ingest(
         // The collector states this pass took: their windows close below.
         let mut collector_late: BTreeMap<ClosedWindow, Vec<StagedState>> = BTreeMap::new();
         let mut collector_incomplete = Vec::new();
-        let mut collector_repaired = BTreeSet::new();
+        // Per window, how many requests this pass repaired it: each takes
+        // back one mark.
+        let mut collector_repairs: BTreeMap<ClosedWindow, u32> = BTreeMap::new();
         let mut collector_committed = Vec::new();
         for request in collector_requests.drain(..) {
             let outcome = staging.stage(
@@ -1328,7 +1330,9 @@ fn serve_ingest(
                 ),
             );
             collector_incomplete.extend(outcome.marked_missing_base);
-            collector_repaired.extend(outcome.repaired);
+            for window in outcome.repaired {
+                *collector_repairs.entry(window).or_default() += 1;
+            }
             let _ = request.reply.send(outcome.report);
             for (window, states) in outcome.late {
                 collector_late.entry(window).or_default().extend(states);
@@ -1445,7 +1449,7 @@ fn serve_ingest(
                 states,
                 samples: 0,
                 collector: ingestion.is_collector_group(window.group),
-                repairs: u32::from(collector_repaired.contains(&window)),
+                repairs: collector_repairs.get(&window).copied().unwrap_or(0),
             };
             if jobs.send(job).is_err() {
                 break 'serve;

@@ -300,8 +300,8 @@ pub(crate) struct Ingestion {
     /// raw data, so they keep none.
     push_groups: Vec<bool>,
     /// How long after a collector view's window end, with no state
-    /// arriving, it closes on the clock, and how long a collector state is
-    /// held for its base ([`CollectorViewOptions::close_wait_ms`]).
+    /// arriving, it closes on the clock
+    /// ([`CollectorViewOptions::close_wait_ms`]).
     collector_close_wait_ms: i64,
     pub stats: IngestionStats,
 }
