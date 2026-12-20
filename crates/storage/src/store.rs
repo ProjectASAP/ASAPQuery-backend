@@ -435,63 +435,25 @@ pub struct RawData {
     bytes: usize,
 }
 
-/// Compacts `pane` into one chunk, in time order when `unsorted`
-/// ([`time_ordered`]); returns its samples and bytes before and after.
-fn compact(pane: &mut Pane, unsorted: bool) -> ((usize, usize), (usize, usize)) {
-    let before = pane_totals(pane);
+/// Compacts `pane` into one chunk, in time order when `unsorted` (equal
+/// times in chunk order); returns its bytes before and after.
+fn compact(pane: &mut Pane, unsorted: bool) -> (usize, usize) {
+    let (_, bytes) = pane_totals(pane);
     *pane = merged(pane, unsorted).into_iter().collect();
-    (before, pane_totals(pane))
+    (bytes, pane_totals(pane).1)
 }
 
-/// `pane`'s rows as one chunk, in time order when `unsorted`
-/// ([`time_ordered`]).
+/// `pane`'s rows as one chunk, in time order when `unsorted`.
 fn merged(pane: &Pane, unsorted: bool) -> Option<Arc<Chunk>> {
     let rows = pane.iter().flat_map(|chunk| chunk.rows());
     let compacted = if unsorted {
-        Chunk::new(time_ordered(rows.collect()))
+        let mut rows: Vec<(&'static Series, i64, f64)> = rows.collect();
+        rows.sort_by_key(|row| row.1);
+        Chunk::new(rows.into_iter())
     } else {
         Chunk::new(rows)
     };
     compacted.map(Arc::new)
-}
-
-/// `rows` in time order, each series' sample at one time kept once, the
-/// first to arrive: a sample sent again (a sender's retry) is the same
-/// sample, and a different value at a time already held is dropped, as
-/// Prometheus does. Runs read each series' samples in strictly increasing
-/// time (a counter's state refuses a repeated time).
-fn time_ordered(
-    mut rows: Vec<(&'static Series, i64, f64)>,
-) -> impl Iterator<Item = (&'static Series, i64, f64)> {
-    rows.sort_by_key(|row| (row.1, row.0.id));
-    rows.dedup_by_key(|row| (row.1, row.0.id));
-    rows.into_iter()
-}
-
-/// Whether `chunk` (in time order) holds a sample of a series at the time
-/// `pane` (its chunks in time order) ends with that the pane holds
-/// already: the pane is then merged in time order, which keeps it once.
-/// Only the rows at that time are visited.
-fn repeats_newest(pane: &Pane, chunk: &Chunk) -> bool {
-    let time = chunk.time_bounds_ms.0;
-    if pane.last().is_none_or(|last| last.time_bounds_ms.1 != time) {
-        return false;
-    }
-    /// The series of `chunk`'s rows at `time`, visiting `rows` (indices)
-    /// until a row at another time.
-    fn series_at<'a>(
-        chunk: &'a Chunk,
-        time: i64,
-        rows: impl Iterator<Item = usize> + 'a,
-    ) -> impl Iterator<Item = u32> + 'a {
-        rows.take_while(move |&row| chunk.time.value(row) == time)
-            .map(|row| chunk.series[chunk.codes.value(row) as usize].id)
-    }
-    let new: ahash::HashSet<u32> = series_at(chunk, time, 0..chunk.len()).collect();
-    pane.iter()
-        .rev()
-        .take_while(|held| held.time_bounds_ms.1 == time)
-        .any(|held| series_at(held, time, (0..held.len()).rev()).any(|id| new.contains(&id)))
 }
 
 /// Samples and bytes of `pane`'s chunks.
@@ -525,6 +487,41 @@ impl RawData {
         Self::for_metrics(self.by_metric.keys(), self.pane_width_ms)
     }
 
+    /// The width of the panes samples are kept in.
+    pub fn pane_width_ms(&self) -> i64 {
+        self.pane_width_ms
+    }
+
+    /// The `(series id, time)` of each sample of `metric` held in the pane
+    /// ending at `pane_end` (columnar or compressed).
+    pub fn sample_times(&self, metric: &str, pane_end: i64) -> Vec<(u32, i64)> {
+        let Some(metric) = self.by_metric.get(metric) else {
+            return Vec::new();
+        };
+        let times = |(series, time, _): (&'static Series, i64, f64)| (series.id, time);
+        if let Some(pane) = metric.panes.get(&pane_end) {
+            return pane
+                .iter()
+                .flat_map(|chunk| chunk.rows())
+                .map(times)
+                .collect();
+        }
+        metric
+            .compressed
+            .range(pane_end..)
+            .next()
+            .filter(|(_, block)| block.first_end() <= pane_end)
+            .map(|(_, block)| {
+                block
+                    .rows()
+                    .into_iter()
+                    .filter(|row| window_end(row.1, self.pane_width_ms) == pane_end)
+                    .map(times)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Whether some `Scan` reads `metric`.
     pub fn reads(&self, metric: &str) -> bool {
         self.by_metric.contains_key(metric)
@@ -532,11 +529,10 @@ impl RawData {
 
     /// Appends `samples`, in order, as one chunk per metric and pane;
     /// samples of a metric no `Scan` reads are not stored. A pane's rows
-    /// stay in time order (runs read a series' samples in strictly
-    /// increasing time): rows older than the pane's newest, out of order
-    /// among themselves (a late sample), or repeating a series' sample at
-    /// the pane's newest time (a retry) make the pane one chunk sorted by
-    /// time, each series' sample at one time kept once ([`time_ordered`]).
+    /// stay in time order (runs read a series' samples in time order): rows
+    /// older than the pane's newest, or out of order among themselves (a
+    /// late sample), make the pane one chunk sorted by time, equal times in
+    /// arrival order.
     pub fn append(&mut self, samples: &[RawSample]) {
         // Grouped by the interned metric ([`Series::metric_key`]), not by
         // comparing names; a request's samples mostly run in one group.
@@ -583,28 +579,28 @@ impl RawData {
                 }
             }
             let pane = metric.panes.entry(pane_end).or_default();
-            // Rows out of order among themselves are sorted; rows older
-            // than the pane's newest, or repeating a sample at its newest
-            // time, make the pane unsorted: its chunks are merged in time
-            // order when read or sealed, not here per request.
+            // Rows out of order among themselves are sorted (equal times in
+            // arrival order); rows older than the pane's newest make the
+            // pane unsorted: its chunks are merged in time order when read
+            // or sealed, not here per request.
             let sorted = rows
                 .windows(2)
                 .all(|pair| pair[0].timestamp_ms <= pair[1].timestamp_ms);
             let chunk = if sorted {
                 Chunk::new(rows.iter().map(|s| (s.labels, s.timestamp_ms, s.value)))
             } else {
-                Chunk::new(time_ordered(
-                    rows.iter()
-                        .map(|s| (s.labels, s.timestamp_ms, s.value))
-                        .collect(),
-                ))
+                let mut rows: Vec<(&'static Series, i64, f64)> = rows
+                    .iter()
+                    .map(|s| (s.labels, s.timestamp_ms, s.value))
+                    .collect();
+                rows.sort_by_key(|row| row.1);
+                Chunk::new(rows.into_iter())
             };
             let Some(chunk) = chunk else { continue };
             if metric.unsorted.contains_key(&pane_end)
                 || pane
                     .last()
                     .is_some_and(|last| last.time_bounds_ms.1 > chunk.time_bounds_ms.0)
-                || repeats_newest(pane, &chunk)
             {
                 metric.unsorted.insert(pane_end, Arc::default());
             }
@@ -631,16 +627,13 @@ impl RawData {
                     let (before, after) = match unsorted.remove(&end) {
                         // A read merged it already.
                         Some(once) if once.get().is_some_and(Option::is_some) => {
-                            let before = pane_totals(pane);
+                            let (_, before) = pane_totals(pane);
                             *pane = once.get().cloned().flatten().into_iter().collect();
-                            (before, pane_totals(pane))
+                            (before, pane_totals(pane).1)
                         }
                         unsorted => compact(pane, unsorted.is_some()),
                     };
-                    // A sample sent again is kept once: the pane may hold
-                    // fewer samples.
-                    self.samples = self.samples - before.0 + after.0;
-                    self.bytes = self.bytes - before.1 + after.1;
+                    self.bytes = self.bytes - before + after;
                 }
             };
             for end in late {
@@ -2593,7 +2586,8 @@ mod tests {
 
     /// Requests out of time order (concurrent senders) each add a chunk of
     /// their own rather than rebuilding the pane: reads return exactly the
-    /// rows, in the order, one pane sorted by time and series returns, before and after sealing, and after a late request
+    /// rows, in the order, one pane sorted by time (equal times in arrival
+    /// order) returns, before and after sealing, and after a late request
     /// into a sealed pane; sealing leaves one chunk per pane.
     #[test]
     fn out_of_order_requests_read_as_one_sorted_pane() {
@@ -2626,12 +2620,10 @@ mod tests {
                 .all(|chunk| after.iter().any(|kept| Arc::ptr_eq(chunk, kept))));
         }
         // What the pane held when each request rebuilt it: every row so
-        // far, stably sorted by time and series, a series' sample at one
-        // time once (the late request repeats one at 9.1 s).
+        // far, stably sorted by time.
         let sorted_pane = |requests: &[Vec<RawSample>]| {
             let mut all: Vec<RawSample> = requests.iter().flatten().cloned().collect();
-            all.sort_by_key(|sample| (sample.timestamp_ms, sample.labels.id));
-            all.dedup_by_key(|sample| (sample.timestamp_ms, sample.labels.id));
+            all.sort_by_key(|sample| sample.timestamp_ms);
             let mut reference = RawData::for_metrics(&["m_store_test".to_string()], 5_000);
             reference.append(&all);
             reference
@@ -2672,45 +2664,6 @@ mod tests {
         );
         raw.seal_through(20_000);
         same(&raw, &sorted_pane(&requests), "sealed again");
-    }
-
-    /// A sample sent again (a retry), in a later request at the time the
-    /// pane ends with or older, or with another value, is read once, with
-    /// the first value, before and after sealing; another series' sample
-    /// at the same time is kept.
-    #[test]
-    fn a_sample_sent_again_is_read_once() {
-        let schema = schema();
-        let [a, b] = [
-            intern_pairs(&[("__name__", "m_store_test"), ("job", "a"), ("i", "1")]),
-            intern_pairs(&[("__name__", "m_store_test"), ("job", "b"), ("i", "2")]),
-        ];
-        let sample = |labels, timestamp_ms, value| RawSample {
-            labels,
-            timestamp_ms,
-            value,
-        };
-        let mut raw = RawData::for_metrics(&["m_store_test".to_string()], 10_000);
-        raw.append(&[sample(a, 2_000, 1.0), sample(a, 8_000, 2.0)]);
-        raw.append(&[sample(a, 8_000, 2.0), sample(b, 8_000, 5.0)]);
-        raw.append(&[sample(a, 2_000, 1.0)]);
-        raw.append(&[sample(a, 8_000, 3.0)]);
-        let mut reference = RawData::for_metrics(&["m_store_test".to_string()], 10_000);
-        reference.append(&[
-            sample(a, 2_000, 1.0),
-            sample(a, 8_000, 2.0),
-            sample(b, 8_000, 5.0),
-        ]);
-        let read = |raw: &RawData| -> Vec<String> {
-            read_rows(raw, &schema, None, None)
-                .iter()
-                .map(|row| format!("{row:?}"))
-                .collect()
-        };
-        assert_eq!(read(&raw), read(&reference));
-        raw.seal_through(10_000);
-        assert_eq!(read(&raw), read(&reference));
-        assert_eq!((raw.len(), raw.bytes()), walked_totals(&raw));
     }
 
     /// Compresses the test metric's panes through `through_ms`, here and
