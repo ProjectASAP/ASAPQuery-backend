@@ -224,9 +224,8 @@ impl CompiledQueries {
         let Some(cache) = views.window_cache() else {
             return;
         };
-        for (view, idle) in self.reader_intervals.note(root, time_ms) {
-            cache.set_view_idle(view, idle);
-        }
+        self.reader_intervals
+            .note(root, time_ms, |view, idle| cache.set_view_idle(view, idle));
     }
 
     /// The planned queries the engine cannot run, with why.

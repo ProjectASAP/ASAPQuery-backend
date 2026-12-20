@@ -53,18 +53,26 @@ impl ReaderIntervals {
 
     /// Notes `root` evaluated at `time_ms` (an instant query's time, a
     /// range query's end). When that is after its newest evaluation, its
-    /// interval becomes the gap between the two, and each view it reads
-    /// gets its idle time: twice the interval of its slowest reader whose
-    /// twice is at most [`MAX_VIEW_IDLE`] (`None`: no such reader). An
-    /// evaluation at or before the newest (a repeat, or another client's
-    /// older time) changes nothing and returns nothing.
+    /// interval becomes the gap between the two; when that changed its
+    /// interval, `set_view_idle` gets each view it reads with its idle
+    /// time: twice the interval of its slowest reader whose twice is at
+    /// most [`MAX_VIEW_IDLE`] (`None`: no such reader). It is called under
+    /// the lock, so concurrent notes set each view in the order they
+    /// computed it. An evaluation at or before the newest (a repeat, or
+    /// another client's older time), or one at the same interval, sets
+    /// nothing.
+    ///
+    /// A query no longer asked keeps its last interval: a view it shares
+    /// with faster queries keeps the longer idle time (at most
+    /// [`MAX_VIEW_IDLE`]) for as long as the plan is installed.
     pub(crate) fn note(
         &self,
         root: PhysicalASAPNodeId,
         time_ms: i64,
-    ) -> Vec<(PhysicalASAPNodeId, Option<Duration>)> {
+        mut set_view_idle: impl FnMut(PhysicalASAPNodeId, Option<Duration>),
+    ) {
         let Some(views_read) = self.views_read.get(&root) else {
-            return Vec::new();
+            return;
         };
         let mut evaluations = self.evaluations.lock().unwrap_or_else(|e| e.into_inner());
         let evaluation = evaluations.entry(root).or_insert(QueryEvaluations {
@@ -72,22 +80,23 @@ impl ReaderIntervals {
             latest_interval_ms: None,
         });
         if time_ms <= evaluation.newest_evaluation_ms {
-            return Vec::new();
+            return;
         }
-        evaluation.latest_interval_ms = Some(time_ms - evaluation.newest_evaluation_ms);
+        let interval_ms = Some(time_ms - evaluation.newest_evaluation_ms);
         evaluation.newest_evaluation_ms = time_ms;
-        views_read
-            .iter()
-            .map(|&view| {
-                let idle = self.readers[&view]
-                    .iter()
-                    .filter_map(|reader| evaluations.get(reader)?.latest_interval_ms)
-                    .map(|interval_ms| Duration::from_millis(2 * interval_ms as u64))
-                    .filter(|idle| *idle <= MAX_VIEW_IDLE)
-                    .max();
-                (view, idle)
-            })
-            .collect()
+        if evaluation.latest_interval_ms == interval_ms {
+            return;
+        }
+        evaluation.latest_interval_ms = interval_ms;
+        for &view in views_read {
+            let idle = self.readers[&view]
+                .iter()
+                .filter_map(|reader| evaluations.get(reader)?.latest_interval_ms)
+                .map(|interval_ms| Duration::from_millis((interval_ms as u64).saturating_mul(2)))
+                .filter(|idle| *idle <= MAX_VIEW_IDLE)
+                .max();
+            set_view_idle(view, idle);
+        }
     }
 }
 
@@ -102,20 +111,32 @@ mod tests {
         ReaderIntervals::new(HashMap::from([(10, vec![1, 2]), (11, vec![1])]))
     }
 
+    /// The views `note` sets, with their idle times.
+    fn note(
+        intervals: &ReaderIntervals,
+        root: PhysicalASAPNodeId,
+        time_ms: i64,
+    ) -> Vec<(PhysicalASAPNodeId, Option<Duration>)> {
+        let mut set = Vec::new();
+        intervals.note(root, time_ms, |view, idle| set.push((view, idle)));
+        set
+    }
+
     fn secs(s: u64) -> Option<Duration> {
         Some(Duration::from_secs(s))
     }
 
     /// A query evaluated every minute keeps its views for twice that; its
-    /// first evaluation sets nothing.
+    /// first evaluation, and one at the same interval again, set nothing.
     #[test]
     fn twice_the_interval_between_evaluations() {
         let intervals = intervals();
-        assert_eq!(intervals.note(10, 4 * MINUTE), vec![]);
+        assert_eq!(note(&intervals, 10, 4 * MINUTE), vec![]);
         assert_eq!(
-            intervals.note(10, 5 * MINUTE),
+            note(&intervals, 10, 5 * MINUTE),
             vec![(1, secs(120)), (2, secs(120))]
         );
+        assert_eq!(note(&intervals, 10, 6 * MINUTE), vec![]);
     }
 
     /// The newest interval counts, not the longest: one long gap (a paused
@@ -123,20 +144,20 @@ mod tests {
     #[test]
     fn the_newest_interval_replaces_an_older_longer_one() {
         let intervals = intervals();
-        intervals.note(10, 0);
-        assert_eq!(intervals.note(10, 10 * MINUTE)[1], (2, secs(1200)));
-        assert_eq!(intervals.note(10, 11 * MINUTE)[1], (2, secs(120)));
+        note(&intervals, 10, 0);
+        assert_eq!(note(&intervals, 10, 10 * MINUTE)[1], (2, secs(1200)));
+        assert_eq!(note(&intervals, 10, 11 * MINUTE)[1], (2, secs(120)));
     }
 
     /// A view read by two queries waits for the slower one.
     #[test]
     fn a_view_waits_for_its_slowest_reader() {
         let intervals = intervals();
-        intervals.note(11, 0);
-        intervals.note(11, 10 * MINUTE);
-        intervals.note(10, 9 * MINUTE);
+        note(&intervals, 11, 0);
+        note(&intervals, 11, 10 * MINUTE);
+        note(&intervals, 10, 9 * MINUTE);
         assert_eq!(
-            intervals.note(10, 10 * MINUTE),
+            note(&intervals, 10, 10 * MINUTE),
             vec![(1, secs(1200)), (2, secs(120))]
         );
     }
@@ -146,11 +167,11 @@ mod tests {
     #[test]
     fn a_reader_slower_than_the_cap_raises_nothing() {
         let intervals = intervals();
-        intervals.note(10, 0);
-        intervals.note(11, 0);
-        intervals.note(11, MINUTE);
+        note(&intervals, 10, 0);
+        note(&intervals, 11, 0);
+        note(&intervals, 11, MINUTE);
         assert_eq!(
-            intervals.note(10, 120 * MINUTE),
+            note(&intervals, 10, 120 * MINUTE),
             vec![(1, secs(120)), (2, None)]
         );
     }
@@ -160,9 +181,9 @@ mod tests {
     #[test]
     fn equal_or_earlier_times_are_ignored() {
         let intervals = intervals();
-        intervals.note(10, 5 * MINUTE);
-        assert_eq!(intervals.note(10, 5 * MINUTE), vec![]);
-        assert_eq!(intervals.note(10, 2 * MINUTE), vec![]);
-        assert_eq!(intervals.note(10, 6 * MINUTE)[1], (2, secs(120)));
+        note(&intervals, 10, 5 * MINUTE);
+        assert_eq!(note(&intervals, 10, 5 * MINUTE), vec![]);
+        assert_eq!(note(&intervals, 10, 2 * MINUTE), vec![]);
+        assert_eq!(note(&intervals, 10, 6 * MINUTE)[1], (2, secs(120)));
     }
 }
