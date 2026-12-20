@@ -246,6 +246,27 @@ async fn a_late_sample_merges_into_its_closed_window_on_any_shard_count() {
     }
 }
 
+/// Samples sent twice (a sender's retry) in separate requests count once,
+/// as in Prometheus, over one shard or eight: `sum_over_time` does not add
+/// a resent sample again.
+#[tokio::test(flavor = "multi_thread")]
+async fn samples_sent_twice_count_once() {
+    for shards in [1, 8] {
+        let (app, state) = data_plane(shards);
+        write_seconds(&app, 0..64, 1..=30).await;
+        write_seconds(&app, 0..64, 21..=40).await;
+        common::barrier(&app, 40_000).await;
+        for time_s in [30, 40] {
+            assert_eq!(
+                common::per_job(&answer(&app, time_s).await),
+                expected(time_s),
+                "{shards} shards, at {time_s} s"
+            );
+        }
+        assert_eq!(state.engine.stats().samples_dropped_late, 0);
+    }
+}
+
 /// A sample of a closed window already past its view's retention (30 s
 /// plus the 60 s margin) has no window to merge into: it is dropped and
 /// counted, and the answers stay as they were.
@@ -762,6 +783,47 @@ async fn a_late_counter_sample_recomputes_its_window_from_the_raw_samples() {
     let (status, after) = status_and_answer_of(&app, COUNTER_QUERY, 30_000).await;
     assert_eq!(status, StatusCode::OK, "{after}");
     assert_eq!(after, on_time, "{:?}", state.engine.stats());
+    assert_eq!(state.engine.stats().samples_dropped_late, 0);
+}
+
+/// A counter data plane with no forwarding.
+fn counter_data_plane() -> (Router, Arc<DataPlane>) {
+    let state = Arc::new(
+        DataPlane::with_options(
+            counter_plan_json(),
+            "http://127.0.0.1:1".into(),
+            common::no_forward_options(),
+        )
+        .unwrap(),
+    );
+    (router(state.clone()), state)
+}
+
+/// A counter sample sent twice (a sender's retry) is one sample, as in
+/// Prometheus: on time in two requests, and again after its window closed,
+/// the window answers as if it came once, and nothing is dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_counter_sample_sent_twice_is_one_sample() {
+    let samples = [(2_000, 10.0), (5_000, 3.0), (8_000, 12.0), (35_000, 20.0)];
+    let (app, _) = counter_data_plane();
+    write_counter(&app, &samples).await;
+    common::barrier(&app, 40_000).await;
+    let (status, once) = status_and_answer_of(&app, COUNTER_QUERY, 30_000).await;
+    assert_eq!(status, StatusCode::OK, "{once}");
+
+    let (app, state) = counter_data_plane();
+    write_counter(&app, &samples[..3]).await;
+    write_counter(&app, &samples[1..]).await;
+    common::barrier(&app, 40_000).await;
+    let (status, on_time) = status_and_answer_of(&app, COUNTER_QUERY, 30_000).await;
+    assert_eq!(status, StatusCode::OK, "{on_time}");
+    assert_eq!(on_time, once, "{:?}", state.engine.stats());
+    // Sent again once its window (0, 10] closed: a late duplicate.
+    write_counter(&app, &samples[1..3]).await;
+    common::barrier(&app, 40_000).await;
+    let (status, late) = status_and_answer_of(&app, COUNTER_QUERY, 30_000).await;
+    assert_eq!(status, StatusCode::OK, "{late}");
+    assert_eq!(late, once, "{:?}", state.engine.stats());
     assert_eq!(state.engine.stats().samples_dropped_late, 0);
 }
 
