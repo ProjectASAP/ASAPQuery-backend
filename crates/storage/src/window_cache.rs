@@ -61,7 +61,9 @@ struct Inner {
     /// finishes.
     removed_while_loading: HashSet<WindowKey>,
     /// Views whose windows stay longer than the cache's idle time without
-    /// a read ([`WindowCache::keep_view_idle`]).
+    /// a read ([`WindowCache::set_view_idle`]), by the installed plan's
+    /// view ids: a data plane installs one plan, and installing another
+    /// in the same process would have to clear it.
     view_idle: HashMap<PhysicalASAPNodeId, Duration>,
 }
 
@@ -170,24 +172,27 @@ impl WindowCache {
     }
 
     /// This cache, where a view's windows not read for its idle time
-    /// ([`Self::keep_view_idle`]) leave rather than after the cache's idle
+    /// ([`Self::set_view_idle`]) leave rather than after the cache's idle
     /// time, when that is longer.
     pub fn idle_from_readers(mut self) -> Self {
         self.idle_from_readers = true;
         self
     }
 
-    /// Keeps `view`'s windows until they go at least `idle` without a
-    /// read (the longest such time asked for the view), when the cache
-    /// takes idle times from readers ([`Self::idle_from_readers`]); a time
-    /// shorter than the cache's changes nothing.
-    pub fn keep_view_idle(&self, view: PhysicalASAPNodeId, idle: Duration) {
-        if !self.idle_from_readers || self.idle.is_none_or(|default| idle <= default) {
+    /// Sets how long `view`'s windows stay without a read: `idle` when it
+    /// is longer than the cache's idle time, otherwise (or `None`) the
+    /// cache's. Nothing when the cache does not take idle times from
+    /// readers ([`Self::idle_from_readers`]: an explicit idle time, or
+    /// none).
+    pub fn set_view_idle(&self, view: PhysicalASAPNodeId, idle: Option<Duration>) {
+        let Some(default) = self.idle.filter(|_| self.idle_from_readers) else {
             return;
-        }
+        };
         let mut inner = self.lock();
-        let kept = inner.view_idle.entry(view).or_insert(idle);
-        *kept = (*kept).max(idle);
+        match idle.filter(|idle| *idle > default) {
+            Some(idle) => inner.view_idle.insert(view, idle),
+            None => inner.view_idle.remove(&view),
+        };
     }
 
     /// The budget (`None`: none).
@@ -391,7 +396,8 @@ mod tests {
 
     /// A view kept for 120 s keeps its windows past the cache's 60 s idle
     /// time, until 120 s without a read; other views' windows leave after
-    /// 60 s, and a shorter time than the cache's changes nothing.
+    /// 60 s, a shorter time than the cache's changes nothing, and an
+    /// explicit idle time (or none) ignores the views' times.
     #[test]
     fn a_view_kept_longer_leaves_after_its_own_idle_time() {
         let view_key = |view, end_ms| WindowKey {
@@ -400,8 +406,8 @@ mod tests {
             revision: 0,
         };
         let cache = WindowCache::new(None, Some(Duration::from_secs(60))).idle_from_readers();
-        cache.keep_view_idle(1, Duration::from_secs(120));
-        cache.keep_view_idle(2, Duration::from_secs(10));
+        cache.set_view_idle(1, Some(Duration::from_secs(120)));
+        cache.set_view_idle(2, Some(Duration::from_secs(10)));
         let t0 = Instant::now();
         for view in [1, 2, 3] {
             cache.insert(view_key(view, 0), batches(), 100, t0);
@@ -413,12 +419,30 @@ mod tests {
         cache.evict_idle(t0 + Duration::from_secs(121));
         assert_eq!(cache.stats().entries, 0);
 
-        // Without idle times from readers, every view leaves after 60 s.
-        let cache = WindowCache::new(None, Some(Duration::from_secs(60)));
-        cache.keep_view_idle(1, Duration::from_secs(120));
+        // Set back to `None` (no reader slower than the cache allows), the
+        // view leaves after 60 s again.
+        let cache = WindowCache::new(None, Some(Duration::from_secs(60))).idle_from_readers();
+        cache.set_view_idle(1, Some(Duration::from_secs(120)));
+        cache.set_view_idle(1, None);
         cache.insert(view_key(1, 0), batches(), 100, t0);
         cache.evict_idle(t0 + Duration::from_secs(61));
         assert_eq!(cache.stats().entries, 0);
+
+        // An explicit idle time (`--view-cache-idle-ms 60000`): every view
+        // leaves after 60 s.
+        let cache = WindowCache::new(None, Some(Duration::from_secs(60)));
+        cache.set_view_idle(1, Some(Duration::from_secs(120)));
+        cache.insert(view_key(1, 0), batches(), 100, t0);
+        cache.evict_idle(t0 + Duration::from_secs(61));
+        assert_eq!(cache.stats().entries, 0);
+
+        // No idle time (`--view-cache-idle-ms 0`): nothing leaves, whatever
+        // a view's readers ask.
+        let cache = WindowCache::new(None, None).idle_from_readers();
+        cache.set_view_idle(1, Some(Duration::from_secs(120)));
+        cache.insert(view_key(1, 0), batches(), 100, t0);
+        cache.evict_idle(t0 + Duration::from_secs(3600));
+        assert_eq!(cache.stats().entries, 1);
     }
 
     /// A window removed (past retention) while its decode is in flight is

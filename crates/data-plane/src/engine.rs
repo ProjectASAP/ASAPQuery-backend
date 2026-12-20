@@ -106,10 +106,10 @@ pub struct EngineOptions {
     /// `memory.max`, or no budget without a limit.
     pub view_cache_max_bytes: Option<u64>,
     /// A cached window not read for this long leaves the cache. `None`:
-    /// [`DEFAULT_VIEW_CACHE_IDLE_MS`], or for a view twice the longest
-    /// interval between evaluations of a query reading it when that is
-    /// longer (at most 30 min), so a window stays until that query's next
-    /// read; `Some(0)`: never (every window stays decoded, as before
+    /// [`DEFAULT_VIEW_CACHE_IDLE_MS`], or for a view twice the newest
+    /// interval between evaluations of the slowest query reading it, when
+    /// that is longer and at most 30 min, so a window stays until that
+    /// query's next read; `Some(0)`: never (every window stays decoded, as before
     /// tiering).
     pub view_cache_idle_ms: Option<u64>,
     /// Each refresh group's view file rolls to a new segment every this

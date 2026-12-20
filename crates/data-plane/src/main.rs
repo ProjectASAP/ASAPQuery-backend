@@ -200,9 +200,9 @@ struct Args {
     #[arg(long)]
     view_cache_max_bytes: Option<u64>,
     /// A decoded window not read for this long leaves memory (0: never).
-    /// Default: 60 s, or for a view twice the longest interval between
-    /// evaluations of a query reading it when that is longer (at most
-    /// 30 min).
+    /// Default: 60 s, or for a view twice the newest interval between
+    /// evaluations of the slowest query reading it, when that is longer
+    /// and at most 30 min.
     #[arg(long)]
     view_cache_idle_ms: Option<u64>,
     /// Milliseconds of windows per view file segment; segments past every

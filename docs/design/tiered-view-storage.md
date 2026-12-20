@@ -182,11 +182,12 @@ The window cache decides which `Stored` windows stay decoded:
    (second chance) evicts entries whose bit is clear. An entry not read
    for `--view-cache-idle-ms` is evicted even when the budget has room.
    The default is 60 s, four 15 s dashboard refreshes, raised per view to
-   twice the longest interval between evaluation times of a query reading
-   it (at most 30 min): the installed plan does not carry its queries'
-   intervals, so the query engine measures them, and a periodic query
-   repeating exactly every 60 s would otherwise find its windows evicted
-   just before each evaluation. A window read by every evaluation never
+   twice the newest interval between evaluation times of the slowest query
+   reading it, when that is at most 30 min (a slower query decodes its
+   windows again at each evaluation): the installed plan does not carry
+   its queries' intervals, so the query engine measures them, and a
+   periodic query repeating exactly every 60 s would otherwise find its
+   windows evicted just before each evaluation. A window read by every evaluation never
    goes idle.
 3. **Budget.** When the cache holds more than `--view-cache-max-bytes`
    (counted with the bytes `ViewStore::append` already records per window,

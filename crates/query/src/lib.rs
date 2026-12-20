@@ -22,8 +22,7 @@
 //! on the `query-N` workers ([`workers`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use asap_executor::physical_planner::{compile, CompiledPhysicalDAG};
 use asap_executor::planner::ir::properties::ExecutionTiming;
@@ -40,9 +39,11 @@ use futures::StreamExt;
 use internal_metrics::QueryMetrics;
 use storage::store::{PublishedStore, QueryTimeResults, RawReads, RawShards, RunStore, ViewStore};
 
+use crate::reader_intervals::ReaderIntervals;
 use crate::result_cache::ResultCache;
 
 mod engine;
+mod reader_intervals;
 pub mod result_cache;
 pub mod workers;
 
@@ -101,19 +102,10 @@ pub struct CompiledQueries {
     reads_raw_data: BTreeSet<PhysicalASAPNodeId>,
     /// Final answers of the query roots by evaluation time; `None`: off.
     result_cache: Option<ResultCache>,
-    /// Each query root's materialized views: those its run, or a shared
-    /// node's run below it, reads.
-    views_read: HashMap<PhysicalASAPNodeId, Vec<PhysicalASAPNodeId>>,
-    /// Per query root, its newest evaluation time and the longest interval
-    /// between two of its evaluations so far, in ms.
-    evaluations: Mutex<HashMap<PhysicalASAPNodeId, (i64, i64)>>,
+    /// The query roots' repeat intervals, which set how long the views
+    /// they read stay decoded.
+    reader_intervals: ReaderIntervals,
 }
-
-/// The longest a view's decoded windows wait for their next read
-/// ([`CompiledQueries::note_evaluation`]): a query repeating less often
-/// than every 15 minutes decodes its windows again at each evaluation
-/// rather than holding them in memory in between.
-const MAX_VIEW_IDLE: Duration = Duration::from_secs(30 * 60);
 
 impl CompiledQueries {
     /// Compiles each query's root of `plan`, whose views are `views`, and
@@ -195,14 +187,15 @@ impl CompiledQueries {
             .into_iter()
             .filter_map(|(node, run)| Some((node, run.ok()?)))
             .collect();
-        let views_read = dag
-            .roots
-            .iter()
-            .map(|&root| {
-                let read = slots_read(dag, views, root);
-                (root, read.iter().map(|view| view.node_id).collect())
-            })
-            .collect();
+        let reader_intervals = ReaderIntervals::new(
+            dag.roots
+                .iter()
+                .map(|&root| {
+                    let read = slots_read(dag, views, root);
+                    (root, read.iter().map(|view| view.node_id).collect())
+                })
+                .collect(),
+        );
         Ok(Self {
             unexecutable,
             runnable: runnable_roots,
@@ -213,43 +206,26 @@ impl CompiledQueries {
             limits,
             reads_raw_data,
             result_cache,
-            views_read,
-            evaluations: Mutex::default(),
+            reader_intervals,
         })
     }
 
     /// Notes `root` evaluated at `time_ms` (an instant query's time, a
     /// range query's end), so that each view it reads keeps its decoded
     /// windows until after the next evaluation of the slowest query
-    /// reading it: twice the longest interval between two evaluations of
-    /// such a query, at most [`MAX_VIEW_IDLE`]
-    /// ([`storage::window_cache::WindowCache::keep_view_idle`]). Periodic
-    /// queries often repeat exactly at the cache's default idle time, so
-    /// without it a window would leave just before each next read.
+    /// reading it ([`ReaderIntervals::note`],
+    /// [`storage::window_cache::WindowCache::set_view_idle`]).
     pub(crate) fn note_evaluation(
         &self,
         root: PhysicalASAPNodeId,
         time_ms: i64,
         views: &ViewStore,
     ) {
-        let (Some(cache), Some(views_read)) = (views.window_cache(), self.views_read.get(&root))
-        else {
+        let Some(cache) = views.window_cache() else {
             return;
         };
-        let longest_interval_ms = {
-            let mut evaluations = self.evaluations.lock().unwrap_or_else(|e| e.into_inner());
-            let (newest_ms, longest_ms) = evaluations.entry(root).or_insert((time_ms, 0));
-            let interval_ms = time_ms - *newest_ms;
-            *newest_ms = (*newest_ms).max(time_ms);
-            if interval_ms <= *longest_ms {
-                return;
-            }
-            *longest_ms = interval_ms;
-            interval_ms
-        };
-        let idle = Duration::from_millis(2 * longest_interval_ms as u64).min(MAX_VIEW_IDLE);
-        for &view in views_read {
-            cache.keep_view_idle(view, idle);
+        for (view, idle) in self.reader_intervals.note(root, time_ms) {
+            cache.set_view_idle(view, idle);
         }
     }
 
