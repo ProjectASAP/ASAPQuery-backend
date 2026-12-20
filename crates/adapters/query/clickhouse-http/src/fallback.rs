@@ -12,7 +12,8 @@ use reqwest::header::{self, HeaderName, HeaderValue};
 
 /// Sends queries to one ClickHouse server's HTTP interface.
 pub struct ClickHouseHttpFallback {
-    /// `<base URL>/?database=<database>`, where every query is posted.
+    /// `<base URL>/?database=<database>` (and the settings it runs
+    /// queries with), where every query is posted.
     query_url: String,
     client: reqwest::Client,
 }
@@ -29,6 +30,15 @@ impl ClickHouseHttpFallback {
                 .timeout(timeout)
                 .build()
                 .expect("reqwest client with only a timeout set"),
+        }
+    }
+
+    /// The same server's client that runs every query read-only (the
+    /// `readonly` setting), as ClickHouse runs a query sent by `GET`.
+    pub fn read_only(&self) -> Self {
+        Self {
+            query_url: format!("{}&readonly=1", self.query_url),
+            client: self.client.clone(),
         }
     }
 }

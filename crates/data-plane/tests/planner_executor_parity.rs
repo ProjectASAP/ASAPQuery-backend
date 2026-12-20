@@ -43,7 +43,7 @@ use asap_planner::{InstallablePlan, PlanningWorkload};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use control_plane::{plan_workload, DeploymentInputs};
+use control_plane::{plan_workload, DeploymentInputs, SqlTable};
 use data_plane::engine::EngineOptions;
 use data_plane::{router, DataPlane, EXECUTION_HEADER};
 use futures::{executor::block_on, StreamExt};
@@ -52,6 +52,7 @@ use precompute::engine::PrecomputeMode;
 use precompute::ingestion::{IngestionOptions, WallClock};
 use prometheus_remote_write::{Label, Sample, TimeSeries};
 use serde_json::Value as Json;
+use storage::store::stored_metric;
 use tower::ServiceExt;
 
 /// The evaluation time: a whole hour in the past, on every window grid.
@@ -76,20 +77,16 @@ fn workloads() -> Vec<(String, PlanningWorkload)> {
     common::workloads(&std::env::var("PARITY_WORKLOAD").unwrap_or_default())
 }
 
-/// Every metric the plan scans, with the union of its `Scan`s' columns.
-fn scanned_schemas(plan: &InstallablePlan) -> BTreeMap<String, Schema> {
-    let mut schemas: BTreeMap<String, Schema> = BTreeMap::new();
+/// Every source the plan scans (a metric, or a SQL table over the metric
+/// of its name), with the union of its `Scan`s' columns.
+fn scanned_schemas(plan: &InstallablePlan) -> BTreeMap<Source, Schema> {
+    let mut schemas: BTreeMap<Source, Schema> = BTreeMap::new();
     for node in &plan.dag.nodes {
-        let Operator::NonASAP(NonASAPOp::Scan {
-            source: Source::TimeSeries { metric },
-            schema,
-            ..
-        }) = &node.payload
-        else {
+        let Operator::NonASAP(NonASAPOp::Scan { source, schema, .. }) = &node.payload else {
             continue;
         };
         let known = schemas
-            .entry(metric.clone())
+            .entry(source.clone())
             .or_insert_with(|| schema.clone());
         for field in &schema.fields {
             if !known.fields.iter().any(|f| f.name == field.name) {
@@ -132,11 +129,12 @@ fn points(plan: &InstallablePlan, start_ms: i64) -> Vec<Point> {
         state ^= state << 17;
         (state >> 11) as f64 / (1u64 << 53) as f64
     };
-    for metric in scanned_schemas(plan).keys() {
+    for source in scanned_schemas(plan).keys() {
+        let metric = stored_metric(source);
         let counter = metric.ends_with("_total");
         for series in 0..SERIES {
             let mut labels: Labels = [
-                ("__name__", metric.clone()),
+                ("__name__", metric.to_string()),
                 ("job", format!("job{}", series % 3)),
                 ("instance", format!("i{series}")),
                 ("region", format!("r{}", series % 2)),
@@ -412,11 +410,11 @@ async fn served_range(
 
 fn raw_tables(plan: &InstallablePlan, points: &[Point]) -> InMemoryDataStore {
     let mut store = InMemoryDataStore::default();
-    for (metric, schema) in scanned_schemas(plan) {
+    for (source, schema) in scanned_schemas(plan) {
         let schema = Arc::new(schema);
         let rows = points
             .iter()
-            .filter(|p| p.labels["__name__"] == metric)
+            .filter(|p| p.labels["__name__"] == stored_metric(&source))
             .map(|point| {
                 schema
                     .fields
@@ -440,7 +438,6 @@ fn raw_tables(plan: &InstallablePlan, points: &[Point]) -> InMemoryDataStore {
             })
             .collect();
         let batch = Batch::try_new(schema.clone(), rows).unwrap();
-        let source = Source::TimeSeries { metric };
         store = store
             .with_appended_raw_data(source.clone(), schema, None)
             .unwrap();
@@ -1185,4 +1182,258 @@ async fn push_precompute_stores_the_window_paths_view_rows() {
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     assert!(compared_views >= 20, "only {compared_views} views compared");
+}
+
+// ── ClickHouse SQL: ASAPQuery's SQL shapes ─────────────────────────────
+
+/// ASAPQuery's SQL shapes over the table `cpu_usage` (`tests/sql/`), each
+/// over a trailing 10 s window written `BETWEEN DATEADD(s, -10, NOW()) AND
+/// NOW()` (or half-open), and the tables they read.
+fn sql_workload() -> (PlanningWorkload, Vec<SqlTable>) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sql");
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+    (
+        serde_json::from_str(&read("clickhouse-sql-shapes.json")).unwrap(),
+        serde_json::from_str(&read("tables.json")).unwrap(),
+    )
+}
+
+/// The label `L1` of each of the ten `cpu_usage` series: four, three, two
+/// and one series per value, so no two values have as many rows.
+const SQL_L1: [&str; 10] = ["a", "a", "a", "a", "b", "b", "b", "c", "c", "d"];
+
+/// Ten series of `cpu_usage` (labels `L1` to `L4`), a sample every second
+/// half a second after it, so no sample is on a window's bound, from
+/// `start_ms` through the evaluation, with pseudo-random values, some
+/// negative.
+fn sql_points(start_ms: i64) -> Vec<Point> {
+    let mut points = Vec::new();
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    for (series, l1) in SQL_L1.iter().enumerate() {
+        let labels: Labels = [
+            ("__name__", "cpu_usage".to_string()),
+            ("L1", l1.to_string()),
+            ("L2", format!("x{}", series % 3)),
+            ("L3", format!("y{}", series % 2)),
+            ("L4", format!("z{series}")),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect();
+        let mut t = start_ms + 500;
+        while t <= EVALUATION_MS {
+            points.push(Point {
+                labels: labels.clone(),
+                timestamp_ms: t,
+                value: (next() * 1000.0).round() - 100.0,
+            });
+            t += 1_000;
+        }
+    }
+    points.sort_by_key(|p| p.timestamp_ms);
+    points
+}
+
+/// `query` as a client asks for it at `time_ms`: each `NOW()` written as
+/// that time's UTC datetime.
+fn at_time(query: &str, time_ms: i64) -> String {
+    let datetime = chrono::DateTime::from_timestamp_millis(time_ms)
+        .unwrap()
+        .format("'%Y-%m-%d %H:%M:%S'")
+        .to_string();
+    query.replace("NOW()", &datetime)
+}
+
+/// A SQL answer row: its text cells that are not empty, then its value.
+type SqlRow = (Vec<String>, f64);
+
+/// `rows` sorted by cells, then value.
+fn sorted(mut rows: Vec<SqlRow>) -> Vec<SqlRow> {
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    rows
+}
+
+/// TabSeparated `body`: each line's cells, the last its value.
+fn tab_separated_rows(body: &[u8]) -> Vec<SqlRow> {
+    let text = std::str::from_utf8(body).unwrap();
+    sorted(
+        text.lines()
+            .map(|line| {
+                let mut cells: Vec<String> = line.split('\t').map(str::to_string).collect();
+                let value = match cells.pop().unwrap().as_str() {
+                    "nan" => f64::NAN,
+                    value => value.parse().unwrap(),
+                };
+                cells.retain(|cell| !cell.is_empty());
+                (cells, value)
+            })
+            .collect(),
+    )
+}
+
+/// The data plane's answer to the ClickHouse SQL `query` on
+/// `/clickhouse/query`, or its error.
+async fn served_sql(app: &Router, query: &str) -> Result<Vec<SqlRow>, String> {
+    let request = Request::post("/clickhouse/query")
+        .body(Body::from(query.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let execution = response.headers().get(EXECUTION_HEADER).cloned();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    if status != StatusCode::OK {
+        return Err(String::from_utf8_lossy(&body).into_owned());
+    }
+    assert_eq!(execution.unwrap(), "plan");
+    Ok(tab_separated_rows(&body))
+}
+
+/// [`answers`] as SQL rows: the label values in label-name order, as the
+/// ClickHouse route writes them.
+fn sql_rows(answers: &[Answer]) -> Vec<SqlRow> {
+    sorted(
+        answers
+            .iter()
+            .map(|(labels, value)| (labels.values().cloned().collect(), *value))
+            .collect(),
+    )
+}
+
+fn same_sql_rows(a: &[SqlRow], b: &[SqlRow], relative: f64) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.0 == y.0
+                && (x.1 == y.1
+                    || (x.1.is_nan() && y.1.is_nan())
+                    || (x.1 - y.1).abs() <= relative * y.1.abs().max(1.0))
+        })
+}
+
+/// Each of ASAPQuery's SQL shapes, planned with and without raw samples
+/// kept, asked on the ClickHouse route with its window's time written
+/// out: the data plane answers what the Planner's executor answers for
+/// the planned query at that time. With raw samples kept every shape is
+/// answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn clickhouse_sql_queries_answer_what_the_planner_executor_answers() {
+    let (workload, tables) = sql_workload();
+    let mut report = Vec::new();
+    let mut mismatches = Vec::new();
+    for raw_data_retained in [true, false] {
+        let mut inputs = DeploymentInputs::default();
+        inputs.deployment_capabilities.raw_data_retained = raw_data_retained;
+        inputs.sql_tables = tables.clone();
+        let label = format!("raw data retained: {raw_data_retained}");
+        let plan = match plan_workload(&workload, &inputs) {
+            Ok((plan, _)) => plan,
+            Err(error) => {
+                assert!(!raw_data_retained, "not planned: {error}");
+                report.push(format!("{label}: not planned: {error}"));
+                continue;
+            }
+        };
+        let start_ms = EVALUATION_MS - reach_back_ms(&plan);
+        let points = sql_points(start_ms);
+        let expected = reference_answers(&plan, &points, start_ms);
+        let app = data_plane(&plan, &points, start_ms, true, Views::InMemory).await;
+        let tolerance = tolerance(&plan);
+        for (query, expected) in plan.query_texts.iter().zip(&expected) {
+            let served = served_sql(&app, &at_time(query, EVALUATION_MS)).await;
+            match (expected, &served) {
+                (Ok(expected), Ok(served))
+                    if !served.is_empty()
+                        && same_sql_rows(served, &sql_rows(expected), tolerance) =>
+                {
+                    report.push(format!("{label}: {query}: {} rows equal", served.len()))
+                }
+                _ => mismatches.push(format!(
+                    "{label}: {query}:\n  data plane {served:?}\n  reference  {expected:?}"
+                )),
+            }
+        }
+    }
+    println!("{}", report.join("\n"));
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The same SQL shapes, planned with raw samples kept, answered by the
+/// data plane and by ClickHouse over the same rows: equal, an
+/// approximate query's within its 5 % error target. Needs a ClickHouse
+/// server's HTTP interface at `CLICKHOUSE_URL`, where it creates and drops
+/// the table `asap_sql_parity.cpu_usage`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a ClickHouse server at CLICKHOUSE_URL"]
+async fn clickhouse_sql_queries_answer_what_clickhouse_answers() {
+    let url = std::env::var("CLICKHOUSE_URL").expect("CLICKHOUSE_URL");
+    let client = reqwest::Client::new();
+    let run = |sql: String| {
+        let request = client.post(&url).body(sql);
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status();
+            let body = response.bytes().await.unwrap();
+            assert!(status.is_success(), "{}", String::from_utf8_lossy(&body));
+            body
+        }
+    };
+    let (workload, tables) = sql_workload();
+    let inputs = DeploymentInputs {
+        sql_tables: tables,
+        ..DeploymentInputs::default()
+    };
+    let (plan, _) = plan_workload(&workload, &inputs).unwrap();
+    let start_ms = EVALUATION_MS - reach_back_ms(&plan);
+    let points = sql_points(start_ms);
+    let app = data_plane(&plan, &points, start_ms, true, Views::InMemory).await;
+    run("CREATE DATABASE IF NOT EXISTS asap_sql_parity".into()).await;
+    run("DROP TABLE IF EXISTS asap_sql_parity.cpu_usage".into()).await;
+    run(
+        "CREATE TABLE asap_sql_parity.cpu_usage (time DateTime64(3, 'UTC'), value Float64, \
+         L1 String, L2 String, L3 String, L4 String) ENGINE = MergeTree ORDER BY time"
+            .into(),
+    )
+    .await;
+    let rows: String = points
+        .iter()
+        .map(|point| {
+            format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                point.timestamp_ms as f64 / 1000.0,
+                point.value,
+                point.labels["L1"],
+                point.labels["L2"],
+                point.labels["L3"],
+                point.labels["L4"]
+            )
+        })
+        .collect();
+    run(format!(
+        "INSERT INTO asap_sql_parity.cpu_usage FORMAT TabSeparated\n{rows}"
+    ))
+    .await;
+    let mut mismatches = Vec::new();
+    for (entry, query) in workload.query_workload.entries().zip(&plan.query_texts) {
+        let request = at_time(query, EVALUATION_MS);
+        let served = served_sql(&app, &request).await;
+        let clickhouse_query = request.replace("FROM cpu_usage", "FROM asap_sql_parity.cpu_usage");
+        let clickhouse = tab_separated_rows(&run(clickhouse_query).await);
+        let relative = match entry.requirements.accuracy.max_error {
+            error if error > 0.0 => error,
+            _ => 1e-9,
+        };
+        match &served {
+            Ok(served) if !served.is_empty() && same_sql_rows(served, &clickhouse, relative) => {}
+            _ => mismatches.push(format!(
+                "{query}:\n  data plane {served:?}\n  ClickHouse {clickhouse:?}"
+            )),
+        }
+    }
+    run("DROP DATABASE asap_sql_parity".into()).await;
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
