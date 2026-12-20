@@ -532,6 +532,43 @@ async fn concurrent_commits_evictions_and_queries_answer_alike() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A query repeating every 60 s, the default idle time, keeps the windows
+/// it reads decoded between evaluations: after evaluations at 240 s and
+/// 300 s, the cache's idle check 61 s later (the monitor runs once a
+/// second; the next evaluation comes a little after 60 s) keeps its view's
+/// windows, so the next evaluation decodes none. With the idle time set to
+/// 60 s explicitly, they leave and are decoded again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_repeating_at_the_idle_time_reads_its_windows_from_memory() {
+    const EVERY_MINUTE: &str = "sum by (job) (sum_over_time(data[3m]))";
+    let plan = plan(&[EVERY_MINUTE]);
+    for (idle_ms, decodes_again) in [(None, false), (Some(60_000), true)] {
+        let dir = view_dir(&format!("repeat-{idle_ms:?}"));
+        let (app, state) = data_plane(
+            &plan,
+            EngineOptions {
+                // Each evaluation reads its views (a kept answer reads none).
+                result_cache: false,
+                ..options(&dir, None, idle_ms)
+            },
+        );
+        write(&app, 0, 300).await;
+        assert_eq!(metric(&state, "asap_view_pending_bytes"), 0.0);
+        answer(&app, EVERY_MINUTE, 240).await;
+        let expected = answer(&app, EVERY_MINUTE, 300).await;
+        let cold_before = metric(&state, "asap_view_cold_reads_total");
+        let cache = &state.engine.view_tier().unwrap().cache;
+        cache.evict_idle(std::time::Instant::now() + std::time::Duration::from_secs(61));
+        assert_eq!(answer(&app, EVERY_MINUTE, 300).await, expected);
+        assert_eq!(
+            metric(&state, "asap_view_cold_reads_total") > cold_before,
+            decodes_again,
+            "idle {idle_ms:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// V17. The cache, the window states, the files and cold reads are
 /// exported.
 #[tokio::test(flavor = "multi_thread")]
