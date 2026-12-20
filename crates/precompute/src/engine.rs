@@ -712,7 +712,7 @@ impl InstalledPrecompute {
         let coordinator_shards = shards.clone();
         let collector = Arc::new(collector);
         let coordinator_collector = collector.clone();
-        let seal_batch = options.max_precompute_backlog.max(1);
+        let windows_per_seal = options.max_precompute_backlog.max(1);
         std::thread::Builder::new()
             .name("ingest".into())
             .spawn(move || {
@@ -723,7 +723,7 @@ impl InstalledPrecompute {
                     coordinator_shards,
                     command_receiver,
                     jobs,
-                    seal_batch,
+                    windows_per_seal,
                     &ingest_shared,
                     &pushed,
                     &coordinator_collector,
@@ -1204,7 +1204,7 @@ fn serve_ingest(
     shards: Vec<Sender<ShardMessage>>,
     commands: Receiver<Command>,
     jobs: SyncSender<PrecomputeJob>,
-    seal_batch: usize,
+    windows_per_seal: usize,
     shared: &Shared,
     pushed: &[bool],
     collector: &CollectorViews,
@@ -1436,17 +1436,14 @@ fn serve_ingest(
                 break 'serve;
             }
         }
-        if !queue_refreshes(
-            &closed,
-            &snapshot,
-            &jobs,
-            &shards,
-            &through,
-            seal_batch,
-            &shared.precompute_backlog,
+        let queue = RefreshQueue {
+            jobs: &jobs,
+            shards: &shards,
+            windows_per_seal,
+            backlog: &shared.precompute_backlog,
             pushed,
-            &mut collector_states,
-        ) {
+        };
+        if !queue_refreshes(&queue, &closed, &snapshot, &through, &mut collector_states) {
             break;
         }
         for (window, samples) in std::mem::take(&mut late) {
@@ -1560,34 +1557,41 @@ fn serve_ingest(
     tracing::warn!("ingest stopped");
 }
 
+/// Where the ingest coordinator queues closed windows: the precompute
+/// jobs and the shards' seals.
+struct RefreshQueue<'a> {
+    jobs: &'a SyncSender<PrecomputeJob>,
+    shards: &'a [Sender<ShardMessage>],
+    /// How many closed windows (pushed or not) one `Seal` run covers.
+    windows_per_seal: usize,
+    /// The windows queued and not yet refreshed.
+    backlog: &'a AtomicU64,
+    /// Per group, whether the shards build it by push.
+    pushed: &'a [bool],
+}
+
 /// Queues a refresh of each of `closed` over `raw_data` (a collector view's
 /// window with its states, from `collector_states`), waiting while the
 /// backlog is full; `false` once the precompute thread has exited. The
-/// shards seal the pushed windows in runs of `seal_batch`
-/// ([`seal_batches`]), each run just before its windows are queued;
-/// `backlog` counts the windows queued.
-#[allow(clippy::too_many_arguments)]
+/// shards seal the pushed windows in runs of `windows_per_seal`
+/// ([`seal_runs`]), each run just before its windows are queued.
 fn queue_refreshes(
+    queue: &RefreshQueue,
     closed: &[ClosedWindow],
     raw_data: &RawShards,
-    jobs: &SyncSender<PrecomputeJob>,
-    shards: &[Sender<ShardMessage>],
     through: &[Option<i64>],
-    seal_batch: usize,
-    backlog: &AtomicU64,
-    pushed: &[bool],
     collector_states: &mut HashMap<ClosedWindow, Vec<StagedState>>,
 ) -> bool {
-    for (run, seal) in seal_batches(closed, pushed, through, seal_batch) {
+    for (run, seal) in seal_runs(closed, queue.pushed, through, queue.windows_per_seal) {
         if let Some((windows, through)) = seal {
-            for shard in shards {
+            for shard in queue.shards {
                 let _ = shard.send(ShardMessage::Seal {
                     windows: windows.clone(),
                     through: through.clone(),
                 });
             }
         }
-        if !queue_jobs(run, raw_data, jobs, backlog, pushed, collector_states) {
+        if !queue_jobs(queue, run, raw_data, collector_states) {
             return false;
         }
     }
@@ -1597,18 +1601,18 @@ fn queue_refreshes(
 /// A `Seal`'s windows and `through`.
 type SealMessage = (Vec<ClosedWindow>, Vec<Option<i64>>);
 
-/// `closed` in runs of at most `batch` windows, in order, each with the
+/// `closed` in runs of at most `windows_per_seal` windows, in order, each with the
 /// `Seal` of its pushed windows (`None`: it has none). Only the last `Seal`
 /// carries `through`: the shards drop the instances of skipped windows
 /// once every closed window is sealed, as with one `Seal` of them all.
-fn seal_batches<'a>(
+fn seal_runs<'a>(
     closed: &'a [ClosedWindow],
     pushed: &[bool],
     through: &[Option<i64>],
-    batch: usize,
+    windows_per_seal: usize,
 ) -> Vec<(&'a [ClosedWindow], Option<SealMessage>)> {
     let mut runs: Vec<(&[ClosedWindow], Option<SealMessage>)> = closed
-        .chunks(batch.max(1))
+        .chunks(windows_per_seal.max(1))
         .map(|run| {
             let windows: Vec<ClosedWindow> = run
                 .iter()
@@ -1627,22 +1631,20 @@ fn seal_batches<'a>(
 
 /// Queues the jobs of `closed`, as [`queue_refreshes`] does.
 fn queue_jobs(
+    queue: &RefreshQueue,
     closed: &[ClosedWindow],
     raw_data: &RawShards,
-    jobs: &SyncSender<PrecomputeJob>,
-    backlog: &AtomicU64,
-    pushed: &[bool],
     collector_states: &mut HashMap<ClosedWindow, Vec<StagedState>>,
 ) -> bool {
     for &window in closed {
-        backlog.fetch_add(1, Ordering::SeqCst);
+        queue.backlog.fetch_add(1, Ordering::SeqCst);
         let job = if let Some(states) = collector_states.remove(&window) {
             PrecomputeJob::Collector {
                 window,
                 states,
                 closed_at: Instant::now(),
             }
-        } else if pushed.get(window.group).copied().unwrap_or(false) {
+        } else if queue.pushed.get(window.group).copied().unwrap_or(false) {
             PrecomputeJob::Push {
                 window,
                 closed_at: Instant::now(),
@@ -1654,7 +1656,7 @@ fn queue_jobs(
                 closed_at: Instant::now(),
             }
         };
-        if jobs.send(job).is_err() {
+        if queue.jobs.send(job).is_err() {
             return false;
         }
     }
@@ -2842,7 +2844,7 @@ mod tests {
         assert_eq!(tasks.next_commit().unwrap().result.unwrap().len(), 3);
     }
 
-    /// A pass's closed windows split into runs of at most the batch size,
+    /// A pass's closed windows split into runs of at most `windows_per_seal`,
     /// in order; each run's `Seal` holds only its pushed windows, and only
     /// the last `Seal` carries `through`.
     #[test]
@@ -2855,7 +2857,7 @@ mod tests {
             window(1, 20),
         ];
         let through = [Some(30), Some(20)];
-        let runs = seal_batches(&closed, &[true, false], &through, 2);
+        let runs = seal_runs(&closed, &[true, false], &through, 2);
         let runs: Vec<(Vec<ClosedWindow>, Option<SealMessage>)> = runs
             .into_iter()
             .map(|(run, seal)| (run.to_vec(), seal))
@@ -2874,7 +2876,7 @@ mod tests {
                 (vec![window(1, 20)], None),
             ]
         );
-        let one = seal_batches(&closed, &[true, false], &through, 256);
+        let one = seal_runs(&closed, &[true, false], &through, 256);
         assert_eq!(one.len(), 1);
         assert_eq!(
             one[0].1,
@@ -2898,15 +2900,18 @@ mod tests {
         let queuing = {
             let backlog = backlog.clone();
             std::thread::spawn(move || {
+                let queue = RefreshQueue {
+                    jobs: &jobs,
+                    shards: &[shard],
+                    windows_per_seal: 1,
+                    backlog: &backlog,
+                    pushed: &[true],
+                };
                 queue_refreshes(
+                    &queue,
                     &closed,
                     &Arc::new(Vec::new()),
-                    &jobs,
-                    &[shard],
                     &[Some(40)],
-                    1,
-                    &backlog,
-                    &[true],
                     &mut HashMap::new(),
                 )
             })
