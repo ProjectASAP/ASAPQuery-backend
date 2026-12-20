@@ -7,18 +7,26 @@
 //! count a sample twice.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use storage::store::{window_end, RawData, RawSample};
+
+/// A pane: its metric's interned name and its end, in ms.
+type PaneKey = (Arc<str>, i64);
 
 /// The sample times one shard has kept, per metric and pane: for the panes
 /// the watermark has not passed, and for older panes a late sample touched
 /// since (read back from the raw data once). Owned by the shard, so the
-/// raw data snapshots it shares do not copy it.
+/// raw data snapshots it shares do not copy it. A pane the raw data no
+/// longer holds (or never held: push mode keeps no raw panes of the
+/// metrics it pushes) cannot be read back, so a sample sent again after the
+/// watermark passed its pane is kept.
 #[derive(Default)]
 pub(crate) struct SampleTimes {
-    /// By metric name and pane end, the `(series id, time)` of each sample
+    /// By metric name (the series' interned name, so a key costs no
+    /// allocation) and pane end, the `(series id, time)` of each sample
     /// kept.
-    by_pane: HashMap<(String, i64), ahash::HashSet<(u32, i64)>>,
+    by_pane: HashMap<PaneKey, ahash::HashSet<(u32, i64)>>,
 }
 
 impl SampleTimes {
@@ -43,10 +51,10 @@ impl SampleTimes {
             // Samples of one metric and pane usually come together.
             let key = (sample.labels.metric_key(), pane_end);
             if last != Some(key) {
-                let metric = &*sample.labels.metric;
+                let metric = &sample.labels.metric;
                 times = Some(
                     self.by_pane
-                        .entry((metric.to_string(), pane_end))
+                        .entry((metric.clone(), pane_end))
                         .or_insert_with(|| {
                             raw_data
                                 .sample_times(metric, pane_end)
