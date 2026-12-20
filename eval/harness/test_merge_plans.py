@@ -1,4 +1,4 @@
-"""merge_plans.py on plan files of wire version 16 (synthetic plans).
+"""merge_plans.py on plan files of wire version 16 and later (synthetic plans).
 
     python3 -m unittest discover -s eval/harness -p 'test_*.py'
 """
@@ -105,6 +105,25 @@ class MergeWireVersion16(unittest.TestCase):
         b["dag"]["nodes"][2]["payload"] = {"NonASAP": {"NewBinary": {"first": 0, "second": 1}}}
         with self.assertRaises(AssertionError):
             merge([plan_a(), b])
+
+    def test_a_plan_with_another_top_level_field_is_refused(self):
+        # A later version's field (`holes`) would be dropped by the merge.
+        b = plan_b()
+        b["wire_version"] = 17
+        a = plan_a()
+        a["wire_version"] = 17
+        a["holes"] = []
+        with self.assertRaisesRegex(ValueError, "holes"):
+            merge([a, b])
+
+    def test_plans_of_one_later_wire_version_merge(self):
+        a, b = plan_a(), plan_b()
+        a["wire_version"] = b["wire_version"] = 17
+        self.assertEqual(merge([a, b])["wire_version"], 17)
+
+    def test_no_plans_are_refused(self):
+        with self.assertRaises(ValueError):
+            merge([])
 
     def test_plans_of_different_wire_versions_are_refused(self):
         b = plan_b()

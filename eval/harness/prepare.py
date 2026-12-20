@@ -554,8 +554,10 @@ def prepare_backend(out, promql):
     write_json(backend / "plan_alone.json", alone)
     write_json(backend / "plan_failures.json", {k: v["error"] for k, v in alone.items() if v["error"]})
     try:
-        write_json(backend / "plan_alone_merged.json", merge(plans))
-    except AssertionError as e:  # a node reference merge_plans.py does not know
+        if plans:
+            write_json(backend / "plan_alone_merged.json", merge(plans))
+    # A plan field or node reference merge_plans.py does not know.
+    except (AssertionError, ValueError) as e:
         print(f"plan_alone_merged.json not written: {e!r}")
 
     workload = backend / "workloads" / "joint.json"
