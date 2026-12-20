@@ -3219,4 +3219,131 @@ mod tests {
         }
         assert_eq!(stored[0], stored[1]);
     }
+
+    /// A sparse backfill through a 1 ms window chain: `max_over_time` over
+    /// 10 minutes, evaluated every 61,001 ms, plans a 1 ms chain with a
+    /// 60 s level over it. Ten series, one sample each at 1 s and at
+    /// `delta_ms`, then one watermark at `delta_ms`: nearly every one of
+    /// the `delta_ms` 1 ms windows is empty. Prints the time to the
+    /// watermark and the peak RSS; run with `--ignored --nocapture`.
+    async fn sparse_backfill_through_a_1ms_chain(delta_ms: i64) {
+        let plan = plan_of(&[("max_over_time(data[10m])", 61_001)], &["data"]);
+        let engine = PrecomputeEngine::new(
+            PrecomputeOptions {
+                ingestion: IngestionOptions {
+                    allowed_lateness_ms: 0,
+                    stream_start_ms: Some(0),
+                    ..Default::default()
+                },
+                run_memory_limit_bytes: 1 << 30,
+                max_queued_samples: 1_000_000,
+                max_precompute_backlog: 256,
+                ingest_threads: 4,
+                precompute_threads: 4,
+                slow_refreshes: Vec::new(),
+                check_task_inputs: false,
+                shard_delay_ms: 0,
+                precompute_mode: PrecomputeMode::Push,
+                push_batching: crate::push::MorselBatching::default(),
+                precompute_memory_budget_bytes: None,
+                panic_in_combine_of_window_end_ms: None,
+                clock: WallClock::stopped(),
+                collector: CollectorViewOptions::default(),
+            },
+            None,
+            Arc::new(PublishedStore::new(Arc::default())),
+        );
+        assert_eq!(
+            engine.install(InstalledPlan {
+                id: common::PlanId(1),
+                plan
+            }),
+            Ok(())
+        );
+        let running = engine.installed().unwrap();
+        let samples = (0..10)
+            .flat_map(|i| {
+                let job = format!("j{i}");
+                let series =
+                    storage::series_ids::intern_pairs(&[("__name__", "data"), ("job", &job)]);
+                [1000, delta_ms].map(|timestamp_ms| RawSample {
+                    labels: series,
+                    timestamp_ms,
+                    value: 1.0,
+                })
+            })
+            .collect();
+        let started = Instant::now();
+        assert_eq!(running.try_ingest(samples), Ok(()));
+        running.advance_watermark(delta_ms).await.unwrap();
+        let stats = running.stats();
+        let peak_rss = std::fs::read_to_string("/proc/self/status")
+            .unwrap_or_default()
+            .lines()
+            .find(|line| line.starts_with("VmHWM"))
+            .unwrap_or("VmHWM: ?")
+            .to_string();
+        println!(
+            "delta {delta_ms} ms: {:.1} s, {peak_rss}, {stats:?}",
+            started.elapsed().as_secs_f64(),
+        );
+        let windows_per_view: Vec<usize> = running
+            .shared
+            .published
+            .snapshot()
+            .1
+            .rows()
+            .values()
+            .map(Vec::len)
+            .collect();
+        println!("windows per view {windows_per_view:?}");
+        assert_eq!(stats.windows_failed, 0);
+        running.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "benchmark"]
+    async fn sparse_backfill_of_1_minute() {
+        sparse_backfill_through_a_1ms_chain(60_000).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "benchmark"]
+    async fn sparse_backfill_of_10_minutes() {
+        sparse_backfill_through_a_1ms_chain(600_000).await;
+    }
+
+    /// The plan of `queries` (each PromQL text and its evaluation interval),
+    /// over the gauges `metrics` (ten series each, one sample a second), for
+    /// a deployment that keeps no raw data.
+    fn plan_of(queries: &[(&str, i64)], metrics: &[&str]) -> InstallablePlan {
+        let repeating: Vec<serde_json::Value> = queries
+            .iter()
+            .map(|(query, interval_ms)| {
+                serde_json::json!({
+                    "query": query,
+                    "demand": {"fixed_interval_at": {"interval": interval_ms, "evaluation_phase": 0}},
+                    "requirements": {},
+                    "predictability": {"predictable": {"known_at": null}},
+                })
+            })
+            .collect();
+        let sources: serde_json::Map<String, serde_json::Value> = metrics
+            .iter()
+            .map(|metric| {
+                let source = serde_json::json!({"series_count": 10, "sample_interval": 1000,
+                    "metric_type": "gauge", "column_signs": {"value": "non_negative"}});
+                (metric.to_string(), source)
+            })
+            .collect();
+        let workload = serde_json::from_value(serde_json::json!({
+            "query_workload": {"language": "promql", "repeating_queries": repeating},
+            "data_workload": {"arrival": {"ingesting": {"rows_per_second": 10.0}},
+              "sources": sources},
+        }))
+        .unwrap();
+        let mut inputs = control_plane::DeploymentInputs::default();
+        inputs.deployment_capabilities.raw_data_retained = false;
+        control_plane::plan_workload(&workload, &inputs).unwrap().0
+    }
 }
