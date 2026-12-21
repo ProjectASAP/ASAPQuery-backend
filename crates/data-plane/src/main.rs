@@ -236,6 +236,10 @@ struct Args {
     /// `pread`.
     #[arg(long, value_enum, default_value_t = ViewRead::Mmap)]
     view_read: ViewRead,
+    /// For tests: how long each persist thread waits before writing each
+    /// window, as a slow disk would.
+    #[arg(long, default_value_t = 0, hide = true)]
+    persist_delay_ms: u64,
 }
 
 /// ASAPQuery's `ingest: {type: csv}` and `{type: json}` options.
@@ -404,6 +408,7 @@ async fn main() -> anyhow::Result<()> {
                 ingest_threads: args.ingest_threads,
                 precompute_threads: args.precompute_threads,
                 persist_threads: args.persist_threads,
+                persist_delay_ms: args.persist_delay_ms,
                 max_persist_backlog_bytes: args.max_persist_backlog_bytes,
                 no_forward: args.no_forward,
                 run_memory_limit_bytes: args.run_memory_limit_bytes,
