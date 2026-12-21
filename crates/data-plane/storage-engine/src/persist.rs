@@ -211,6 +211,24 @@ fn set_aside(path: &Path, why: &str) -> std::io::Result<()> {
     std::fs::rename(path, stale)
 }
 
+/// The file in a view directory that says a data plane has run on it.
+const STARTED_FILE_NAME: &str = "started";
+
+/// Notes that a data plane runs on the view directory `dir` (created if
+/// missing), and returns whether one ran on it before. Raw samples are not
+/// persisted, so after a restart the samples of a window still open at
+/// the stop are gone, also when no window was written yet: only this file
+/// tells that restart from a first start.
+pub fn note_started(dir: &Path) -> std::io::Result<bool> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(STARTED_FILE_NAME);
+    if path.exists() {
+        return Ok(true);
+    }
+    std::fs::File::create(&path)?.sync_all()?;
+    Ok(false)
+}
+
 impl ViewFiles {
     /// The group files in `dir` (created if missing) of the plan whose
     /// file hashes to `plan_hash`.

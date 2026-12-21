@@ -312,6 +312,41 @@ async fn a_window_dropped_before_a_restart_stays_missing() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A restart before any window was written still loses the samples that
+/// came before it: the window they were in is not taken as complete from
+/// the samples after the restart, so a query reading it is not answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_before_any_window_was_written_leaves_the_first_window_missing() {
+    let dir = view_dir("restart-before-first-window");
+    let plan = plan_json(SUM);
+    // The stream starts at 1 ms, so its first window is (0, 10].
+    let data_plane = || {
+        let mut options = EngineOptions {
+            view_dir: Some(dir.clone()),
+            ..common::no_forward_options()
+        };
+        options.ingestion.stream_start_ms = Some(1);
+        let state = Arc::new(
+            DataPlane::with_options(plan.clone(), "http://127.0.0.1:1".into(), options).unwrap(),
+        );
+        (router(state.clone()), state)
+    };
+    let (app, state) = data_plane();
+    // Samples at 1..=5 s: the window (0, 10] stays open.
+    write(&app, "data", 0, 5).await;
+    assert_eq!(state.engine.stats().windows_refreshed, 0);
+    drop((app, state));
+
+    let (app, _state) = data_plane();
+    write(&app, "data", 5, 40).await;
+    let (status, body) = query(&app, SUM, 10).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // (10, 40] holds only samples written after the restart.
+    let (status, body) = query(&app, SUM, 40).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A data plane over `dir` with explicit persist options.
 fn data_plane_with(
     plan: &str,
