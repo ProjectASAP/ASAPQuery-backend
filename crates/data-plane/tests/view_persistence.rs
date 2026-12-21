@@ -245,6 +245,40 @@ async fn windows_before_a_restart_are_not_stored_empty() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// With the stream start declared, a range reaching back before it reads
+/// the rows that exist, after a restart as before it: the declaration
+/// still says no data came before the stream start, and the window holding
+/// it was loaded from the files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_range_reaching_before_the_stream_start_answers_after_a_restart() {
+    let dir = view_dir("before-stream-start");
+    let plan = plan_json(SUM);
+    let data_plane = || {
+        let mut options = EngineOptions {
+            view_dir: Some(dir.clone()),
+            ..common::no_forward_options()
+        };
+        options.ingestion.stream_start_ms = Some(100_000);
+        let state = Arc::new(
+            DataPlane::with_options(plan.clone(), "http://127.0.0.1:1".into(), options).unwrap(),
+        );
+        (router(state.clone()), state)
+    };
+    let (app, state) = data_plane();
+    write(&app, "data", 100, 130).await;
+    // (80, 110]: the stream starts at 100, in the window (90, 100].
+    let (status, before) = query(&app, SUM, 110).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert!(!before["data"]["result"].as_array().unwrap().is_empty());
+    drop((app, state));
+
+    let (app, _state) = data_plane();
+    let (status, after) = query(&app, SUM, 110).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after, before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A data plane over `dir` with explicit persist options.
 fn data_plane_with(
     plan: &str,
