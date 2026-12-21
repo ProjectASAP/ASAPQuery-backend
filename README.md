@@ -278,12 +278,21 @@ request is the plan's when it is a planned SQL query but for its window's
 absolute time, as ASAPQuery matches SQL: the planned `... WHERE time
 BETWEEN DATEADD(s, -10, NOW()) AND NOW()` answers `... BETWEEN DATEADD(s,
 -10, '2025-10-01 00:00:10') AND '2025-10-01 00:00:10'` evaluated at
-00:00:10 (datetime strings are UTC).
+00:00:10. Datetime strings are read as UTC (ClickHouse and ASAPQuery read
+them in the server's time zone). The plan answers in TabSeparated, label
+columns by name, then the value, as ASAPQuery's ClickHouse adapter writes
+them; a request for another format (`default_format`,
+`X-ClickHouse-Format`) is forwarded. A planned window is the Planner's
+`(T - w, T]` whether the query writes `BETWEEN` (SQL's `[T - w, T]`) or
+`time >= … AND time < …` (`[T - w, T)`): a sample stamped exactly at a
+window's start, or for the half-open form at its end, is counted
+differently from ClickHouse.
 
 `--clickhouse-url URL` (with `--clickhouse-database`, default `default`)
 forwards every ClickHouse query the plan does not answer to that server (a
-`GET` with the `readonly` setting, as ClickHouse runs a `GET`); without it
-they are refused. `--elastic-url URL` (with `--elastic-index`) serves
+query received by `GET` is sent by `GET`, which ClickHouse runs
+read-only); without it they are refused (501 with the reason, as ASAPQuery
+answers a query it does not support), in forward mode too. `--elastic-url URL` (with `--elastic-index`) serves
 Elasticsearch's routes, `POST /_sql` and `POST /_search`, all forwarded.
 Forwarded queries carry the client's credentials (`Authorization`; for
 ClickHouse also `X-ClickHouse-User` and `X-ClickHouse-Key`, or `user` and

@@ -1203,10 +1203,10 @@ fn sql_workload() -> (PlanningWorkload, Vec<SqlTable>) {
 const SQL_L1: [&str; 10] = ["a", "a", "a", "a", "b", "b", "b", "c", "c", "d"];
 
 /// Ten series of `cpu_usage` (labels `L1` to `L4`), a sample every second
-/// half a second after it, so no sample is on a window's bound, from
-/// `start_ms` through the evaluation, with pseudo-random values, some
-/// negative.
-fn sql_points(start_ms: i64) -> Vec<Point> {
+/// `offset_ms` after it, from `start_ms` through the evaluation, with
+/// pseudo-random values, some negative. With an offset of half a second no
+/// sample is on a window's bound.
+fn sql_points(start_ms: i64, offset_ms: i64) -> Vec<Point> {
     let mut points = Vec::new();
     let mut state: u64 = 0x2545_f491_4f6c_dd1d;
     let mut next = || {
@@ -1226,7 +1226,7 @@ fn sql_points(start_ms: i64) -> Vec<Point> {
         .into_iter()
         .map(|(name, value)| (name.to_string(), value))
         .collect();
-        let mut t = start_ms + 500;
+        let mut t = start_ms + offset_ms;
         while t <= EVALUATION_MS {
             points.push(Point {
                 labels: labels.clone(),
@@ -1250,7 +1250,7 @@ fn at_time(query: &str, time_ms: i64) -> String {
     query.replace("NOW()", &datetime)
 }
 
-/// A SQL answer row: its text cells that are not empty, then its value.
+/// A SQL answer row: its text cells, then its value.
 type SqlRow = (Vec<String>, f64);
 
 /// `rows` sorted by cells, then value.
@@ -1259,38 +1259,57 @@ fn sorted(mut rows: Vec<SqlRow>) -> Vec<SqlRow> {
     rows
 }
 
-/// TabSeparated `body`: each line's cells, the last its value.
+/// TabSeparated `body`: each line's cells, the last its value, in order.
 fn tab_separated_rows(body: &[u8]) -> Vec<SqlRow> {
     let text = std::str::from_utf8(body).unwrap();
-    sorted(
-        text.lines()
-            .map(|line| {
-                let mut cells: Vec<String> = line.split('\t').map(str::to_string).collect();
-                let value = match cells.pop().unwrap().as_str() {
-                    "nan" => f64::NAN,
-                    value => value.parse().unwrap(),
-                };
-                cells.retain(|cell| !cell.is_empty());
-                (cells, value)
-            })
-            .collect(),
-    )
+    text.lines()
+        .map(|line| {
+            let mut cells: Vec<String> = line.split('\t').map(str::to_string).collect();
+            let value = match cells.pop().unwrap().as_str() {
+                "nan" => f64::NAN,
+                value => value.parse().unwrap(),
+            };
+            (cells, value)
+        })
+        .collect()
+}
+
+/// Rows as they are compared: in their order for a query whose `ORDER BY`
+/// orders them, else sorted.
+fn compared(query: &str, rows: Vec<SqlRow>) -> Vec<SqlRow> {
+    match query.contains("ORDER BY") {
+        true => rows,
+        false => sorted(rows),
+    }
+}
+
+/// The ClickHouse route's response to `request`: its status,
+/// `x-asap-execution` and body.
+async fn clickhouse_response(
+    app: &Router,
+    request: Request<Body>,
+) -> (StatusCode, Option<String>, Vec<u8>) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let execution = response
+        .headers()
+        .get(EXECUTION_HEADER)
+        .map(|value| value.to_str().unwrap().to_string());
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, execution, body.to_vec())
 }
 
 /// The data plane's answer to the ClickHouse SQL `query` on
-/// `/clickhouse/query`, or its error.
+/// `/clickhouse/query`, its rows in order, or its error.
 async fn served_sql(app: &Router, query: &str) -> Result<Vec<SqlRow>, String> {
     let request = Request::post("/clickhouse/query")
         .body(Body::from(query.to_string()))
         .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    let status = response.status();
-    let execution = response.headers().get(EXECUTION_HEADER).cloned();
-    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let (status, execution, body) = clickhouse_response(app, request).await;
     if status != StatusCode::OK {
         return Err(String::from_utf8_lossy(&body).into_owned());
     }
-    assert_eq!(execution.unwrap(), "plan");
+    assert_eq!(execution.as_deref(), Some("plan"));
     Ok(tab_separated_rows(&body))
 }
 
@@ -1317,9 +1336,12 @@ fn same_sql_rows(a: &[SqlRow], b: &[SqlRow], relative: f64) -> bool {
 
 /// Each of ASAPQuery's SQL shapes, planned with and without raw samples
 /// kept, asked on the ClickHouse route with its window's time written
-/// out: the data plane answers what the Planner's executor answers for
-/// the planned query at that time. With raw samples kept every shape is
-/// answered.
+/// out, at the evaluation time and 5 s before it (a window ending off the
+/// plan's 10 s grid): the data plane answers what the Planner's executor
+/// answers for the planned query at that time, with as many columns, and
+/// a top-k's rows in descending order. Every shape is answered on the
+/// grid, and off it with raw samples kept; without them neither answers
+/// off the grid (the views hold the grid's windows only).
 #[tokio::test(flavor = "multi_thread")]
 async fn clickhouse_sql_queries_answer_what_the_planner_executor_answers() {
     let (workload, tables) = sql_workload();
@@ -1339,22 +1361,42 @@ async fn clickhouse_sql_queries_answer_what_the_planner_executor_answers() {
             }
         };
         let start_ms = EVALUATION_MS - reach_back_ms(&plan);
-        let points = sql_points(start_ms);
-        let expected = reference_answers(&plan, &points, start_ms);
+        let points = sql_points(start_ms, 500);
+        let times = [EVALUATION_MS, EVALUATION_MS - 5_000];
+        let expected = reference_answers_at(
+            &plan,
+            &points,
+            start_ms,
+            &vec![times.to_vec(); plan.dag.roots.len()],
+        );
         let app = data_plane(&plan, &points, start_ms, true, Views::InMemory).await;
         let tolerance = tolerance(&plan);
         for (query, expected) in plan.query_texts.iter().zip(&expected) {
-            let served = served_sql(&app, &at_time(query, EVALUATION_MS)).await;
-            match (expected, &served) {
-                (Ok(expected), Ok(served))
-                    if !served.is_empty()
-                        && same_sql_rows(served, &sql_rows(expected), tolerance) =>
-                {
-                    report.push(format!("{label}: {query}: {} rows equal", served.len()))
+            for (time_ms, expected) in times.iter().zip(expected) {
+                let served = served_sql(&app, &at_time(query, *time_ms)).await;
+                let descending = |rows: &[SqlRow]| rows.windows(2).all(|w| w[0].1 >= w[1].1);
+                match (expected, &served) {
+                    (Ok(expected), Ok(served))
+                        if !served.is_empty()
+                            && (!query.contains("DESC") || descending(served))
+                            && same_sql_rows(
+                                &sorted(served.clone()),
+                                &sql_rows(expected),
+                                tolerance,
+                            ) =>
+                    {
+                        report.push(format!(
+                            "{label}: at {time_ms}: {query}: {} rows equal",
+                            served.len()
+                        ))
+                    }
+                    (Err(_), Err(_)) if !raw_data_retained && *time_ms != EVALUATION_MS => {
+                        report.push(format!("{label}: at {time_ms}: {query}: neither answers"))
+                    }
+                    _ => mismatches.push(format!(
+                        "{label}: at {time_ms}: {query}:\n  data plane {served:?}\n  reference  {expected:?}"
+                    )),
                 }
-                _ => mismatches.push(format!(
-                    "{label}: {query}:\n  data plane {served:?}\n  reference  {expected:?}"
-                )),
             }
         }
     }
@@ -1362,9 +1404,96 @@ async fn clickhouse_sql_queries_answer_what_the_planner_executor_answers() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// The planned window is the Planner's `(T - w, T]` whether the query
+/// writes `BETWEEN` (SQL's `[T - w, T]`) or a half-open `[T - w, T)`: with
+/// a sample on every whole second, a 10 s window counts ten samples per
+/// series, where SQL's `BETWEEN` counts eleven.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planned_window_is_open_at_its_start_and_closed_at_its_end() {
+    let (workload, tables) = sql_workload();
+    let inputs = DeploymentInputs {
+        sql_tables: tables,
+        ..DeploymentInputs::default()
+    };
+    let (plan, _) = plan_workload(&workload, &inputs).unwrap();
+    let start_ms = EVALUATION_MS - reach_back_ms(&plan);
+    let points = sql_points(start_ms, 0);
+    let app = data_plane(&plan, &points, start_ms, true, Views::InMemory).await;
+    let query = "SELECT COUNT(value) FROM cpu_usage \
+                 WHERE time BETWEEN DATEADD(s, -10, NOW()) AND NOW()";
+    let served = served_sql(&app, &at_time(query, EVALUATION_MS)).await;
+    let in_window = |from_ms: i64, to_ms: i64| {
+        points
+            .iter()
+            .filter(|p| p.timestamp_ms >= from_ms && p.timestamp_ms <= to_ms)
+            .count() as f64
+    };
+    let between = in_window(EVALUATION_MS - 10_000, EVALUATION_MS);
+    let planned = in_window(EVALUATION_MS - 9_999, EVALUATION_MS);
+    assert_eq!((planned, between), (100.0, 110.0));
+    assert_eq!(served, Ok(vec![(vec![], planned)]));
+}
+
+/// A planned comparison with an absolute time (here on a label column; an
+/// absolute bound on the time column next to a trailing window does not
+/// plan yet, ProjectASAP/ASAPPlanner#1648) matches only a request with
+/// that time; a request for a format other than TabSeparated is not
+/// answered from the plan. The data plane runs with `--no-forward`, so
+/// either is refused (501, the reason as text).
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_planned_absolute_bound_and_tab_separated_are_the_plans() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sql");
+    let workload: PlanningWorkload =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("absolute-bound.json")).unwrap())
+            .unwrap();
+    let (_, tables) = sql_workload();
+    let inputs = DeploymentInputs {
+        sql_tables: tables,
+        ..DeploymentInputs::default()
+    };
+    let (plan, _) = plan_workload(&workload, &inputs).unwrap();
+    let start_ms = EVALUATION_MS - reach_back_ms(&plan);
+    let points = sql_points(start_ms, 500);
+    let app = data_plane(&plan, &points, start_ms, true, Views::InMemory).await;
+    let query = at_time(&plan.query_texts[0], EVALUATION_MS);
+    assert_eq!(served_sql(&app, &query).await, Ok(vec![(vec![], 100.0)]));
+    let moved = query.replace("21:00:00", "21:00:01");
+    assert_ne!(moved, query);
+    let refused = |request: Request<Body>| {
+        let app = app.clone();
+        async move {
+            let (status, execution, body) = clickhouse_response(&app, request).await;
+            assert_eq!(
+                (status, execution.as_deref()),
+                (StatusCode::NOT_IMPLEMENTED, Some("refused"))
+            );
+            String::from_utf8(body).unwrap()
+        }
+    };
+    let body = refused(
+        Request::post("/clickhouse/query")
+            .body(Body::from(moved))
+            .unwrap(),
+    )
+    .await;
+    assert!(body.contains("has no query"), "{body}");
+    let json = Request::post("/clickhouse/query")
+        .header("X-ClickHouse-Format", "JSON")
+        .body(Body::from(query.clone()))
+        .unwrap();
+    assert!(refused(json).await.contains("TabSeparated, not JSON"));
+    let tsv = Request::post("/clickhouse/query?default_format=TSV")
+        .body(Body::from(query))
+        .unwrap();
+    assert_eq!(clickhouse_response(&app, tsv).await.0, StatusCode::OK);
+}
+
 /// The same SQL shapes, planned with raw samples kept, answered by the
-/// data plane and by ClickHouse over the same rows: equal, an
-/// approximate query's within its 5 % error target. Needs a ClickHouse
+/// data plane and by ClickHouse over the same rows, none on a window's
+/// bound (where the planned window differs from SQL's:
+/// [`a_planned_window_is_open_at_its_start_and_closed_at_its_end`]):
+/// equal, a top-k's rows in the same order, an approximate query's within
+/// its 5 % error target. Needs a ClickHouse
 /// server's HTTP interface at `CLICKHOUSE_URL`, where it creates and drops
 /// the table `asap_sql_parity.cpu_usage`.
 #[tokio::test(flavor = "multi_thread")]
@@ -1389,7 +1518,7 @@ async fn clickhouse_sql_queries_answer_what_clickhouse_answers() {
     };
     let (plan, _) = plan_workload(&workload, &inputs).unwrap();
     let start_ms = EVALUATION_MS - reach_back_ms(&plan);
-    let points = sql_points(start_ms);
+    let points = sql_points(start_ms, 500);
     let app = data_plane(&plan, &points, start_ms, true, Views::InMemory).await;
     run("CREATE DATABASE IF NOT EXISTS asap_sql_parity".into()).await;
     run("DROP TABLE IF EXISTS asap_sql_parity.cpu_usage".into()).await;
@@ -1422,7 +1551,8 @@ async fn clickhouse_sql_queries_answer_what_clickhouse_answers() {
         let request = at_time(query, EVALUATION_MS);
         let served = served_sql(&app, &request).await;
         let clickhouse_query = request.replace("FROM cpu_usage", "FROM asap_sql_parity.cpu_usage");
-        let clickhouse = tab_separated_rows(&run(clickhouse_query).await);
+        let clickhouse = compared(query, tab_separated_rows(&run(clickhouse_query).await));
+        let served = served.map(|rows| compared(query, rows));
         let relative = match entry.requirements.accuracy.max_error {
             error if error > 0.0 => error,
             _ => 1e-9,

@@ -30,6 +30,9 @@ pub(crate) enum NotAnswerableReason {
     NotReady(String),
     /// The engine failed to run the query.
     EngineError(QueryEngineError),
+    /// The client asked for its answer in a format the route does not
+    /// write the plan's answers in: which.
+    Format(String),
 }
 
 impl NotAnswerableReason {
@@ -48,6 +51,9 @@ impl NotAnswerableReason {
             Self::Unmatched => format!("the installed plan has no query {:?}", query.trim()),
             Self::NotReady(reason) => reason,
             Self::EngineError(error) => error.message,
+            Self::Format(format) => {
+                format!("the plan's answers are written as TabSeparated, not {format}")
+            }
         }
     }
 }
@@ -71,11 +77,11 @@ impl Fallback {
                 reason: reason.into_message(query),
             },
             NotAnswerableReason::Unmatched => Self::Forward { reason: None },
-            NotAnswerableReason::NotReady(_) | NotAnswerableReason::EngineError(_) => {
-                Self::Forward {
-                    reason: Some(reason.into_message(query)),
-                }
-            }
+            NotAnswerableReason::NotReady(_)
+            | NotAnswerableReason::EngineError(_)
+            | NotAnswerableReason::Format(_) => Self::Forward {
+                reason: Some(reason.into_message(query)),
+            },
         }
     }
 }

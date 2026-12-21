@@ -5,6 +5,12 @@
 //! a given time, `... WHERE time BETWEEN DATEADD(s, -10, '2025-10-01
 //! 00:00:10') AND '2025-10-01 00:00:10' ...`: the planned query evaluated
 //! at 2025-10-01 00:00:10.
+//!
+//! The windows it reads must be the ones the Planner's SQL frontend plans:
+//! a bound's offset here is the window `trailing_window_ms` and
+//! `now_minus_interval_ms` read from the same text (a `DATEADD` lowers to
+//! the same `INTERVAL` arithmetic), so a request is matched to a planned
+//! query only when both read the same window length.
 
 use std::ops::ControlFlow;
 
@@ -244,7 +250,12 @@ fn interval_ms(interval: &Interval) -> Option<i64> {
             Value::SingleQuotedString(text) => {
                 let mut words = text.split_whitespace();
                 let count = words.next()?.to_string();
-                (count, words.next().map(str::to_string))
+                let unit = words.next().map(str::to_string);
+                // `'1 minute 30 seconds'`: one count and unit only.
+                if words.next().is_some() {
+                    return None;
+                }
+                (count, unit)
             }
             Value::Number(count, _) => (count.clone(), None),
             _ => return None,
@@ -357,5 +368,20 @@ mod tests {
         assert_eq!(evaluation_time(planned, moved, 0), None);
         let labels = WindowedSql::parse("SELECT COUNT(value) FROM t WHERE L1 >= 'b'").unwrap();
         assert!(labels.bounds.is_empty());
+    }
+
+    /// An interval of more than one unit is no length this matcher reads:
+    /// `'1 minute 30 seconds'` is not read as its first minute.
+    #[test]
+    fn an_interval_of_two_units_is_not_read_as_its_first() {
+        let interval = |text: &str| Interval {
+            value: Box::new(Expr::value(Value::SingleQuotedString(text.into()))),
+            leading_field: None,
+            leading_precision: None,
+            last_field: None,
+            fractional_seconds_precision: None,
+        };
+        assert_eq!(interval_ms(&interval("1 minute")), Some(60_000));
+        assert_eq!(interval_ms(&interval("1 minute 30 seconds")), None);
     }
 }

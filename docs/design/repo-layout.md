@@ -297,7 +297,8 @@ second plan. A retryable install comes with tracker-delivered plans.
   only Remote Write bodies to the raw store, which would miss their samples;
 - with forward mode on: every other path, proxied to the raw store;
 - always: `GET`/`POST /clickhouse/query` and `GET /clickhouse/ping`
-  (unanswered queries forwarded with `--clickhouse-url`, else refused); with
+  (unanswered queries forwarded with `--clickhouse-url`, else refused, in
+  forward mode too); with
   `--elastic-url`: `POST /_sql` and `/_search`.
 
 `/metrics` is rendered in `data-plane` (`metrics_endpoint.rs`) from the
