@@ -209,8 +209,22 @@ cargo run -p control_plane -- \
   --workload docs/examples/planner-layering-example1.json --out plan.json --report report.json
 
 # Serve Remote Write on /api/v1/write and the query API on /api/v1/query[_range].
-cargo run -p data_plane -- --plan plan.json --prometheus-url http://localhost:9090
+cargo run -p data_plane -- --plan plan.json \
+  --workload docs/examples/planner-layering-example1.json --prometheus-url http://localhost:9090
 ```
+
+`--workload` gives the data plane the workload the plan was planned from:
+a sample of a metric (or SQL table) the plan reads whose value breaks the
+sign its data workload declares (`column_signs`, e.g. `{"value":
+"non_negative"}` for a latency; a counter is non-negative without one) is
+refused, since the plan's accuracy guarantees rely on that sign (a
+DDSketch's relative error holds for values of one sign). Remote Write and
+`/api/v1/import` answer 400 naming the first such sample, having ingested
+the request's other samples (as Prometheus answers out-of-order samples, so
+senders do not retry); OTLP counts them in the reply's `partial_success`;
+file ingest skips and logs them. All are counted in
+`asap_samples_total{outcome="rejected_sign"}`. A counter reset, zero and
+NaN break no sign. Without `--workload`, no sign is checked.
 
 `deployment/Dockerfile` builds both binaries into one image
 (`docker build -f deployment/Dockerfile -t asap-backend .` from the

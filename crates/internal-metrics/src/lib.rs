@@ -428,6 +428,9 @@ pub struct Metrics {
     pub otlp_decode: PhaseStats,
     /// OTLP data points rejected: points of sums with DELTA temporality.
     pub otlp_rejected_points: AtomicU64,
+    /// Samples refused at ingest for breaking the sign the data workload
+    /// declares for their metric.
+    pub samples_rejected_sign: AtomicU64,
     /// Storing one ingest command's samples on the ingest thread: routing,
     /// appending, closing windows, compacting and evicting panes.
     pub append: PhaseStats,
@@ -475,6 +478,7 @@ impl Metrics {
             remote_write_decode: PhaseStats::default(),
             otlp_decode: PhaseStats::default(),
             otlp_rejected_points: AtomicU64::new(0),
+            samples_rejected_sign: AtomicU64::new(0),
             append: PhaseStats::default(),
             precompute: groups
                 .iter()

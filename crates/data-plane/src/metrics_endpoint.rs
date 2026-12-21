@@ -131,7 +131,7 @@ pub(crate) fn render(metrics: &Metrics, gauges: &Gauges) -> String {
         &mut out,
         "asap_samples_total",
         "counter",
-        "Samples by what ingestion did with them.",
+        "Samples by what ingestion did with them; rejected_sign: refused at ingest for breaking the sign the data workload declares for their metric.",
     );
     let stats = gauges.stats;
     for (outcome, count) in [
@@ -141,6 +141,10 @@ pub(crate) fn render(metrics: &Metrics, gauges: &Gauges) -> String {
         ("dropped_future", stats.samples_dropped_future),
         ("unrouted", stats.samples_unrouted),
         ("merged_late", stats.samples_merged_late),
+        (
+            "rejected_sign",
+            metrics.samples_rejected_sign.load(Ordering::Relaxed),
+        ),
     ] {
         let _ = writeln!(out, "asap_samples_total{{outcome=\"{outcome}\"}} {count}");
     }

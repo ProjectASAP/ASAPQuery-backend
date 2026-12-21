@@ -2,6 +2,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
+use asap_executor::planner::workload::PlanningWorkload;
 use clap::Parser;
 
 /// jemalloc: Remote Write decoding and query runs allocate many small,
@@ -33,6 +35,13 @@ struct Args {
     /// Plan written by the control plane.
     #[arg(long)]
     plan: PathBuf,
+    /// The workload the plan was planned from (the control plane's
+    /// `--workload`): a sample of a metric the plan reads whose value
+    /// breaks the sign its data workload declares (`column_signs`; a
+    /// counter's is non-negative) is refused at ingest, since the plan's
+    /// accuracy guarantees rely on it. Without it, no sign is checked.
+    #[arg(long)]
+    workload: Option<PathBuf>,
     /// Prometheus base URL that answers forwarded queries.
     #[arg(long, default_value = "http://localhost:9090")]
     prometheus_url: String,
@@ -336,6 +345,14 @@ async fn main() -> anyhow::Result<()> {
     let advance_watermark = args.ingest_file.ingest_file_advance_watermark;
     let file_source = args.ingest_file.source()?;
     let plan = std::fs::read_to_string(&args.plan)?;
+    let data_workload = match &args.workload {
+        Some(path) => {
+            let workload: PlanningWorkload = serde_json::from_str(&std::fs::read_to_string(path)?)
+                .with_context(|| format!("parsing {}", path.display()))?;
+            workload.data_workload.unwrap_or_default()
+        }
+        None => Default::default(),
+    };
     let (collector, raw_metrics, views_file) = match &args.collector_views {
         Some(path) => {
             let file = collector_views_file::read(path)?;
@@ -405,6 +422,7 @@ async fn main() -> anyhow::Result<()> {
                     previous_plan_match_keys,
                     ..collector
                 },
+                data_workload,
                 ..EngineOptions::default()
             },
         )

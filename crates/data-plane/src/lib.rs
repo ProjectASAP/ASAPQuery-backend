@@ -26,6 +26,7 @@
 //! (labels, series, metadata), proxied with `x-asap-execution: forwarded`.
 
 pub mod collector_views_file;
+pub mod declared_signs;
 mod dispatcher;
 pub mod engine;
 mod installer;
@@ -48,6 +49,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use clickhouse_http::fallback::ClickHouseHttpFallback;
 use common::{FallbackClient, QueryRequest, QueryResult};
+use declared_signs::SignViolations;
 use dispatcher::{Fallback, NotAnswerableReason};
 use engine::{EngineHandle, EngineOptions};
 use precompute::engine::IngestError;
@@ -544,13 +546,17 @@ async fn write(State(state): State<Arc<DataPlane>>, body: Bytes) -> Response {
                 },
                 None => None,
             };
-            if let Some(refused) = ingest(&state, samples, "Remote Write") {
-                return refused.into_response();
-            }
+            let violations = match ingest(&state, samples, "Remote Write") {
+                Ok(violations) => violations,
+                Err(refused) => return refused.into_response(),
+            };
+            // The raw store gets the whole body, refused samples too: it
+            // assumes no sign, and the sender does not retry a 400, so
+            // dropping the body would lose its other samples.
             if let Some(reservation) = reservation {
                 reservation.commit(body);
             }
-            StatusCode::NO_CONTENT.into_response()
+            write_reply(violations)
         }
         Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     }
@@ -565,12 +571,24 @@ async fn write_victoriametrics(State(state): State<Arc<DataPlane>>, body: Bytes)
         Ok(samples) => samples,
         Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     };
-    if !samples.is_empty() {
-        if let Some(refused) = ingest(&state, samples, "VictoriaMetrics Remote Write") {
-            return refused.into_response();
-        }
+    if samples.is_empty() {
+        return StatusCode::NO_CONTENT.into_response();
     }
-    StatusCode::NO_CONTENT.into_response()
+    match ingest(&state, samples, "VictoriaMetrics Remote Write") {
+        Ok(violations) => write_reply(violations),
+        Err(refused) => refused.into_response(),
+    }
+}
+
+/// A Remote Write reply once the engine has the request's samples: 204, or
+/// 400 naming the samples refused for breaking their metric's declared
+/// sign. Prometheus answers a request with out-of-order samples the same
+/// way, having stored its other samples, so the sender does not retry it.
+fn write_reply(violations: Option<SignViolations>) -> Response {
+    match violations {
+        None => StatusCode::NO_CONTENT.into_response(),
+        Some(violations) => (StatusCode::BAD_REQUEST, violations.to_string()).into_response(),
+    }
 }
 
 /// `POST /v1/metrics`: an OTLP/HTTP metrics body (protobuf, gzip when its
@@ -579,7 +597,8 @@ async fn write_victoriametrics(State(state): State<Arc<DataPlane>>, body: Bytes)
 /// ([`otlp`], [`precompute::collector`]). Replies as OTLP/HTTP asks: 200 with
 /// an `ExportMetricsServiceResponse` once the engine has the samples and
 /// states, its `partial_success` counting the points rejected (sums with
-/// DELTA temporality, states failing a check); 400 for a malformed body or
+/// DELTA temporality, states failing a check, samples breaking their
+/// metric's declared sign); 400 for a malformed body or
 /// view identity, 415 for OTLP/JSON, which is not
 /// decoded, and 503 or 500 as Remote Write, each with a `google.rpc.Status`
 /// body, encoded as the request was. Not served in forward mode (see
@@ -691,8 +710,9 @@ fn decode_otlp(
 /// Hands a decoded OTLP request to the engine: its collector view states,
 /// then its samples. `Ok` with the `ExportMetricsServiceResponse` once the
 /// engine has them, its `partial_success` counting the points rejected
-/// (sums with DELTA temporality, states failing a check); `Err` with 503
-/// or 500 as Remote Write is refused.
+/// (sums with DELTA temporality, states failing a check, samples breaking
+/// their metric's declared sign); `Err` with 503 or 500 as Remote Write is
+/// refused.
 async fn ingest_otlp(
     state: &DataPlane,
     decoded: remote_write::OtlpDecoded,
@@ -701,6 +721,13 @@ async fn ingest_otlp(
     let decode_rejected_points = decoded.rejected_points();
     let mut rejected_points = decode_rejected_points;
     let mut message = decoded.rejection_message();
+    let mut add_rejected = |points: u64, reason: String| {
+        rejected_points += points;
+        message = Some(match message.take() {
+            Some(earlier) => format!("{earlier}; {reason}"),
+            None => reason,
+        });
+    };
     // Before the samples: a request refused for them (503) is retried
     // whole, and its states are then duplicates, which are ignored; the
     // other way round, a request refused for its states would ingest its
@@ -711,18 +738,14 @@ async fn ingest_otlp(
             .ingest_collector_states(decoded.view_states)
             .await
         {
-            Ok(report) if report.rejected_total() > 0 => {
-                rejected_points += report.rejected_total();
-                let states = format!(
+            Ok(report) if report.rejected_total() > 0 => add_rejected(
+                report.rejected_total(),
+                format!(
                     "{} collector view states were rejected: {:?}",
                     report.rejected_total(),
                     report.rejected
-                );
-                message = Some(match message {
-                    Some(points) => format!("{points}; {states}"),
-                    None => states,
-                });
-            }
+                ),
+            ),
             Ok(_) => {}
             Err(IngestError::Busy) => {
                 return Err((
@@ -740,8 +763,8 @@ async fn ingest_otlp(
         }
     }
     if !decoded.samples.is_empty() {
-        if let Some(refused) = ingest(state, decoded.samples, "OTLP") {
-            return Err(refused);
+        if let Some(violations) = ingest(state, decoded.samples, "OTLP")? {
+            add_rejected(violations.samples, violations.to_string());
         }
     }
     let reply = otlp::export_response_body(rejected_points, message.as_deref());
@@ -827,34 +850,53 @@ impl Drop for BodyBuffer {
     }
 }
 
-/// Hands decoded samples to the engine: `None` once it has them, or the
-/// status and reason refusing them when it is busy (503, which senders
-/// retry) or has stopped (500).
+/// Hands decoded samples to the engine, but for those breaking their
+/// metric's declared sign ([`declared_signs`]): `Ok` once it has the others,
+/// with the refused ones, if any (counted then, so a retried 503 counts
+/// once); `Err` with the status and reason refusing them all when it is
+/// busy (503, which senders retry) or has stopped (500).
 fn ingest(
     state: &DataPlane,
-    samples: Vec<storage::store::RawSample>,
+    mut samples: Vec<storage::store::RawSample>,
     protocol: &str,
-) -> Option<(StatusCode, String)> {
-    let refused = match state.engine.try_ingest(samples).err()? {
-        IngestError::Busy => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            IngestError::Busy.to_string(),
-        ),
-        IngestError::Stopped => {
-            tracing::error!("{protocol} refused: the engine has stopped");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                IngestError::Stopped.to_string(),
-            )
+) -> Result<Option<SignViolations>, (StatusCode, String)> {
+    let violations = state
+        .engine
+        .declared_signs()
+        .remove_violations(&mut samples);
+    if !samples.is_empty() {
+        match state.engine.try_ingest(samples) {
+            Ok(()) => {}
+            Err(IngestError::Busy) => {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    IngestError::Busy.to_string(),
+                ))
+            }
+            Err(IngestError::Stopped) => {
+                tracing::error!("{protocol} refused: the engine has stopped");
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    IngestError::Stopped.to_string(),
+                ));
+            }
         }
-    };
-    Some(refused)
+    }
+    if let Some(violations) = &violations {
+        state
+            .engine
+            .metrics()
+            .samples_rejected_sign
+            .fetch_add(violations.samples, Ordering::Relaxed);
+    }
+    Ok(violations)
 }
 
 /// Ingests a CSV or JSON-lines file ([`file_ingest`]) through the path
 /// Remote Write requests take, one batch of rows at a time, a batch waiting
-/// while the engine is busy where a request would get 503. With
-/// `advance_watermark`, then raises the event-time barrier to the file's
+/// while the engine is busy where a request would get 503. A row breaking
+/// its metric's declared sign is skipped, counted and logged, as Remote
+/// Write refuses such a sample. With `advance_watermark`, then raises the event-time barrier to the file's
 /// newest sample (as `/api/v1/precompute/watermark` does), so every window
 /// ending by then is refreshed without waiting for the wall clock; only for
 /// a data plane the file is the only producer of, since the barrier makes
@@ -873,12 +915,23 @@ pub async fn ingest_file(
         // `try_ingest` takes the batch and drops it when busy, so each
         // try hands it a copy (`RawSample`: an interned series pointer, a
         // time and a value).
-        remote_write::read_file_samples(&source, |batch| loop {
-            match reader_state.engine.try_ingest(batch.clone()) {
-                Ok(()) => return Ok(()),
-                Err(IngestError::Busy) => std::thread::sleep(Duration::from_millis(10)),
-                Err(IngestError::Stopped) => return Err(IngestError::Stopped.to_string()),
+        remote_write::read_file_samples(&source, |mut batch| {
+            let engine = &reader_state.engine;
+            if let Some(violations) = engine.declared_signs().remove_violations(&mut batch) {
+                tracing::warn!(path = %source.path.display(), "{violations}");
+                engine
+                    .metrics()
+                    .samples_rejected_sign
+                    .fetch_add(violations.samples, Ordering::Relaxed);
             }
+            while !batch.is_empty() {
+                match engine.try_ingest(batch.clone()) {
+                    Ok(()) => break,
+                    Err(IngestError::Busy) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(IngestError::Stopped) => return Err(IngestError::Stopped.to_string()),
+                }
+            }
+            Ok(())
         })
     })
     .await??;
