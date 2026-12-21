@@ -23,7 +23,7 @@ Statements marked *(inferred)* come from reading code, not from a test or a
 run. Items marked *(pending)* are planned or in progress and not on `main`.
 
 Terms are ASAPPlanner's: a **plan** is an `InstallablePlan` (a
-`PhysicalASAPDAG`, one query text per root, and the holes its queries
+`PhysicalASAPDAG`, one query text per root, and the free variables its queries
 read); a **view** is a `MaterializedView` (a DAG node whose output is kept
 across evaluations); a **refresh group** is an `IngestionRefreshGroup`
 (views refreshed together, one ingestion run per window `(e − W, e]`); a
@@ -45,7 +45,7 @@ Planner's revision so the build has one copy (`BE Cargo.toml:36-39`).
 
 ```text
  PlanningWorkload ──plan_installable──▶ InstallablePlan ──plan file──▶ data plane
- (control-plane)     (asap-planner)     {dag, query_texts, holes}       │
+ (control-plane)     (asap-planner)     {dag, query_texts, free_variables}       │
                                                                          ├─ precompute: compile + execute_ingestion per refresh window
                                                                          ├─ query:      compile + execute per evaluation time
                                                                          └─ storage:    RunStore implements asap_executor::DataStore
@@ -107,7 +107,7 @@ The planner types the control plane fills in:
 | Type | Where (AP) | What the backend puts in it |
 |---|---|---|
 | `PlanningWorkload { query_workload, data_workload }` | `crates/types/src/workload/planning.rs:13` | Read as JSON from `--workload` (`BE crates/planner/src/main.rs:125`); the control plane builds none itself |
-| `QueryWorkload { language, query_batch, repeating_queries, holes, … }` | `crates/types/src/workload/query.rs:634` | `language` PromQL → `FrontendInput::Promql`; SQL (`{"sql": "clickhouse_sql"}`) → `FrontendInput::Sql` over `--sql-tables` (`BE crates/planner/src/main.rs:146-148`) |
+| `QueryWorkload { language, query_batch, repeating_queries, free_variables, … }` | `crates/types/src/workload/query.rs:634` | `language` PromQL → `FrontendInput::Promql`; SQL (`{"sql": "clickhouse_sql"}`) → `FrontendInput::Sql` over `--sql-tables` (`BE crates/planner/src/main.rs:146-148`) |
 | `RepeatingEntry { query, demand, requirements, predictability, range_evaluation }` | `query.rs:450` | `demand` is usually `FixedIntervalAt { interval, evaluation_phase }` (`query.rs:181`), which fixes the evaluation grid the plan is built for |
 | `QueryRequirements { accuracy: AccuracyTarget, max_latency_ms }` | `query.rs:82` | `AccuracyTarget { accuracy_metric, max_error, failure_probability, accuracy_scope }` (`crates/types/src/accuracy/target/mod.rs:234`); a query with `max_error: 0` is planned exact |
 | `RangeEvaluation { step_ms, span_ms }` | `query.rs:348` | The range request a repeating query is evaluated as; with `final_query_results_cached` Stage 3 retains inputs for one refresh interval instead of the whole span |
@@ -151,7 +151,7 @@ pub struct InstallablePlan {
     pub wire_version: u32,        // INSTALLABLE_PLAN_WIRE_VERSION = 17 (AP crates/types/src/plan/mod.rs:22)
     pub dag: PhysicalASAPDAG,     // nodes carry timing, Lifetime, θ and retention_ms
     pub query_texts: Vec<String>, // query i is answered by dag.roots[i]
-    pub holes: Vec<InstalledHole>, // each hole's domain, binder and reader nodes; omitted from JSON when empty
+    pub free_variables: Vec<InstalledFreeVariable>, // each free variable's domain, binder and reader nodes; omitted from JSON when empty
 }
 
 impl InstallablePlan {
@@ -222,7 +222,7 @@ What it reads from the plan:
 | Raw look-back of a query-time `Scan` | `PhysicalASAPDAGNode.retention_ms` (`crates/types/src/plan/physical_asap_dag.rs:97`) | Raw samples of that metric kept that far back, plus the margin; `None` keeps every sample (`BE ingestion.rs:479-496`) |
 | Scanned metrics and tables | `NonASAPOp::Scan { source: Source::TimeSeries { metric } \| Source::Table { table_ref } }` | Both read the stored metric of that name (`storage::store::stored_metric`, `BE crates/data-plane/storage-engine/src/store.rs:2558-2563`); samples of any other metric are not stored (`BE store.rs:2537`) |
 | State type of a view | the compiled run's `output_schema(id)` | `common::holds_order_sensitive_state` (`BE crates/common/src/summary_state.rs:16-31`, by `ExactKind`): counter and `irate` views are moved to a group of their own and recomputed from raw samples on late data (`BE ingestion.rs:2129`); a `Last` view is not order-sensitive |
-| Holes | `InstallablePlan.holes`; `Slot<T>` operator fields (`crates/types/src/ir/hole.rs:35`), e.g. `Aggregate.reduction: Slot<Reduction>` (`crates/types/src/ir/operator/non_asap.rs:89`) | Nothing binds a hole (gap 3). Collector placement treats an `Aggregate` whose grouping is a hole as not local to a partition (`BE crates/planner/src/collector_views.rs:541-547`) |
+| Free variables | `InstallablePlan.free_variables`; `Slot<T>` operator fields (`crates/types/src/ir/free_variable.rs:35`), e.g. `Aggregate.reduction: Slot<Reduction>` (`crates/types/src/ir/operator/non_asap.rs:89`) | Nothing binds a free variable (gap 3). Collector placement treats an `Aggregate` whose grouping is a free variable as not local to a partition (`BE crates/planner/src/collector_views.rs:541-547`) |
 | Plan identity | `PhysicalASAPDAG::plan_id()` (`physical_asap_dag.rs:316`) | Must equal the collector-views file's plan (`BE crates/data-plane/ingest-engine/src/engine.rs:430-436`) |
 
 The backend regroups the planner's refresh groups (order-sensitive views
@@ -294,8 +294,8 @@ pub trait DataStore {
     /// per read (a window read back from a file) owns that memory and bounds it itself.
     fn read_materialized_view(&self, view: &MaterializedView, request: &MaterializedViewRequest,
         context: RunContext) -> Result<OutputStream<'_, Batch>, Error>;
-    fn read_hole_relation(&self, hole: &HoleId, schema: &SchemaRef, context: RunContext)
-        -> Result<OutputStream<'_, Batch>, Error> { /* default: "hole … is not bound" */ }
+    fn read_free_variable_relation(&self, free_variable: &FreeVariableId, schema: &SchemaRef, context: RunContext)
+        -> Result<OutputStream<'_, Batch>, Error> { /* default: "free variable … is not bound" */ }
 }
 pub struct RawDataRequest<'a> {
     pub time_range_ms: Option<(i64, i64)>, // a hint: the executor re-applies it
@@ -445,7 +445,7 @@ q0  sum by (job) (sum_over_time(requests[5m]))   exact
 q1  quantile_over_time(0.99, latency[5m])        rank error ≤ 0.01, δ 0.001
 ```
 
-The plan (wire version 17, `roots = [9, 2]`, no holes):
+The plan (wire version 17, `roots = [9, 2]`, no free variables):
 
 | Node | Operator | Timing | Lifetime | `retention_ms` |
 |---|---|---|---|---|
@@ -506,7 +506,7 @@ Calls, in order:
 
 - **A valid plan.** `plan_installable` returns a plan that passes
   `validate()` (wire version, one text per root, no standalone scalar
-  query, each hole read by a query-time node not kept across evaluations,
+  query, each free variable read by a query-time node not kept across evaluations,
   each retention covering how far back it is read) and that the planner's
   executor compiles: each refresh group with its views as roots, and the
   query run (`AP installable/mod.rs:424-449,564-569,631-649`).
@@ -673,8 +673,9 @@ gone. What changed at the boundary, and why:
 
 | Change | Where | Why | Effect on the backend |
 |---|---|---|---|
-| `InstallablePlan.holes` and `Slot<T>` operator fields; `DataStore::read_hole_relation` (default: an error); `validate()` checks hole readers | `AP installable/mod.rs:62-120`, `AP ir/hole.rs`, `AP data_store.rs:52-66` | Queries with parameters bound at query time (intents) | Plans without holes read as before; nothing binds a hole (gap 3); collector placement treats a hole grouping as not local |
-| Plan wire version 16 → 17 (still 17) | `AP crates/types/src/plan/mod.rs:22` | Holes in the plan file | Plan files written at 16 are refused; replan |
+| `InstallablePlan.free_variables` and `Slot<T>` operator fields; `DataStore::read_free_variable_relation` (default: an error); `validate()` checks free variable readers | `AP installable/mod.rs:62-120`, `AP ir/free_variable.rs`, `AP data_store.rs:52-66` | Queries with parameters bound at query time (intents) | Plans without free variables read as before; nothing binds a free variable (gap 3); collector placement treats a free variable grouping as not local |
+| Plan wire version 16 → 17 (still 17) | `AP crates/types/src/plan/mod.rs:22` | Free variables in the plan file | Plan files written at 16 are refused; replan |
+| Plan wire version 17 → 18: holes renamed free variables (`InstallablePlan.holes` → `free_variables`, `HoleRelation` → `FreeVariableRelation`, a slot `{"hole": id}` → `{"free_variable": id}`, the workload's `holes` → `free_variables`) | `AP crates/types/src/plan/mod.rs:22` | One name for the concept, the one SIL already used | Names only; plan files written at 17 are refused, replan; workloads using `holes` are refused by `deny_unknown_fields` |
 | Plan wire version 18 → 19 (pending: ASAPPlanner#1686); views refreshed once over an absolute window: `IngestionRefreshGroup.refresh: IngestionRefresh { Periodic(RefreshWindow), Once(AbsoluteWindow { start_ms, end_ms }), Unbounded }` replaces `refresh_window`, and `MaterializedView::retention() -> ViewRetention { BackFromNewestEvaluationMs(u64), UntilPlanRemoved }` replaces `retention_ms()` | `AP materialized_view/mod.rs`, `AP plan/time_window.rs` (`AbsoluteWindow`, `absolute_window_computed_from`) | A range under `@ T` (PromQL `m[w] @ T`, SQL constant time bounds) plans without raw data as one state built once | Build a `Once` group in one ingestion run when ingestion has sealed `end_ms`; keep its state until the plan is removed; answer not-ready before; refuse at install when the window starts before the stream and raw data is not kept |
 | `ViewStateKey.state_format_version`, `STATE_FORMAT_VERSION` = 2; a key of another format, or without one, is refused | `AP view_state_key.rs:15-95` | A counter state's sixth word changed meaning (format 2: the sum of values before resets, for NaN-safe rates) | Segment file format 7 records the state format; older segments are set aside, not rebuilt; collector and backend must upgrade together |
 | `ExactKind::Last`, a series' latest sample | AP Pass 1 and executor | Instant selectors plan with no raw samples | Stored as `CompactKind::LastSample`; not order-sensitive, so late samples merge |
@@ -711,17 +712,17 @@ Each with an example, a one-line suggestion and its status on `2c8e0e07`.
    answerable grid from `InstallablePlan`, so a dispatcher (and ASAPQuery's
    runtime info) can tell clients when to query.
    **Status: open.**
-3. **Holes.** A plan with holes installs (`validate` passes), but neither
-   `RunStore` nor the dispatcher binds a hole, so every query reading one
+3. **Free variables.** A plan with free variables installs (`validate` passes), but neither
+   `RunStore` nor the dispatcher binds a free variable, so every query reading one
    fails and is forwarded *(inferred)*. The executor now offers a binding
-   wrapper over another store (`BoundHoleRelations`,
-   `AP data_store.rs:52-56`), and a `Slot` hole on an operator field panics
-   if read as a value (`AP ir/hole.rs:49-55`). Neither the backend nor
+   wrapper over another store (`BoundFreeVariableRelations`,
+   `AP data_store.rs:52-56`), and a `Slot` free variable on an operator field panics
+   if read as a value (`AP ir/free_variable.rs:49-55`). Neither the backend nor
    ASAPQuery's design says where a binding enters (`QueryRequest`?
    `AnswerSource`?). Example: an intent whose second query reads the top-k
    keys of the first. Suggestion: decide the binding's carrier before
    adopting intent plans.
-   **Status: open.** On `main` only collector placement reads a hole
+   **Status: open.** On `main` only collector placement reads a free variable
    (`Slot<Reduction>`); a round loop that binds parameter slots exists in
    draft, not on `main`.
 4. **Who owns a view state's encoding.** `storage` encodes states by naming
