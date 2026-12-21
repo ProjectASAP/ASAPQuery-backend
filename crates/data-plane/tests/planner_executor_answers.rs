@@ -740,8 +740,8 @@ async fn quantile_ratio_of_a_gauge_declared_non_negative_answers_within_bound() 
 }
 
 /// A counter's samples are non-negative by definition: declared as a
-/// counter (`metric_type`), with no sign declared, the ratio has the same
-/// plan without raw samples.
+/// counter (`metric_type`), with no sign declared, the ratio is planned
+/// over a DDSketch without raw samples.
 #[test]
 fn quantile_ratio_of_a_counter_is_planned_without_a_declared_sign() {
     let counter = plan_without_raw_samples(
