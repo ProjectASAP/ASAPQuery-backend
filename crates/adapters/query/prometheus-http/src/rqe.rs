@@ -449,9 +449,9 @@ impl RqeExpr {
     /// its grouping names each series: the top `k` of each series' sum,
     /// `topk by (topk_by) (k, sum_over_time(data[1m]))`, without the
     /// `sum by (grouping)` [`Self::to_promql`] writes. It answers the leaf
-    /// only when the grouping names each series, which its answer shows:
-    /// each series' labels are then the grouping's. `None` for any other
-    /// tree.
+    /// only when the grouping names every series of the metric (each
+    /// series' labels, but its name, within the grouping), which the caller
+    /// checks against the series it stores. `None` for any other tree.
     pub fn per_series_topk_promql(&self) -> Option<String> {
         let RqeExpr::Rqe { rqe } = self else {
             return None;

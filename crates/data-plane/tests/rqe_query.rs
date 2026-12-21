@@ -219,5 +219,5 @@ async fn the_per_series_form_does_not_answer_a_coarser_grouping() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["errorType"], "bad_data", "{body}");
     let error = body["error"].as_str().unwrap();
-    assert!(error.contains("does not name each series"), "{error}");
+    assert!(error.contains("does not name every series"), "{error}");
 }

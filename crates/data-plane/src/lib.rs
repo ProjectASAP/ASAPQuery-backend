@@ -1041,19 +1041,39 @@ async fn rqe_query(State(state): State<Arc<DataPlane>>, body: Bytes) -> Response
     };
     let dispatcher = state.engine.dispatcher();
     // The planned query of the same meaning; for a top-k leaf, also
-    // ASAPQuery's per-series spelling, when the grouping names each series
-    // (checked on its answer, below).
+    // ASAPQuery's per-series spelling, which ranks series: it answers the
+    // leaf only when the grouping names every series of the metric, each
+    // series' labels (but its name) within the grouping.
     let per_series_topk = request.expr.per_series_topk_promql();
-    let (planned, grouping) = match dispatcher.planned_promql(&query) {
-        Some(planned) => (planned, None),
+    let (planned, per_series) = match dispatcher.planned_promql(&query) {
+        Some(planned) => (planned, false),
         None => match per_series_topk
             .as_deref()
             .and_then(|query| dispatcher.planned_promql(query))
         {
-            Some(planned) => (planned, Some(request.expr.output_labels())),
+            Some(planned) => (planned, true),
             None => return bad_data(&NotAnswerableReason::Unmatched.into_message(&query)),
         },
     };
+    if per_series {
+        let grouping = request.expr.output_labels();
+        let metric = &request.expr.leaves()[0].metric;
+        let outside = storage::series_ids::series_of_metric(metric)
+            .into_iter()
+            .find_map(|series| {
+                series
+                    .keys()
+                    .find(|name| *name != "__name__" && !grouping.contains(name))
+                    .cloned()
+            });
+        if let Some(label) = outside {
+            return bad_data(&format!(
+                "{}; the planned {planned:?} ranks each series, but the grouping {grouping:?} \
+                 does not name every series of {metric:?} (some also differ by {label:?})",
+                NotAnswerableReason::Unmatched.into_message(&query)
+            ));
+        }
+    }
     let samples = match dispatcher.instant(planned, time_ms).await {
         Ok(samples) => samples,
         Err(NotAnswerableReason::NotReady(_)) => Default::default(),
@@ -1064,39 +1084,24 @@ async fn rqe_query(State(state): State<Arc<DataPlane>>, body: Bytes) -> Response
             return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(body)).into_response();
         }
     };
-    let samples = match grouping {
-        None => samples,
-        // The per-series form ranks series: it answers the leaf only when
-        // the grouping names each series, so keeping only the grouping's
-        // labels drops nothing but the metric name.
-        Some(grouping) => {
-            let dropped = samples.iter().find_map(|sample| {
-                sample
-                    .labels
-                    .keys()
-                    .find(|name| *name != "__name__" && !grouping.contains(name))
-            });
-            if let Some(label) = dropped {
-                return bad_data(&format!(
-                    "{}; the planned {planned:?} ranks each series, but the grouping \
-                     {grouping:?} does not name each series (they also differ by {label:?})",
-                    NotAnswerableReason::Unmatched.into_message(&query)
-                ));
-            }
-            Arc::new(
-                samples
-                    .iter()
-                    .map(|sample| {
-                        let mut labels = (*sample.labels).clone();
-                        labels.remove("__name__");
-                        common::ResultSample {
-                            labels: Arc::new(labels),
-                            value: sample.value,
-                        }
-                    })
-                    .collect(),
-            )
-        }
+    // The per-series answer's series are labelled by the grouping (checked
+    // above) and the metric name, which the tree's answer does not carry.
+    let samples = if per_series {
+        Arc::new(
+            samples
+                .iter()
+                .map(|sample| {
+                    let mut labels = (*sample.labels).clone();
+                    labels.remove("__name__");
+                    common::ResultSample {
+                        labels: Arc::new(labels),
+                        value: sample.value,
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        samples
     };
     let mut response =
         axum::Json(prometheus_http::VectorResponse { time_ms, samples }).into_response();
