@@ -236,6 +236,10 @@ struct Args {
     /// `pread`.
     #[arg(long, value_enum, default_value_t = ViewRead::Mmap)]
     view_read: ViewRead,
+    /// On SIGTERM or SIGINT, how long to wait for the refreshed windows
+    /// still queued to be written and synced before exiting anyway.
+    #[arg(long, default_value_t = 20)]
+    shutdown_timeout_seconds: u64,
     /// For tests: how long each persist thread waits before writing each
     /// window, as a slow disk would.
     #[arg(long, default_value_t = 0, hide = true)]
@@ -481,7 +485,14 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(address = %listener.local_addr()?, "listening");
     let app = router(state.clone());
-    let http = async move { anyhow::Ok(axum::serve(listener, app).await?) };
+    // Set once the shutdown has drained the engine: the servers then
+    // finish the requests in flight and stop.
+    let (stop_serving, serving_stopped) = tokio::sync::watch::channel(false);
+    let stopped = |mut receiver: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = receiver.wait_for(|&stop| stop).await;
+    };
+    let http = axum::serve(listener, app).with_graceful_shutdown(stopped(serving_stopped.clone()));
+    let http = async move { anyhow::Ok(http.await?) };
     let grpc_listener = match &args.otlp_grpc_listen {
         Some(address) => {
             let listener = tokio::net::TcpListener::bind(address).await?;
@@ -492,19 +503,67 @@ async fn main() -> anyhow::Result<()> {
     };
     let grpc = async {
         match grpc_listener {
-            Some(listener) => serve_otlp_grpc(state.clone(), listener).await,
+            Some(listener) => {
+                serve_otlp_grpc(state.clone(), listener, stopped(serving_stopped.clone())).await
+            }
             None => Ok(()),
         }
     };
+    let (stop_file, file_stopped) = tokio::sync::watch::channel(false);
     let file = async {
         let Some(source) = file_source else {
             return anyhow::Ok(());
         };
         let path = source.path.clone();
-        let read = ingest_file(state.clone(), source, advance_watermark).await?;
-        tracing::info!(path = %path.display(), rows = read.rows, "file ingested");
+        // A shutdown refuses the file's next rows: stop reading it, not
+        // fail.
+        tokio::select! {
+            biased;
+            () = stopped(file_stopped) => {
+                tracing::info!(path = %path.display(), "shutdown: file ingest stopped");
+            }
+            read = ingest_file(state.clone(), source, advance_watermark) => {
+                tracing::info!(path = %path.display(), rows = read?.rows, "file ingested");
+            }
+        }
         Ok(())
     };
-    tokio::try_join!(http, grpc, file)?;
+    let shutdown = async {
+        shutdown_signal().await?;
+        let _ = stop_file.send(true);
+        state.engine.stop();
+        tracing::info!(
+            persist_backlog_windows = state.engine.persist_backlog_windows(),
+            "shutdown: writes refused (503); waiting for the refreshed windows to be written"
+        );
+        let engine = state.clone();
+        let timeout = Duration::from_secs(args.shutdown_timeout_seconds);
+        if tokio::task::spawn_blocking(move || engine.engine.wait_stopped(timeout)).await? {
+            tracing::info!("shutdown: every refreshed window is written and synced");
+        } else {
+            tracing::error!(
+                persist_backlog_windows = state.engine.persist_backlog_windows(),
+                timeout_seconds = args.shutdown_timeout_seconds,
+                "shutdown: the refreshed windows were not all written in time; the ones left are lost"
+            );
+        }
+        let _ = stop_serving.send(true);
+        anyhow::Ok(())
+    };
+    tokio::try_join!(http, grpc, file, shutdown)?;
+    tracing::info!("shutdown: servers stopped");
+    Ok(())
+}
+
+/// Waits for SIGTERM or SIGINT.
+async fn shutdown_signal() -> anyhow::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let name = tokio::select! {
+        _ = terminate.recv() => "SIGTERM",
+        _ = interrupt.recv() => "SIGINT",
+    };
+    tracing::info!(signal = name, "shutdown: signal received");
     Ok(())
 }

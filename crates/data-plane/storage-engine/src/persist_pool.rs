@@ -113,6 +113,7 @@ pub struct PersistOptions {
 /// the threads is bounded by bytes.
 pub struct PersistPool {
     shards: Vec<Sender<PersistJob>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
     max_bytes: u64,
     backlog: Arc<PersistBacklog>,
     metrics: Arc<Metrics>,
@@ -128,20 +129,23 @@ impl PersistPool {
         metrics: Arc<Metrics>,
     ) -> std::io::Result<Self> {
         let unpersistable = Arc::new(options.unpersistable_views);
-        let mut shards = Vec::new();
+        let (mut shards, mut threads) = (Vec::new(), Vec::new());
         for (index, files) in files.split(options.threads).into_iter().enumerate() {
             let (shard, jobs) = channel();
             let (backlog, metrics) = (backlog.clone(), metrics.clone());
             let (delay, unpersistable) = (options.delay, unpersistable.clone());
-            std::thread::Builder::new()
-                .name(format!("persist-{index}"))
-                .spawn(move || {
-                    serve_persist(files, jobs, &backlog, &metrics, delay, &unpersistable)
-                })?;
+            threads.push(
+                std::thread::Builder::new()
+                    .name(format!("persist-{index}"))
+                    .spawn(move || {
+                        serve_persist(files, jobs, &backlog, &metrics, delay, &unpersistable)
+                    })?,
+            );
             shards.push(shard);
         }
         Ok(Self {
             shards,
+            threads,
             max_bytes: options.max_backlog_bytes,
             backlog,
             metrics,
@@ -208,6 +212,17 @@ impl PersistPool {
         };
         if self.shards[group % self.shards.len()].send(job).is_err() {
             tracing::error!(group, "the persist thread has stopped");
+        }
+    }
+
+    /// Stops the persist threads once they have written and synced every
+    /// window queued, and waits for them.
+    pub fn finish(self) {
+        drop(self.shards);
+        for thread in self.threads {
+            if thread.join().is_err() {
+                tracing::error!("a persist thread panicked");
+            }
         }
     }
 
