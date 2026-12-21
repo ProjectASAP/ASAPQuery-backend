@@ -84,12 +84,14 @@ fn sum_leaf(id: &str, grouping: &[&str]) -> Value {
 }
 
 /// An `agg` over a `binary` over a `sum` leaf and a scalar: the answer of
-/// its PromQL query, each group's labels only `job`.
+/// the planned query of its meaning, however spelled (here as ASAPQuery's
+/// workloads spell it: labels in their order, the lookback in seconds,
+/// extra parentheses), each group's labels only `job`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tree_is_answered_as_its_promql_query() {
     let tree = json!({"agg": "avg", "by": ["job"], "of":
         {"op": "/", "lhs": sum_leaf("q", &["job", "instance"]), "rhs": {"scalar": 2.0}}});
-    let query = "avg by (job) (sum by (instance, job) (sum_over_time(data[1m])) / 2)";
+    let query = "avg by(job) ((sum by (job, instance) (sum_over_time(data[60s]))) / 2.0)";
     let app = data_plane(query).await;
     for time_s in [END_S - 30, END_S] {
         let (status, body) = rqe_query(&app, json!({"expr": tree, "time": time_s})).await;
@@ -134,6 +136,29 @@ async fn a_top_k_leaf_is_answered_as_topk() {
         3,
         "{body}"
     );
+}
+
+/// ASAPQuery's workloads write a top-k leaf whose grouping names each
+/// series per series, without `sum by (grouping)`: a plan holding that
+/// form answers the leaf, its series labelled by the grouping only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_top_k_leaf_is_answered_by_the_per_series_form() {
+    let leaf = json!({"rqe": {
+        "id": "t", "metric": "data", "capability": "topk_by_value",
+        "lookback_ms": 60_000, "grouping": ["instance", "job"], "k": 1, "topk_by": ["job"],
+    }});
+    let query = "topk by (job) (1, sum_over_time(data[1m]))";
+    let app = data_plane(query).await;
+    let (status, body) = rqe_query(&app, json!({"expr": leaf, "time": END_S})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, expected) = common::get(&app, &common::instant_uri(query, END_S)).await;
+    assert_eq!(body, expected);
+    let result = body["data"]["result"].as_array().unwrap();
+    assert_eq!(result.len(), 3, "{body}");
+    for series in result {
+        let labels: Vec<&String> = series["metric"].as_object().unwrap().keys().collect();
+        assert_eq!(labels, ["instance", "job"]);
+    }
 }
 
 /// ASAPQuery's errors: a malformed or invalid body, a tree no plan holds

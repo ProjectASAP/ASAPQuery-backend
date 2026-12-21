@@ -1005,13 +1005,15 @@ async fn query(
 
 /// `POST /api/v1/rqe_query` (ASAPQuery's RQE route): an RQE expression
 /// tree at a time in unix seconds ([`prometheus_http::rqe::RqeQueryRequest`]),
-/// answered from the plan as the PromQL query it asks
-/// ([`RqeExpr::to_promql`](prometheus_http::rqe::RqeExpr::to_promql)), with
-/// Prometheus instant-vector JSON, as ASAPQuery answers it. Never
-/// forwarded: an invalid tree, a tree with no PromQL query, or one the
-/// plan does not hold is 400 `bad_data` (ASAPQuery: an unknown RQE id); a
-/// failed run is 500 `internal`; a window not stored yet is an empty
-/// result.
+/// answered from the plan as the planned query of the same meaning as the
+/// PromQL query the tree asks
+/// ([`RqeExpr::to_promql`](prometheus_http::rqe::RqeExpr::to_promql),
+/// [`prometheus_http::promql_normal_form`]), with Prometheus instant-vector
+/// JSON at the request's time, as ASAPQuery answers it. Leaf ids are not
+/// read. Never forwarded: an invalid tree, a tree with no PromQL query, or
+/// one the plan does not hold is 400 `bad_data` (ASAPQuery: an unknown RQE
+/// id); a failed run is 500 `internal`; a window not stored yet is an
+/// empty result, as ASAPQuery answers (where `/api/v1/query` refuses it).
 async fn rqe_query(State(state): State<Arc<DataPlane>>, body: Bytes) -> Response {
     let bad_data = |reason: &str| {
         let body = axum::Json(prometheus_http::bad_data(reason));
@@ -1024,29 +1026,59 @@ async fn rqe_query(State(state): State<Arc<DataPlane>>, body: Bytes) -> Response
     if let Err(error) = request.expr.validate() {
         return bad_data(&error.to_string());
     }
-    if !request.time.is_finite() || request.time < 0.0 {
-        return bad_data(&format!(
-            "time must be a non-negative number of unix seconds, got {}",
-            request.time
-        ));
-    }
+    let time_ms = match prometheus_http::checked_seconds_to_ms(request.time) {
+        Some(time_ms) if time_ms >= 0 => time_ms,
+        _ => {
+            return bad_data(&format!(
+                "time must be a non-negative number of unix seconds, got {}",
+                request.time
+            ))
+        }
+    };
     let query = match request.expr.to_promql() {
         Ok(query) => query,
         Err(reason) => return bad_data(&reason),
     };
-    let time_ms = (request.time * 1000.0).round() as i64;
-    let samples = match state.engine.dispatcher().instant(&query, time_ms).await {
+    let dispatcher = state.engine.dispatcher();
+    // The planned query of the same meaning; for a top-k leaf, also
+    // ASAPQuery's per-series spelling, whose series keep only the
+    // grouping's labels.
+    let per_series_topk = request.expr.per_series_topk_promql();
+    let (planned, grouping) = match dispatcher.planned_promql(&query) {
+        Some(planned) => (planned, None),
+        None => match per_series_topk
+            .as_deref()
+            .and_then(|query| dispatcher.planned_promql(query))
+        {
+            Some(planned) => (planned, Some(request.expr.output_labels())),
+            None => return bad_data(&NotAnswerableReason::Unmatched.into_message(&query)),
+        },
+    };
+    let samples = match dispatcher.instant(planned, time_ms).await {
         Ok(samples) => samples,
         Err(NotAnswerableReason::NotReady(_)) => Default::default(),
-        Err(reason @ NotAnswerableReason::Unmatched) => {
-            return bad_data(&reason.into_message(&query))
-        }
         Err(reason) => {
-            let error = reason.into_message(&query);
+            let error = reason.into_message(planned);
             let body =
                 serde_json::json!({"status": "error", "errorType": "internal", "error": error});
             return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(body)).into_response();
         }
+    };
+    let samples = match grouping {
+        None => samples,
+        Some(grouping) => Arc::new(
+            samples
+                .iter()
+                .map(|sample| {
+                    let mut labels = (*sample.labels).clone();
+                    labels.retain(|name, _| grouping.contains(name));
+                    common::ResultSample {
+                        labels: Arc::new(labels),
+                        value: sample.value,
+                    }
+                })
+                .collect(),
+        ),
     };
     let mut response =
         axum::Json(prometheus_http::VectorResponse { time_ms, samples }).into_response();

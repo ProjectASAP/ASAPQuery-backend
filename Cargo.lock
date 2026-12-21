@@ -3110,6 +3110,7 @@ dependencies = [
  "bytes",
  "common",
  "form_urlencoded",
+ "promql-parser",
  "reqwest",
  "ryu",
  "serde",

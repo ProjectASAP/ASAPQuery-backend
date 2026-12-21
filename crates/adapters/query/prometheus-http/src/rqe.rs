@@ -14,7 +14,9 @@
 //! so `POST /api/v1/rqe_query` takes the same bodies ([`RqeQueryRequest`]).
 //! ASAPQuery answers a leaf from the aggregations its RQE id is configured
 //! with; here a tree is answered as one PromQL query ([`RqeExpr::to_promql`]),
-//! which the installed plan must hold.
+//! which the installed plan must hold (in any spelling of the same meaning).
+//! This file is a copy of ASAPQuery's: a change to the RQE contract there
+//! must be made here too.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -390,8 +392,9 @@ pub struct RqeQueryRequest {
 }
 
 impl RqeExpr {
-    /// The PromQL query a valid tree asks, in one canonical text: what an
-    /// installed plan must hold, character for character, to answer it.
+    /// The PromQL query a valid tree asks, in one text: an installed plan
+    /// answers the tree when it holds a query of the same meaning
+    /// ([`crate::promql_normal_form`]), however it is spelled.
     ///
     /// - A `sum` leaf is the sum, per `grouping`, of every sample in its
     ///   lookback: `sum by (job) (sum_over_time(data[1m]))`.
@@ -438,6 +441,30 @@ impl RqeExpr {
             }
             RqeExpr::Scalar { scalar } => Ok(scalar.to_string()),
         }
+    }
+}
+
+impl RqeExpr {
+    /// A root `topk_by_value` leaf as ASAPQuery's workloads write it when
+    /// its grouping names each series: the top `k` of each series' sum,
+    /// `topk by (topk_by) (k, sum_over_time(data[1m]))`, without the
+    /// `sum by (grouping)` [`Self::to_promql`] writes. Its answer carries
+    /// each series' labels, of which the tree's are its grouping. `None`
+    /// for any other tree.
+    pub fn per_series_topk_promql(&self) -> Option<String> {
+        let RqeExpr::Rqe { rqe } = self else {
+            return None;
+        };
+        if rqe.capability != RqeCapability::TopkByValue || rqe.value.is_some() {
+            return None;
+        }
+        let range = format!(
+            "sum_over_time({}[{}])",
+            rqe.metric,
+            duration(rqe.lookback_ms)
+        );
+        let buckets = rqe.topk_by.as_deref().unwrap_or_default();
+        Some(aggregate("topk", buckets, &format!("{}, {range}", rqe.k?)))
     }
 }
 

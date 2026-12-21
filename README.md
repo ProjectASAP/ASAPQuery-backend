@@ -313,7 +313,12 @@ asks, written canonically (`RqeExpr::to_promql` in `prometheus_http::rqe`):
 a `sum` leaf is `sum by (job) (sum_over_time(data[1m]))`, a
 `topk_by_value` leaf `topk by (job) (3, …)` over it, `agg` and `binary`
 nodes the PromQL aggregation and arithmetic. The installed plan must hold
-that text; the answer is Prometheus instant-vector JSON, never forwarded.
+a query of that meaning, however spelled (labels in any order, `[60m]` or
+`[1h]`, extra parentheses: `prometheus_http::promql_normal_form`); a
+top-k leaf is also answered by ASAPQuery's per-series form
+`topk by (job) (3, sum_over_time(data[1m]))`. The answer is Prometheus
+instant-vector JSON at the request's time, never forwarded; leaf ids are
+not read.
 A tree the plan does not hold, an invalid one, or one with a `quantile`,
 `cardinality` or SQL (`value`) leaf, which PromQL cannot ask, is 400
 `bad_data`; a window not stored yet is an empty result.
