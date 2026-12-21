@@ -4,9 +4,8 @@
 //! types it holds one rule both planes apply: [`holds_order_sensitive_state`].
 //!
 //! It names ASAPPlanner's types from `asap-types` only (`InstallablePlan`,
-//! the DAG's node ids, `QueryLanguage`) and the collector contract's
-//! `ViewMatchKey` (what a view's states name it by); no planner, executor or
-//! frontend is compiled for it.
+//! the DAG's node ids, `QueryLanguage`); no planner, executor or frontend
+//! is compiled for it.
 
 mod fallback;
 mod plan;
@@ -25,7 +24,7 @@ pub use query_result::{
     ResultSample, Sample, Table, TableValue,
 };
 pub use summary_state::holds_order_sensitive_state;
-pub use view_states::{CollectorSeriesStates, CollectorViewStates, ViewStateBatch, WindowState};
+pub use view_states::{CollectorPointSeries, CollectorStatePoint, CollectorViewMetric};
 
 /// The largest time, in milliseconds either side of the epoch, the data
 /// plane takes a sample at or answers a query at; beyond it a sample is

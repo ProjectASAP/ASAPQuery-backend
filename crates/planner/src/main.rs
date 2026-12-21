@@ -99,9 +99,12 @@ fn main() -> anyhow::Result<()> {
         let capabilities = CollectorCapabilities::from_json(&text)
             .with_context(|| format!("parsing {}", capabilities.display()))?;
         let (mut file, not_on_collector) = collector_sub_dag(&plan, &capabilities)?;
-        file.promote_resource_attributes =
-            otlp::LabelOptions::from_flag(&args.otlp_promote_resource_attributes)
-                .promote_resource_attributes;
+        file.promote_resource_attributes = args
+            .otlp_promote_resource_attributes
+            .iter()
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect();
         // The data plane refuses views it cannot tell apart: check before
         // the collector gets the file.
         file.views_by_match_key().map_err(anyhow::Error::msg)?;
