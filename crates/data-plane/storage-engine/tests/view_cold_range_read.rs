@@ -179,8 +179,9 @@ fn own_and_shared_dictionaries_read_back_the_written_texts() {
     // The series identity, then the `job` and `instance` labels.
     let identity = 1;
     for (w, (read, written)) in (1..).zip(read.iter().zip(&written)) {
-        // Each path is taken: an own dictionary holds the window's texts
-        // only, the segment's every text of its records.
+        // Whether read into dictionaries of their own texts or sharing the
+        // segment's, a read hands out the view's shared texts: its 400
+        // series, not the segment's other view's.
         let values = read
             .column(identity)
             .as_any()
@@ -188,10 +189,7 @@ fn own_and_shared_dictionaries_read_back_the_written_texts() {
             .unwrap()
             .values()
             .len();
-        match view_series(w) {
-            1 => assert_eq!(values, 1, "window {w}"),
-            _ => assert!(values > 2_000, "window {w}: {values} values"),
-        }
+        assert_eq!(values, 400, "window {w}");
         for column in [identity, 2, 3] {
             assert_eq!(
                 texts(&[read], column),

@@ -1499,18 +1499,29 @@ impl WindowSlot {
 /// window's dictionary column of that view has this one values array, and
 /// a window holds only its rows' keys into it. Append-only: a text stays
 /// for as long as the data plane runs, as the series interner keeps its
-/// series.
+/// series, so a text's code (its series id, for the identity column) never
+/// changes and every values array built before is a prefix of the current
+/// one.
 #[derive(Default)]
 struct SharedTexts {
     code_of: HashMap<Arc<str>, u32>,
     texts: Vec<Arc<str>>,
     /// The values array the windows share, rebuilt when a text is added.
     values: Option<ArrayRef>,
+    /// Every values array built so far, held weakly: a window keyed into
+    /// one of them is keyed into the current one.
+    built: Vec<std::sync::Weak<dyn Array>>,
+    /// For another dictionary's values (a segment's texts, or a window's
+    /// own), held weakly, each entry's code here once it was first met
+    /// (`u32::MAX` before), so a segment read again maps keys, not texts.
+    codes_of_foreign: Vec<(std::sync::Weak<dyn Array>, Vec<u32>)>,
 }
 
 impl SharedTexts {
-    /// `column` re-keyed into the shared values; `None` when it is not a
-    /// dictionary of texts.
+    /// `column` keyed into the current shared values (codes, which do not
+    /// change, over the latest array); `None` when it is not a dictionary
+    /// of texts. A column keyed into an older shared array only changes
+    /// array; another dictionary's entries are coded once per dictionary.
     fn share(&mut self, column: &ArrayRef) -> Result<Option<ArrayRef>, Error> {
         let Some(dictionary) = column
             .as_any()
@@ -1518,8 +1529,12 @@ impl SharedTexts {
         else {
             return Ok(None);
         };
-        let Some(own_values) = dictionary.values().as_any().downcast_ref::<StringArray>() else {
+        let Some(foreign_values) = dictionary.values().as_any().downcast_ref::<StringArray>()
+        else {
             return Ok(None);
+        };
+        let same = |weak: &std::sync::Weak<dyn Array>| {
+            std::ptr::addr_eq(weak.as_ptr(), Arc::as_ptr(dictionary.values()))
         };
         if self
             .values
@@ -1528,57 +1543,89 @@ impl SharedTexts {
         {
             return Ok(Some(column.clone()));
         }
-        // The window's own entries, mapped to shared codes once each.
-        let mut added = false;
-        let mut code_of_entry: Vec<Option<u32>> = vec![None; own_values.len()];
-        let keys = dictionary.keys();
-        let mut shared_keys = Vec::with_capacity(keys.len());
-        for row in 0..keys.len() {
-            if keys.is_null(row) {
-                shared_keys.push(None);
-                continue;
-            }
-            let entry = keys.value(row) as usize;
-            let code = match code_of_entry[entry] {
-                Some(code) => code,
+        let keys = if self.built.iter().any(same) {
+            dictionary.keys().clone()
+        } else {
+            self.codes_of_foreign
+                .retain(|(values, _)| values.strong_count() > 0);
+            let at = match self
+                .codes_of_foreign
+                .iter()
+                .position(|(values, _)| same(values))
+            {
+                Some(at) => at,
                 None => {
-                    let text = own_values.value(entry);
-                    let code = match self.code_of.get(text) {
-                        Some(&code) => code,
-                        None => {
-                            let code = u32::try_from(self.texts.len()).map_err(|_| {
-                                Error::Invalid("more than u32::MAX texts in one view".into())
-                            })?;
-                            let text: Arc<str> = text.into();
-                            self.texts.push(text.clone());
-                            self.code_of.insert(text, code);
-                            added = true;
-                            code
-                        }
-                    };
-                    code_of_entry[entry] = Some(code);
-                    code
+                    self.codes_of_foreign.push((
+                        Arc::downgrade(dictionary.values()),
+                        vec![u32::MAX; foreign_values.len()],
+                    ));
+                    self.codes_of_foreign.len() - 1
                 }
             };
-            shared_keys.push(Some(code));
-        }
-        if added || self.values.is_none() {
-            self.values = Some(Arc::new(StringArray::from_iter_values(
-                self.texts.iter().map(|text| &**text),
-            )));
-        }
-        let values = self.values.clone().expect("set above");
+            let mut codes = std::mem::take(&mut self.codes_of_foreign[at].1);
+            let keys = dictionary.keys();
+            let mut shared_keys = Vec::with_capacity(keys.len());
+            for row in 0..keys.len() {
+                if keys.is_null(row) {
+                    shared_keys.push(None);
+                    continue;
+                }
+                let entry = keys.value(row) as usize;
+                if codes[entry] == u32::MAX {
+                    codes[entry] = self.code(foreign_values.value(entry))?;
+                }
+                shared_keys.push(Some(codes[entry]));
+            }
+            self.codes_of_foreign[at].1 = codes;
+            UInt32Array::from(shared_keys)
+        };
+        let values = self.current_values();
         Ok(Some(Arc::new(
-            DictionaryArray::<UInt32Type>::try_new(UInt32Array::from(shared_keys), values)
+            DictionaryArray::<UInt32Type>::try_new(keys, values)
                 .map_err(|e| Error::Invalid(e.to_string()))?,
         )))
     }
 
-    /// Bytes of the shared values (counted once per view column).
+    /// The code of `text`, added when new (the values array is rebuilt
+    /// when next asked for).
+    fn code(&mut self, text: &str) -> Result<u32, Error> {
+        if let Some(&code) = self.code_of.get(text) {
+            return Ok(code);
+        }
+        let code = u32::try_from(self.texts.len())
+            .map_err(|_| Error::Invalid("more than u32::MAX texts in one view".into()))?;
+        let text: Arc<str> = text.into();
+        self.texts.push(text.clone());
+        self.code_of.insert(text, code);
+        self.values = None;
+        Ok(code)
+    }
+
+    /// The values array of every text so far, built once per addition.
+    fn current_values(&mut self) -> ArrayRef {
+        if let Some(values) = &self.values {
+            return values.clone();
+        }
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            self.texts.iter().map(|text| &**text),
+        ));
+        self.built.retain(|built| built.strong_count() > 0);
+        self.built.push(Arc::downgrade(&values));
+        self.values = Some(values.clone());
+        values
+    }
+
+    /// Bytes of the shared values (counted once per view column) and of
+    /// the codes kept for other dictionaries.
     fn bytes(&self) -> usize {
         self.values
             .as_ref()
             .map_or(0, |values| values.get_array_memory_size())
+            + self
+                .codes_of_foreign
+                .iter()
+                .map(|(_, codes)| codes.len() * std::mem::size_of::<u32>())
+                .sum::<usize>()
     }
 }
 
@@ -2038,43 +2085,14 @@ impl ViewStore {
         part: usize,
         batch: Batch,
     ) -> Result<Batch, Error> {
-        let schema = batch.schema().clone();
-        let mut changed = false;
-        let mut columns = Vec::with_capacity(schema.fields.len());
-        for (index, field) in schema.fields.iter().enumerate() {
-            if let Some(states) = batch.state_column(index) {
-                let indices = batch
-                    .column(index)
-                    .as_any()
-                    .downcast_ref::<UInt32Array>()
-                    .ok_or_else(|| Error::Invalid("state indices are not u32".into()))?
-                    .clone();
-                columns.push(BatchColumn::States {
-                    indices,
-                    states: states.clone(),
-                });
-                continue;
-            }
-            let column = batch.column(index);
-            let shared = if field.dtype == FieldDataType::Plain(DataType::Utf8) {
-                let texts = self.texts.entry((view, part, index)).or_default().clone();
-                let mut texts = texts.lock().unwrap_or_else(|e| e.into_inner());
-                texts.share(column)?
-            } else {
-                None
-            };
-            match shared {
-                Some(array) => {
-                    changed |= !Arc::ptr_eq(&array, column);
-                    columns.push(BatchColumn::Plain(array));
-                }
-                None => columns.push(BatchColumn::Plain(column.clone())),
+        for (index, field) in batch.schema().fields.iter().enumerate() {
+            if batch.state_column(index).is_none()
+                && field.dtype == FieldDataType::Plain(DataType::Utf8)
+            {
+                self.texts.entry((view, part, index)).or_default();
             }
         }
-        if !changed {
-            return Ok(batch);
-        }
-        Batch::try_from_columns(schema, columns)
+        keyed_into_shared_texts(batch, |index| self.texts.get(&(view, part, index)).cloned())
     }
 
     /// The end of `view`'s newest stored rows.
@@ -2084,7 +2102,58 @@ impl ViewStore {
             .last()
             .map(|window| window.time_range_ms.1)
     }
+}
 
+/// `batch` with each text column keyed into its shared texts
+/// (`texts_of(column index)`), when it has some: a window appended keys
+/// its own texts in; a window read keys its older shared array, or its
+/// segment's dictionary, into the current one, so every window one run
+/// reads of a view part shares one array per text column, and the
+/// executor resolves each series once per run, not once per window.
+fn keyed_into_shared_texts(
+    batch: Batch,
+    texts_of: impl Fn(usize) -> Option<Arc<Mutex<SharedTexts>>>,
+) -> Result<Batch, Error> {
+    let schema = batch.schema().clone();
+    let mut changed = false;
+    let mut columns = Vec::with_capacity(schema.fields.len());
+    for (index, field) in schema.fields.iter().enumerate() {
+        if let Some(states) = batch.state_column(index) {
+            let indices = batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .ok_or_else(|| Error::Invalid("state indices are not u32".into()))?
+                .clone();
+            columns.push(BatchColumn::States {
+                indices,
+                states: states.clone(),
+            });
+            continue;
+        }
+        let column = batch.column(index);
+        let shared = match (&field.dtype, texts_of(index)) {
+            (FieldDataType::Plain(DataType::Utf8), Some(texts)) => {
+                let mut texts = texts.lock().unwrap_or_else(|e| e.into_inner());
+                texts.share(column)?
+            }
+            _ => None,
+        };
+        match shared {
+            Some(array) => {
+                changed |= !Arc::ptr_eq(&array, column);
+                columns.push(BatchColumn::Plain(array));
+            }
+            None => columns.push(BatchColumn::Plain(column.clone())),
+        }
+    }
+    if !changed {
+        return Ok(batch);
+    }
+    Batch::try_from_columns(schema, columns)
+}
+
+impl ViewStore {
     /// Bytes of the stored rows: each window in memory as counted when it
     /// was appended (states included, whether or not a run has read them
     /// since), each cached window as the cache charges it, each view's
@@ -2213,6 +2282,7 @@ impl ViewStore {
             .collect();
         let mut prefetched_bytes = vec![0u64; slots.len()];
         let (mut prefetched_to, mut bytes_ahead) = (0, 0u64);
+        let (texts, view_id) = (&self.texts, view.node_id);
         Ok(stream::iter(0..slots.len())
             .flat_map(move |at| {
                 while prefetched_to < slots.len()
@@ -2227,7 +2297,17 @@ impl ViewStore {
                     vec![Err(Error::Cancelled)]
                 } else {
                     match slots[at].batches() {
-                        Ok(batches) => batches.iter().cloned().map(Ok).collect(),
+                        // Each part's text columns over the part's current
+                        // shared texts.
+                        Ok(batches) => batches
+                            .iter()
+                            .enumerate()
+                            .map(|(part, batch)| {
+                                keyed_into_shared_texts(batch.clone(), |index| {
+                                    texts.get(&(view_id, part, index)).cloned()
+                                })
+                            })
+                            .collect(),
                         Err(error) => vec![Err(error)],
                     }
                 };
