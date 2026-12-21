@@ -812,8 +812,8 @@ Each with an example, a one-line suggestion and its status on `2c8e0e07`.
     '2025-10-01 00:00:10' GROUP BY L1` plans only with raw data retained.
     Suggestion: one state built once by an ingestion run over exactly that
     range and kept for the life of the plan.
-    **Status: *(pending)*.** A one-shot absolute window is a planned
-    addition to the contract (ASAPPlanner issue #1666, in progress): a new
+    **Status: pending: one-shot absolute window for fixed time ranges.**
+    A planned addition to the contract, in progress in ASAPPlanner: a new
     field on `RefreshWindow` or the view, name not settled, which the data
     plane must refresh once and keep until the plan is removed.
 15. **The cost model assumes how the store serves windows.** A time range
