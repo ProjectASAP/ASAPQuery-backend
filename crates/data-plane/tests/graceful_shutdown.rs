@@ -1,6 +1,7 @@
 //! The `data_plane` binary on SIGTERM: it refuses writes with 503, writes
 //! every refreshed window still queued for the persist threads, and exits
 //! 0; a data plane restarted over the same view files answers from them.
+//! When the windows cannot all be written in time, it exits 1.
 
 mod common;
 
@@ -15,13 +16,16 @@ const SUM: &str = "sum by (job) (sum_over_time(data[30s]))";
 
 /// The binary serving `plan` on `port` over the views in `view_dir`, the
 /// stream starting at `stream_start_s`, each window's write delayed by
-/// `persist_delay_ms`.
+/// `persist_delay_ms`, the shutdown taking at most `shutdown_timeout_s`;
+/// its log goes to `log`.
 fn start(
     plan: &Path,
     view_dir: &Path,
     port: u16,
     stream_start_s: i64,
     persist_delay_ms: u64,
+    shutdown_timeout_s: u64,
+    log: &Path,
 ) -> Child {
     Command::new(env!("CARGO_BIN_EXE_data_plane"))
         .arg("--plan")
@@ -32,8 +36,14 @@ fn start(
         .args(["--no-forward", "--allowed-lateness-ms", "0"])
         .args(["--stream-start-ms", &(stream_start_s * 1000).to_string()])
         .args(["--persist-threads", "1"])
-        .args(["--persist-delay-ms", &persist_delay_ms.to_string()])
+        .args([
+            "--shutdown-timeout-seconds",
+            &shutdown_timeout_s.to_string(),
+        ])
+        .env("ASAP_TEST_PERSIST_DELAY_MS", persist_delay_ms.to_string())
         .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .stdout(std::fs::File::create(log).unwrap())
         .spawn()
         .unwrap()
 }
@@ -144,50 +154,77 @@ fn wait_exit(child: &mut Child, timeout: Duration) -> std::process::ExitStatus {
     }
 }
 
-/// SIGTERM while refreshed windows wait in the persist queue (a slow disk):
-/// writes get 503 from then on, the queued windows are written before the
-/// binary exits 0, and a restart answers from them as before the stop.
-#[tokio::test(flavor = "multi_thread")]
-async fn sigterm_writes_the_queued_windows_before_exiting() {
-    let dir: PathBuf =
-        std::env::temp_dir().join(format!("asap-graceful-shutdown-{}", std::process::id()));
+/// A plan file, view directory and log under a fresh directory for
+/// `test`, and the start of a stream near the wall clock (so no sample is
+/// too old or too far ahead; windows are 10 s wide).
+struct Setup {
+    dir: PathBuf,
+    plan: PathBuf,
+    view_dir: PathBuf,
+    start_s: i64,
+}
+
+fn setup(test: &str) -> Setup {
+    let dir = std::env::temp_dir().join(format!("asap-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let plan = dir.join("plan.json");
     std::fs::write(&plan, common::one_query_plan_json(SUM, 2, json!({}))).unwrap();
-    let view_dir = dir.join("views");
-    // Event time near the wall clock, so no sample is too old or too far
-    // ahead; windows are 10 s wide.
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let start_s = now_s / 10 * 10 - 120;
-    let client = reqwest::Client::new();
+    Setup {
+        view_dir: dir.join("views"),
+        dir,
+        plan,
+        start_s: now_s / 10 * 10 - 120,
+    }
+}
 
-    let port = free_port();
-    let mut data_plane = start(&plan, &view_dir, port, start_s, 400);
-    wait_ready(&client, port).await;
-    // Samples through 61 s close the windows through 60 s; each window's
-    // write then waits 400 ms in the persist queue.
-    assert_eq!(write(&client, port, start_s, start_s + 61).await, Some(204));
+/// Writes 61 s of samples, closing the windows through 60 s, and waits
+/// until they answer; their writes then wait in the persist queue. Returns
+/// the answer at 60 s.
+async fn write_and_answer(client: &reqwest::Client, port: u16, start_s: i64) -> Value {
+    assert_eq!(write(client, port, start_s, start_s + 61).await, Some(204));
     let started = Instant::now();
-    let before = loop {
-        let (status, body) = query(&client, port, start_s + 60).await;
+    let answer = loop {
+        let (status, body) = query(client, port, start_s + 60).await;
         if status == 200 {
             break body;
         }
         assert!(started.elapsed() < Duration::from_secs(30), "{body}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    assert!(!before["data"]["result"].as_array().unwrap().is_empty());
-    assert!(metric(&client, port, "asap_persist_backlog_windows").await > 0.0);
+    assert!(!answer["data"]["result"].as_array().unwrap().is_empty());
+    assert!(metric(client, port, "asap_persist_backlog_windows").await > 0.0);
+    answer
+}
 
-    // SAFETY: a plain kill(2) of the child this test started.
-    assert_eq!(
-        unsafe { libc::kill(data_plane.id() as i32, libc::SIGTERM) },
-        0
-    );
+fn sigterm(child: &Child) {
+    // SAFETY: a plain kill(2) of a child this test started.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+}
+
+/// SIGTERM while refreshed windows wait in the persist queue (a slow disk):
+/// writes get 503 from then on, the queued windows are written before the
+/// binary exits 0, and a restart answers from them as before the stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_writes_the_queued_windows_before_exiting() {
+    let Setup {
+        dir,
+        plan,
+        view_dir,
+        start_s,
+    } = setup("graceful-shutdown");
+    let log = dir.join("log");
+    let client = reqwest::Client::new();
+    let port = free_port();
+    let mut data_plane = start(&plan, &view_dir, port, start_s, 400, 30, &log);
+    wait_ready(&client, port).await;
+    let before = write_and_answer(&client, port, start_s).await;
+
+    sigterm(&data_plane);
     // Writes are refused while the queue is written.
     let started = Instant::now();
     loop {
@@ -203,9 +240,14 @@ async fn sigterm_writes_the_queued_windows_before_exiting() {
     }
     let status = wait_exit(&mut data_plane, Duration::from_secs(30));
     assert!(status.success(), "{status}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("every refreshed window is written and synced"),
+        "{logged}"
+    );
 
     let port = free_port();
-    let mut data_plane = start(&plan, &view_dir, port, start_s, 0);
+    let mut data_plane = start(&plan, &view_dir, port, start_s, 0, 30, &dir.join("log2"));
     wait_ready(&client, port).await;
     let (status, after) = query(&client, port, start_s + 60).await;
     data_plane.kill().unwrap();
@@ -213,4 +255,36 @@ async fn sigterm_writes_the_queued_windows_before_exiting() {
     assert_eq!(status, 200, "{after}");
     assert_eq!(after, before);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// When the queued windows cannot be written within the shutdown timeout,
+/// the binary still stops its servers, says the windows are lost and exits
+/// 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_past_the_shutdown_timeout_exits_1() {
+    let Setup {
+        dir,
+        plan,
+        view_dir,
+        start_s,
+    } = setup("shutdown-timeout");
+    let log = dir.join("log");
+    let client = reqwest::Client::new();
+    let port = free_port();
+    // Each window's write takes 3 s; the shutdown may take 1 s.
+    let mut data_plane = start(&plan, &view_dir, port, start_s, 3_000, 1, &log);
+    wait_ready(&client, port).await;
+    write_and_answer(&client, port, start_s).await;
+
+    sigterm(&data_plane);
+    let status = wait_exit(&mut data_plane, Duration::from_secs(30));
+    assert_eq!(status.code(), Some(1), "{status}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("the refreshed windows were not all written and synced"),
+        "{logged}"
+    );
+    // The persist thread may still hold the files open; the directory goes
+    // with the next run's cleanup.
+    let _ = std::fs::remove_dir_all(&dir);
 }

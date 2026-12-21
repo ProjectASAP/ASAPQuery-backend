@@ -236,14 +236,12 @@ struct Args {
     /// `pread`.
     #[arg(long, value_enum, default_value_t = ViewRead::Mmap)]
     view_read: ViewRead,
-    /// On SIGTERM or SIGINT, how long to wait for the refreshed windows
-    /// still queued to be written and synced before exiting anyway.
+    /// On SIGTERM or SIGINT, how long the shutdown may take in all: the
+    /// refreshed windows still queued are written and synced, then the
+    /// servers finish the requests in flight. Past it the data plane exits
+    /// anyway, with status 1 if windows were left unwritten.
     #[arg(long, default_value_t = 20)]
     shutdown_timeout_seconds: u64,
-    /// For tests: how long each persist thread waits before writing each
-    /// window, as a slow disk would.
-    #[arg(long, default_value_t = 0, hide = true)]
-    persist_delay_ms: u64,
 }
 
 /// ASAPQuery's `ingest: {type: csv}` and `{type: json}` options.
@@ -412,7 +410,7 @@ async fn main() -> anyhow::Result<()> {
                 ingest_threads: args.ingest_threads,
                 precompute_threads: args.precompute_threads,
                 persist_threads: args.persist_threads,
-                persist_delay_ms: args.persist_delay_ms,
+                persist_delay_ms: test_persist_delay_ms(),
                 max_persist_backlog_bytes: args.max_persist_backlog_bytes,
                 no_forward: args.no_forward,
                 run_memory_limit_bytes: args.run_memory_limit_bytes,
@@ -485,8 +483,8 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(address = %listener.local_addr()?, "listening");
     let app = router(state.clone());
-    // Set once the shutdown has drained the engine: the servers then
-    // finish the requests in flight and stop.
+    // Set once the engine is drained: the servers then finish the requests
+    // in flight and stop.
     let (stop_serving, serving_stopped) = tokio::sync::watch::channel(false);
     let stopped = |mut receiver: tokio::sync::watch::Receiver<bool>| async move {
         let _ = receiver.wait_for(|&stop| stop).await;
@@ -528,31 +526,71 @@ async fn main() -> anyhow::Result<()> {
         }
         Ok(())
     };
-    let shutdown = async {
-        shutdown_signal().await?;
-        let _ = stop_file.send(true);
-        state.engine.stop();
-        tracing::info!(
-            persist_backlog_windows = state.engine.persist_backlog_windows(),
-            "shutdown: writes refused (503); waiting for the refreshed windows to be written"
-        );
-        let engine = state.clone();
-        let timeout = Duration::from_secs(args.shutdown_timeout_seconds);
-        if tokio::task::spawn_blocking(move || engine.engine.wait_stopped(timeout)).await? {
-            tracing::info!("shutdown: every refreshed window is written and synced");
-        } else {
-            tracing::error!(
-                persist_backlog_windows = state.engine.persist_backlog_windows(),
-                timeout_seconds = args.shutdown_timeout_seconds,
-                "shutdown: the refreshed windows were not all written in time; the ones left are lost"
-            );
+    let serving = async { tokio::try_join!(http, grpc, file).map(|_| ()) };
+    tokio::pin!(serving);
+    tokio::select! {
+        // The servers end only on an error before a shutdown.
+        served = &mut serving => return served,
+        signal = shutdown_signal() => signal?,
+    }
+
+    // One deadline for the whole shutdown, so neither a slow disk nor a
+    // request that does not finish holds the process.
+    let timeout = Duration::from_secs(args.shutdown_timeout_seconds);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let _ = stop_file.send(true);
+    state.engine.stop();
+    tracing::info!(
+        persist_backlog_windows = state.engine.persist_backlog_windows(),
+        "shutdown: writes refused (503); waiting for the refreshed windows to be written"
+    );
+    let engine = state.clone();
+    let mut drained = tokio::task::spawn_blocking(move || engine.engine.wait_stopped(timeout));
+    // The servers keep answering queries while the engine drains.
+    let all_written = tokio::select! {
+        drained = &mut drained => drained?,
+        served = &mut serving => {
+            served?;
+            drained.await?
         }
-        let _ = stop_serving.send(true);
-        anyhow::Ok(())
     };
-    tokio::try_join!(http, grpc, file, shutdown)?;
-    tracing::info!("shutdown: servers stopped");
+    if all_written {
+        tracing::info!("shutdown: every refreshed window is written and synced");
+    } else {
+        tracing::error!(
+            persist_backlog_windows = state.engine.persist_backlog_windows(),
+            timeout_seconds = args.shutdown_timeout_seconds,
+            "shutdown: the refreshed windows were not all written and synced; the ones left are lost"
+        );
+    }
+    let _ = stop_serving.send(true);
+    match tokio::time::timeout_at(deadline, &mut serving).await {
+        Ok(served) => {
+            served?;
+            tracing::info!("shutdown: servers stopped");
+        }
+        Err(_) => tracing::warn!(
+            timeout_seconds = args.shutdown_timeout_seconds,
+            "shutdown: requests still in flight at the deadline are dropped"
+        ),
+    }
+    anyhow::ensure!(all_written, "refreshed windows were lost at shutdown");
     Ok(())
+}
+
+/// For tests: how long each persist thread waits before writing each
+/// window, as a slow disk would (`ASAP_TEST_PERSIST_DELAY_MS`).
+#[cfg(feature = "test-support")]
+fn test_persist_delay_ms() -> u64 {
+    std::env::var("ASAP_TEST_PERSIST_DELAY_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .unwrap_or(0)
+}
+
+#[cfg(not(feature = "test-support"))]
+fn test_persist_delay_ms() -> u64 {
+    0
 }
 
 /// Waits for SIGTERM or SIGINT.

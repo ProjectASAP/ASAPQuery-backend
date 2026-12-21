@@ -307,7 +307,7 @@ async fn admits_a_large_request_into_an_empty_queue() {
 
 /// A Remote Write request without raw samples is accepted and not queued.
 /// The engine is stopped first, so queueing the request would fail it with
-/// 500 instead of 204.
+/// 503 instead of 204.
 #[tokio::test]
 async fn does_not_queue_empty_requests() {
     let state = data_plane("http://unused".into());
@@ -345,6 +345,21 @@ async fn stopped_engine_refuses_writes_and_readiness() {
     }
     assert!(!state.engine.is_running());
     assert_eq!(write(&app, 1).await, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _, _) = send(&app, Request::get("/-/ready").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (_, body) = get_json(&app, "/api/v1/status/asap").await;
+    assert_eq!(body["engine_running"], false);
+}
+
+/// Once the engine's threads have exited without a stop (a panic), Remote
+/// Write gets 500 instead of a 503 that senders would retry forever, and
+/// the data plane is not ready.
+#[tokio::test]
+async fn exited_engine_fails_writes_and_readiness() {
+    let state = data_plane("http://unused".into());
+    let app = router(state.clone());
+    state.engine.mark_exited();
+    assert_eq!(write(&app, 1).await, StatusCode::INTERNAL_SERVER_ERROR);
     let (status, _, _) = send(&app, Request::get("/-/ready").body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let (_, body) = get_json(&app, "/api/v1/status/asap").await;

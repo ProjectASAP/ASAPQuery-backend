@@ -416,6 +416,14 @@ impl EngineHandle {
         self.precompute.wait_stopped(timeout)
     }
 
+    /// For tests: marks the engine's threads exited, as a panic would; see
+    /// [`InstalledPrecompute::mark_exited`].
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn mark_exited(&self) {
+        self.precompute.mark_exited()
+    }
+
     /// For tests: no refresh finishes while the guard is held.
     #[doc(hidden)]
     pub fn hold_precompute(&self) -> std::sync::MutexGuard<'_, ()> {
