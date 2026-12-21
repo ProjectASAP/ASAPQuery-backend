@@ -203,3 +203,21 @@ async fn bad_requests_and_windows_not_stored() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["result"], json!([]), "{body}");
 }
+
+/// The per-series form answers a top-k leaf only when its grouping names
+/// each series: with grouping `[job]` over `{instance, job}` series, the
+/// planned `topk(1, sum_over_time(data[1m]))` ranks series, not jobs'
+/// sums, so the leaf is not answered (400), rather than answered wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_per_series_form_does_not_answer_a_coarser_grouping() {
+    let leaf = json!({"rqe": {
+        "id": "t", "metric": "data", "capability": "topk_by_value",
+        "lookback_ms": 60_000, "grouping": ["job"], "k": 1,
+    }});
+    let app = data_plane("topk(1, sum_over_time(data[1m]))").await;
+    let (status, body) = rqe_query(&app, json!({"expr": leaf, "time": END_S})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["errorType"], "bad_data", "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("does not name each series"), "{error}");
+}
