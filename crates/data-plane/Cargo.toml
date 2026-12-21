@@ -44,8 +44,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 # OTLP over gRPC: the server `serve_otlp_grpc` runs the `otlp` crate's
 # `MetricsService` on (tonic's transport), and its exporter trait.
-tonic = { version = "0.12", default-features = false, features = ["server"] }
-async-trait.workspace = true
+tonic = { version = "0.12", default-features = false, features = ["server", "codegen"] }
 
 [dev-dependencies]
 data_plane = { path = ".", features = ["test-support"] }

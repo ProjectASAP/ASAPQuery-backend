@@ -624,35 +624,37 @@ async fn write_otlp(
 }
 
 /// OTLP over gRPC (`MetricsService/Export`, [`serve_otlp_grpc`]): the
-/// request's message, decoded and ingested as a `/v1/metrics` body, with
-/// the same reply; a refusal's HTTP status becomes the gRPC code OTLP/gRPC
+/// request's message, decoded (gunzipped within Remote Write's
+/// decompressed size limit) and ingested as a `/v1/metrics` body, with the
+/// same reply; a refusal's HTTP status becomes the gRPC code OTLP/gRPC
 /// asks for (400: `InvalidArgument`; 503: `Unavailable`, which senders
 /// retry; 500: `Internal`).
-#[async_trait::async_trait]
+#[tonic::async_trait]
 impl otlp::grpc::ExportMetrics for DataPlane {
-    async fn export(&self, request: Bytes) -> Result<Vec<u8>, tonic::Status> {
+    async fn export(&self, message: Bytes, gzip: bool) -> Result<Vec<u8>, tonic::Status> {
         let refused = |(status, message): (StatusCode, String)| match status {
             StatusCode::BAD_REQUEST => tonic::Status::invalid_argument(message),
             StatusCode::SERVICE_UNAVAILABLE => tonic::Status::unavailable(message),
             _ => tonic::Status::internal(message),
         };
-        // gRPC has decompressed the message.
-        let decoded = decode_otlp(self, &request, None).map_err(refused)?;
-        drop(request);
+        let content_encoding = gzip.then_some("gzip");
+        let decoded = decode_otlp(self, &message, content_encoding).map_err(refused)?;
+        drop(message);
         ingest_otlp(self, decoded).await.map_err(refused)
     }
 }
 
 /// Serves OTLP over gRPC on `listener` (port 4317 by convention) until the
 /// server fails: each export ingested as `/v1/metrics` ingests its body. A
-/// message over Remote Write's decompressed size limit is refused
-/// (`ResourceExhausted`). Not for forward mode, which does not serve
-/// `/v1/metrics` either.
+/// message over Remote Write's compressed size limit, as sent, is refused
+/// with `ResourceExhausted`; one that gunzips past its decompressed size
+/// limit with `InvalidArgument` (`/v1/metrics`: 413 and 400). Not for
+/// forward mode, which does not serve `/v1/metrics` either.
 pub async fn serve_otlp_grpc(
     state: Arc<DataPlane>,
     listener: tokio::net::TcpListener,
 ) -> anyhow::Result<()> {
-    let max_message_bytes = state.limits.max_decompressed_bytes;
+    let max_message_bytes = state.limits.max_compressed_bytes;
     let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
         .map_err(|error| anyhow::anyhow!(error))?;
     tonic::transport::Server::builder()

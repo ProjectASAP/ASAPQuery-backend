@@ -1,32 +1,36 @@
 //! OTLP metrics over gRPC: the `MetricsService/Export` method, served as
 //! the OTLP/gRPC specification asks (port 4317 by convention), handing each
-//! request's message bytes, not a decoded message, to an [`ExportMetrics`]:
-//! the bytes are the same `ExportMetricsServiceRequest` an OTLP/HTTP body
-//! holds, so the caller decodes them with the same [`Decoder`](crate::Decoder).
-//! gzip-compressed messages are accepted (OpenTelemetry exporters' default);
-//! the message reaches the caller decompressed.
+//! request's message to an [`ExportMetrics`] as it arrived, gzip-compressed
+//! or not: the bytes are the same `ExportMetricsServiceRequest` an
+//! OTLP/HTTP body holds, so the caller decodes (and gunzips) them with the
+//! same [`Decoder`](crate::Decoder) and its decompressed size limit.
+//!
+//! The one gRPC frame of a unary request is read here rather than by
+//! tonic's codec: tonic gunzips a message with no bound on its
+//! decompressed size, and checks its size limit on the compressed frame
+//! only.
 
 use std::sync::Arc;
 
-use bytes::{Buf, BufMut};
-use tonic::codec::{Codec, CompressionEncoding, DecodeBuf, Decoder, EncodeBuf, Encoder};
-use tonic::codegen::{empty_body, http, Body, BoxFuture, Context, Poll, Service, StdError};
-use tonic::server::{Grpc, NamedService, UnaryService};
-use tonic::{Request, Response, Status};
+use bytes::{Buf, Bytes};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use tonic::codegen::{http, Body, BoxFuture, Context, Poll, Service, StdError};
+use tonic::server::NamedService;
+use tonic::Status;
 
-/// The service's path prefix, as `opentelemetry.proto.collector.metrics.v1`
-/// names it.
 const SERVICE_NAME: &str = "opentelemetry.proto.collector.metrics.v1.MetricsService";
 const EXPORT_PATH: &str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
+/// A gRPC frame's header: its compressed flag and its length.
+const FRAME_HEADER_BYTES: usize = 5;
 
 /// What answers an export: the request's `ExportMetricsServiceRequest`
-/// bytes in, an encoded `ExportMetricsServiceResponse`
-/// ([`export_response_body`](crate::export_response_body)) or a gRPC status
-/// out (`InvalidArgument` for a malformed request, `Unavailable` for one
-/// the sender should retry).
+/// bytes, gzip-compressed when `gzip`, in; an encoded
+/// `ExportMetricsServiceResponse` ([`export_response_body`](crate::export_response_body))
+/// or a gRPC status out (`InvalidArgument` for a malformed request,
+/// `Unavailable` for one the sender should retry).
 #[tonic::async_trait]
 pub trait ExportMetrics: Send + Sync + 'static {
-    async fn export(&self, request: bytes::Bytes) -> Result<Vec<u8>, Status>;
+    async fn export(&self, message: Bytes, gzip: bool) -> Result<Vec<u8>, Status>;
 }
 
 /// The gRPC `MetricsService`, for `tonic::transport::Server::add_service`.
@@ -37,7 +41,7 @@ pub struct MetricsServiceServer<E> {
 
 impl<E> MetricsServiceServer<E> {
     /// Serves `exporter`, refusing (`ResourceExhausted`) a message over
-    /// `max_message_bytes` once decompressed.
+    /// `max_message_bytes` as sent (compressed, when it is).
     pub fn new(exporter: Arc<E>, max_message_bytes: usize) -> Self {
         Self {
             exporter,
@@ -62,7 +66,7 @@ impl<E> NamedService for MetricsServiceServer<E> {
 impl<E, B> Service<http::Request<B>> for MetricsServiceServer<E>
 where
     E: ExportMetrics,
-    B: Body + Send + 'static,
+    B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<StdError> + Send + 'static,
 {
     type Response = http::Response<tonic::body::BoxBody>;
@@ -74,81 +78,101 @@ where
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        if request.uri().path() != EXPORT_PATH {
-            return Box::pin(async {
-                let mut response = http::Response::new(empty_body());
-                let headers = response.headers_mut();
-                headers.insert(
-                    Status::GRPC_STATUS,
-                    (tonic::Code::Unimplemented as i32).into(),
-                );
-                headers.insert(
-                    http::header::CONTENT_TYPE,
-                    tonic::metadata::GRPC_CONTENT_TYPE,
-                );
-                Ok(response)
-            });
-        }
-        let export = Export(self.exporter.clone());
+        let exporter = self.exporter.clone();
         let max_message_bytes = self.max_message_bytes;
         Box::pin(async move {
-            let mut grpc = Grpc::new(RawCodec)
-                .accept_compressed(CompressionEncoding::Gzip)
-                .max_decoding_message_size(max_message_bytes);
-            Ok(grpc.unary(export, request).await)
+            let reply = match export(&*exporter, request, max_message_bytes).await {
+                Ok(reply) => reply,
+                Err(status) => return Ok((*status).into_http()),
+            };
+            let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + reply.len());
+            frame.push(0);
+            frame.extend_from_slice(&(reply.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&reply);
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert(Status::GRPC_STATUS, http::HeaderValue::from_static("0"));
+            let body = Full::new(Bytes::from(frame)).with_trailers(async { Some(Ok(trailers)) });
+            let mut response = http::Response::new(tonic::body::boxed(body));
+            response.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                tonic::metadata::GRPC_CONTENT_TYPE,
+            );
+            Ok(response)
         })
     }
 }
 
-struct Export<E>(Arc<E>);
-
-impl<E: ExportMetrics> UnaryService<bytes::Bytes> for Export<E> {
-    type Response = Vec<u8>;
-    type Future = BoxFuture<Response<Vec<u8>>, Status>;
-
-    fn call(&mut self, request: Request<bytes::Bytes>) -> Self::Future {
-        let exporter = self.0.clone();
-        Box::pin(async move {
-            let reply = exporter.export(request.into_inner()).await?;
-            Ok(Response::new(reply))
-        })
+/// Reads the request's one frame, at most `max_message_bytes` of message,
+/// and hands it to `exporter`. The status is boxed: tonic's is large.
+async fn export<E: ExportMetrics, B>(
+    exporter: &E,
+    request: http::Request<B>,
+    max_message_bytes: usize,
+) -> Result<Vec<u8>, Box<Status>>
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<StdError> + Send + 'static,
+{
+    if request.uri().path() != EXPORT_PATH {
+        return Err(Box::new(Status::unimplemented(format!(
+            "no method {}",
+            request.uri().path()
+        ))));
     }
-}
-
-/// Passes messages through as bytes: the request undecoded, the reply
-/// already encoded.
-struct RawCodec;
-
-impl Codec for RawCodec {
-    type Encode = Vec<u8>;
-    type Decode = bytes::Bytes;
-    type Encoder = RawCodec;
-    type Decoder = RawCodec;
-
-    fn encoder(&mut self) -> RawCodec {
-        RawCodec
+    let encoding = request
+        .headers()
+        .get("grpc-encoding")
+        .map(|value| value.to_str().unwrap_or("?").to_string());
+    let gzip_encoded = match encoding.as_deref() {
+        None | Some("identity") => false,
+        Some("gzip") => true,
+        Some(other) => {
+            return Err(Box::new(Status::unimplemented(format!(
+                "grpc-encoding {other:?} is not supported: send gzip or identity"
+            ))))
+        }
+    };
+    let too_large = || {
+        Status::resource_exhausted(format!(
+            "the message is larger than {max_message_bytes} bytes"
+        ))
+    };
+    let mut body = Limited::new(request.into_body(), FRAME_HEADER_BYTES + max_message_bytes)
+        .collect()
+        .await
+        .map_err(|error| match error.downcast_ref::<LengthLimitError>() {
+            Some(_) => Box::new(too_large()),
+            None => Box::new(Status::invalid_argument(format!(
+                "the request body: {error}"
+            ))),
+        })?
+        .to_bytes();
+    if body.len() < FRAME_HEADER_BYTES {
+        return Err(Box::new(Status::invalid_argument(
+            "the request holds no gRPC frame",
+        )));
     }
-
-    fn decoder(&mut self) -> RawCodec {
-        RawCodec
+    let compressed = body.get_u8();
+    let length = body.get_u32() as usize;
+    if length != body.len() {
+        return Err(Box::new(Status::invalid_argument(format!(
+            "the gRPC frame says {length} bytes, the request holds {}",
+            body.len()
+        ))));
     }
-}
-
-impl Encoder for RawCodec {
-    type Item = Vec<u8>;
-    type Error = Status;
-
-    fn encode(&mut self, item: Vec<u8>, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
-        dst.put_slice(&item);
-        Ok(())
-    }
-}
-
-impl Decoder for RawCodec {
-    type Item = bytes::Bytes;
-    type Error = Status;
-
-    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<bytes::Bytes>, Status> {
-        Ok(Some(src.copy_to_bytes(src.remaining())))
-    }
+    let gzip = match (compressed, gzip_encoded) {
+        (0, _) => false,
+        (1, true) => true,
+        (1, false) => {
+            return Err(Box::new(Status::internal(
+                "a compressed message without a grpc-encoding",
+            )))
+        }
+        (flag, _) => {
+            return Err(Box::new(Status::invalid_argument(format!(
+                "gRPC frame flag {flag} is not 0 or 1"
+            ))))
+        }
+    };
+    exporter.export(body, gzip).await.map_err(Box::new)
 }

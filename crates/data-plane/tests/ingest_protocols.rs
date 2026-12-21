@@ -638,3 +638,54 @@ async fn otlp_over_grpc_ingests_what_otlp_over_http_ingests() {
     common::barrier(&app, END_S * 1000).await;
     assert_eq!(state.engine.stats().samples_accepted, 0);
 }
+
+/// A gRPC message is limited as `/v1/metrics` limits a body: as sent, to
+/// Remote Write's compressed size (`ResourceExhausted`), and once
+/// gunzipped, to its decompressed size (`InvalidArgument`, where HTTP
+/// answers 400). A small gzip message that inflates past the limit (a
+/// gzip bomb) is refused while it is gunzipped, and ingests nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn otlp_over_grpc_limits_message_sizes() {
+    let mut state = DataPlane::with_options(
+        common::one_query_plan_json(QUERY, SERIES, json!({})),
+        "http://127.0.0.1:1".into(),
+        common::no_forward_options(),
+    )
+    .unwrap();
+    state.limits.max_compressed_bytes = 64 * 1024;
+    state.limits.max_decompressed_bytes = 1024 * 1024;
+    let state = Arc::new(state);
+    let app = router(state.clone());
+    // 8 MiB of one attribute value: about 8 KiB gzipped.
+    let mut bomb = otlp_request();
+    let Some(Data::Gauge(gauge)) = &mut bomb.resource_metrics[0].scope_metrics[0].metrics[0].data
+    else {
+        unreachable!()
+    };
+    gauge.data_points[0]
+        .attributes
+        .push(text_attribute("padding", &"a".repeat(8 << 20)));
+    let mut client = otlp_grpc_client(state.clone()).await;
+    let error = client.export(bomb.clone()).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted, "{error}");
+    let mut gzip_client = client
+        .clone()
+        .send_compressed(tonic::codec::CompressionEncoding::Gzip);
+    let error = gzip_client.export(bomb.clone()).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(
+        error.message().contains("decompressed request exceeds"),
+        "{error}"
+    );
+    let body = gzip(&prost::Message::encode_to_vec(&bomb));
+    assert!(body.len() < 64 * 1024, "{}", body.len());
+    let (status, _) = post(&app, "/v1/metrics", Some("gzip"), body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Within the limits, gzipped and not, the request is ingested.
+    gzip_client.export(otlp_request()).await.unwrap();
+    common::barrier(&app, END_S * 1000).await;
+    assert_eq!(
+        state.engine.stats().samples_accepted,
+        SERIES as u64 * END_S as u64
+    );
+}

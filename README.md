@@ -237,7 +237,10 @@ counting rejected points), or a `google.rpc.Status` body with 400, 415
 (OTLP/JSON, not decoded), 503 or 500. `--otlp-grpc-listen 0.0.0.0:4317`
 also serves OTLP over gRPC (`MetricsService/Export`, gzip accepted), each
 request ingested and answered as a `/v1/metrics` body; a refusal is
-`InvalidArgument`, `Unavailable` (retried by senders) or `Internal`. Neither
+`InvalidArgument`, `Unavailable` (retried by senders) or `Internal`, and a
+message over the body size limit as sent `ResourceExhausted` (one that
+gunzips past the decompressed limit is `InvalidArgument`, as
+`/v1/metrics` answers 400). Neither
 route nor the gRPC service is served in forward mode, which delivers only
 Remote Write bodies to the raw store.
 
