@@ -49,7 +49,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use clickhouse_http::fallback::ClickHouseHttpFallback;
 use common::{FallbackClient, QueryRequest, QueryResult};
-use declared_signs::SignViolations;
+use declared_signs::{SignCheck, SignViolations};
 use dispatcher::{Fallback, NotAnswerableReason};
 use engine::{EngineHandle, EngineOptions};
 use precompute::engine::IngestError;
@@ -550,9 +550,10 @@ async fn write(State(state): State<Arc<DataPlane>>, body: Bytes) -> Response {
                 Ok(violations) => violations,
                 Err(refused) => return refused.into_response(),
             };
-            // The raw store gets the whole body, refused samples too: it
-            // assumes no sign, and the sender does not retry a 400, so
-            // dropping the body would lose its other samples.
+            // The raw store gets the whole body, refused samples too, so
+            // forwarded answers read them: it assumes no sign, and the
+            // sender does not retry a 400, so dropping the body would lose
+            // its other samples.
             if let Some(reservation) = reservation {
                 reservation.commit(body);
             }
@@ -582,8 +583,10 @@ async fn write_victoriametrics(State(state): State<Arc<DataPlane>>, body: Bytes)
 
 /// A Remote Write reply once the engine has the request's samples: 204, or
 /// 400 naming the samples refused for breaking their metric's declared
-/// sign. Prometheus answers a request with out-of-order samples the same
-/// way, having stored its other samples, so the sender does not retry it.
+/// sign, the request's other samples stored: a partial write, as Remote
+/// Write 2.0 lets a receiver answer, which the sender does not retry
+/// (Remote Write 1.0 receivers, Prometheus's among them, roll the whole
+/// request back on a 400 instead).
 fn write_reply(violations: Option<SignViolations>) -> Response {
     match violations {
         None => StatusCode::NO_CONTENT.into_response(),
@@ -763,8 +766,10 @@ async fn ingest_otlp(
         }
     }
     if !decoded.samples.is_empty() {
+        // Counted per sample, not per data point: a histogram point gives
+        // several samples (`_sum`, `_count`, buckets).
         if let Some(violations) = ingest(state, decoded.samples, "OTLP")? {
-            add_rejected(violations.samples, violations.to_string());
+            add_rejected(violations.sample_count, violations.to_string());
         }
     }
     let reply = otlp::export_response_body(rejected_points, message.as_deref());
@@ -852,18 +857,15 @@ impl Drop for BodyBuffer {
 
 /// Hands decoded samples to the engine, but for those breaking their
 /// metric's declared sign ([`declared_signs`]): `Ok` once it has the others,
-/// with the refused ones, if any (counted then, so a retried 503 counts
-/// once); `Err` with the status and reason refusing them all when it is
-/// busy (503, which senders retry) or has stopped (500).
+/// with the refused ones, if any; `Err` with the status and reason refusing
+/// them all when it is busy (503, which senders retry) or has stopped
+/// (500).
 fn ingest(
     state: &DataPlane,
     mut samples: Vec<storage::store::RawSample>,
     protocol: &str,
 ) -> Result<Option<SignViolations>, (StatusCode, String)> {
-    let violations = state
-        .engine
-        .declared_signs()
-        .remove_violations(&mut samples);
+    let check = state.engine.declared_signs().check(&mut samples);
     if !samples.is_empty() {
         match state.engine.try_ingest(samples) {
             Ok(()) => {}
@@ -882,21 +884,41 @@ fn ingest(
             }
         }
     }
-    if let Some(violations) = &violations {
-        state
-            .engine
-            .metrics()
+    count_sign_check(&state.engine, &check);
+    Ok(check.refused)
+}
+
+/// Counts a batch's sign check once the engine has its kept samples (so a
+/// request retried after 503 counts once), and logs the first sample ever
+/// kept though it breaks its metric's default sign.
+fn count_sign_check(engine: &EngineHandle, check: &SignCheck) {
+    let metrics = engine.metrics();
+    if let Some(refused) = &check.refused {
+        metrics
             .samples_rejected_sign
-            .fetch_add(violations.samples, Ordering::Relaxed);
+            .fetch_add(refused.sample_count, Ordering::Relaxed);
     }
-    Ok(violations)
+    if let Some(counted) = &check.counted {
+        metrics
+            .samples_sign_unverified
+            .fetch_add(counted.sample_count, Ordering::Relaxed);
+        if engine.declared_signs().first_counted(check) {
+            tracing::warn!(
+                "ingested a sample of the other sign than the Planner's default for its \
+                 metric, so accuracy guarantees over it may not hold: {}; such samples are \
+                 counted in asap_samples_total{{outcome=\"sign_unverified\"}}",
+                counted.first
+            );
+        }
+    }
 }
 
 /// Ingests a CSV or JSON-lines file ([`file_ingest`]) through the path
 /// Remote Write requests take, one batch of rows at a time, a batch waiting
 /// while the engine is busy where a request would get 503. A row breaking
 /// its metric's declared sign is skipped, counted and logged, as Remote
-/// Write refuses such a sample. With `advance_watermark`, then raises the event-time barrier to the file's
+/// Write refuses such a sample. With `advance_watermark`, then raises the
+/// event-time barrier to the file's
 /// newest sample (as `/api/v1/precompute/watermark` does), so every window
 /// ending by then is refreshed without waiting for the wall clock; only for
 /// a data plane the file is the only producer of, since the barrier makes
@@ -917,12 +939,9 @@ pub async fn ingest_file(
         // time and a value).
         remote_write::read_file_samples(&source, |mut batch| {
             let engine = &reader_state.engine;
-            if let Some(violations) = engine.declared_signs().remove_violations(&mut batch) {
-                tracing::warn!(path = %source.path.display(), "{violations}");
-                engine
-                    .metrics()
-                    .samples_rejected_sign
-                    .fetch_add(violations.samples, Ordering::Relaxed);
+            let check = engine.declared_signs().check(&mut batch);
+            if let Some(refused) = &check.refused {
+                tracing::warn!(path = %source.path.display(), "{refused}");
             }
             while !batch.is_empty() {
                 match engine.try_ingest(batch.clone()) {
@@ -931,6 +950,7 @@ pub async fn ingest_file(
                     Err(IngestError::Stopped) => return Err(IngestError::Stopped.to_string()),
                 }
             }
+            count_sign_check(engine, &check);
             Ok(())
         })
     })

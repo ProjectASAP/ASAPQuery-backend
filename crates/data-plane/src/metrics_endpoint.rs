@@ -131,7 +131,7 @@ pub(crate) fn render(metrics: &Metrics, gauges: &Gauges) -> String {
         &mut out,
         "asap_samples_total",
         "counter",
-        "Samples by what ingestion did with them; rejected_sign: refused at ingest for breaking the sign the data workload declares for their metric.",
+        "Samples by what ingestion did with them; rejected_sign: refused at ingest for breaking the sign the data workload declares for their metric; sign_unverified: ingested though they break the Planner's default sign for their metric (a histogram or summary _sum).",
     );
     let stats = gauges.stats;
     for (outcome, count) in [
@@ -144,6 +144,10 @@ pub(crate) fn render(metrics: &Metrics, gauges: &Gauges) -> String {
         (
             "rejected_sign",
             metrics.samples_rejected_sign.load(Ordering::Relaxed),
+        ),
+        (
+            "sign_unverified",
+            metrics.samples_sign_unverified.load(Ordering::Relaxed),
         ),
     ] {
         let _ = writeln!(out, "asap_samples_total{{outcome=\"{outcome}\"}} {count}");

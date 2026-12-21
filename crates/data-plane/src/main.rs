@@ -21,8 +21,8 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[export_name = "_rjem_malloc_conf"]
 static malloc_conf: &[u8] =
     b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:8\0";
-use data_plane::collector_views_file;
 use data_plane::engine::EngineOptions;
+use data_plane::{collector_views_file, declared_signs};
 use data_plane::{ingest_file, router, serve_otlp_grpc, DataPlane, DEFAULT_FORWARD_TIMEOUT};
 use precompute::collector::CollectorViewOptions;
 use precompute::engine::PrecomputeMode;
@@ -39,7 +39,8 @@ struct Args {
     /// `--workload`): a sample of a metric the plan reads whose value
     /// breaks the sign its data workload declares (`column_signs`; a
     /// counter's is non-negative) is refused at ingest, since the plan's
-    /// accuracy guarantees rely on it. Without it, no sign is checked.
+    /// accuracy guarantees rely on it. Refused unless its queries are the
+    /// plan's. Without it, no sign is checked.
     #[arg(long)]
     workload: Option<PathBuf>,
     /// Prometheus base URL that answers forwarded queries.
@@ -349,9 +350,13 @@ async fn main() -> anyhow::Result<()> {
         Some(path) => {
             let workload: PlanningWorkload = serde_json::from_str(&std::fs::read_to_string(path)?)
                 .with_context(|| format!("parsing {}", path.display()))?;
-            workload.data_workload.unwrap_or_default()
+            let installable = common::InstallablePlan::from_json(&plan)?;
+            Some(
+                declared_signs::data_workload_of_plan(&installable, workload)
+                    .with_context(|| format!("--workload {}", path.display()))?,
+            )
         }
-        None => Default::default(),
+        None => None,
     };
     let (collector, raw_metrics, views_file) = match &args.collector_views {
         Some(path) => {

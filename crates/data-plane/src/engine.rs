@@ -147,10 +147,12 @@ pub struct EngineOptions {
     /// The plan's views a collector builds: their states arrive on
     /// `/v1/metrics`, and the precompute engine does not build them.
     pub collector: CollectorViewOptions,
-    /// The data workload the plan was planned for: a sample of a metric the
-    /// plan reads whose value breaks the sign it declares is refused at
-    /// ingest ([`crate::declared_signs`]). Empty: no sign is checked.
-    pub data_workload: DataWorkload,
+    /// The data workload the plan was planned for
+    /// ([`crate::declared_signs::data_workload_of_plan`]): a sample of a
+    /// metric the plan reads whose value breaks the sign it declares is
+    /// refused at ingest ([`crate::declared_signs`]). `None`: no sign is
+    /// checked.
+    pub data_workload: Option<DataWorkload>,
 }
 
 /// What names the view files of `plan_json` installed with `collector`'s
@@ -211,7 +213,7 @@ impl Default for EngineOptions {
             panic_in_combine_of_window_end_ms: None,
             clock: WallClock::default(),
             collector: CollectorViewOptions::default(),
-            data_workload: DataWorkload::default(),
+            data_workload: None,
         }
     }
 }
@@ -243,7 +245,10 @@ impl EngineHandle {
     pub fn spawn(plan_json: String, options: EngineOptions) -> anyhow::Result<(Self, Vec<String>)> {
         let plan = InstallablePlan::from_json(&plan_json)?;
         let query_texts = plan.query_texts.clone();
-        let declared_signs = Arc::new(DeclaredSigns::new(&plan, &options.data_workload));
+        let declared_signs = Arc::new(match &options.data_workload {
+            Some(data) => DeclaredSigns::new(&plan, data),
+            None => DeclaredSigns::default(),
+        });
         let view_tier = options
             .view_dir
             .is_some()

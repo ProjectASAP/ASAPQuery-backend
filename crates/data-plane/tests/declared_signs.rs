@@ -60,7 +60,8 @@ fn data_plane(
         .unwrap_or_else(|e| panic!("{e}"))
         .0;
     let mut options = common::no_forward_options();
-    options.data_workload = workload.data_workload.clone().unwrap();
+    options.data_workload =
+        Some(data_plane::declared_signs::data_workload_of_plan(&plan, workload.clone()).unwrap());
     let state = Arc::new(
         DataPlane::with_options(
             serde_json::to_string(&plan).unwrap(),
@@ -342,4 +343,111 @@ async fn a_sql_table_refuses_a_sample_breaking_its_declared_sign() {
         remote_write(&app, vec![series(&row, vec![(1000, -1.0), (2000, 1.0)])]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{reason}");
     assert_eq!(common::metric(&state, REJECTED), 1.0);
+}
+
+/// A workload whose queries are not the plan's is refused: its declared
+/// signs would be of another plan.
+#[test]
+fn a_workload_of_another_plan_is_refused() {
+    let sources = json!({"latency": {"series_count": 1, "sample_interval": 1000,
+        "metric_type": "gauge", "column_signs": {"value": "non_negative"}}});
+    let planned = workload("sum_over_time(latency[1m])", Value::Null, sources.clone());
+    let other = workload("max_over_time(latency[1m])", Value::Null, sources);
+    let plan = plan_workload(&planned, &common::inputs(false)).unwrap().0;
+    assert!(data_plane::declared_signs::data_workload_of_plan(&plan, planned).is_ok());
+    let error = data_plane::declared_signs::data_workload_of_plan(&plan, other).unwrap_err();
+    assert!(error.to_string().contains("max_over_time"), "{error}");
+}
+
+const UNVERIFIED: &str = "asap_samples_total{outcome=\"sign_unverified\"}";
+
+/// A histogram family with no declared sign: its `_sum` is a counter only
+/// by the Planner's default, and observations may be negative, so a
+/// negative `_sum` sample is ingested and counted as unverified; a negative
+/// `_bucket` sample is not checked. Declared non-negative, the family
+/// refuses both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_histogram_sum_is_refused_only_when_its_family_declares_a_sign() {
+    let query = "max_over_time(h_bucket[1m]) + on() group_left max_over_time(h_sum[1m])";
+    for declared in [false, true] {
+        let mut facts = json!({"series_count": 1, "sample_interval": 1000,
+            "metric_type": "histogram"});
+        if declared {
+            facts["column_signs"] = json!({"value": "non_negative"});
+        }
+        let workload = workload(query, Value::Null, json!({ "h": facts }));
+        let (state, app, _) = data_plane(&workload, &common::inputs(false));
+        let bucket = [("__name__", "h_bucket"), ("le", "+Inf")];
+        let sum = [("__name__", "h_sum")];
+        for labels in [&bucket[..], &sum[..]] {
+            let (status, reason) =
+                remote_write(&app, vec![series(labels, vec![(1000, -1.0)])]).await;
+            let expected = match declared {
+                true => StatusCode::BAD_REQUEST,
+                false => StatusCode::NO_CONTENT,
+            };
+            assert_eq!(
+                status, expected,
+                "declared {declared}, {labels:?}: {reason}"
+            );
+        }
+        let (refused, unverified) = match declared {
+            true => (2.0, 0.0),
+            false => (0.0, 1.0),
+        };
+        assert_eq!(
+            common::metric(&state, REJECTED),
+            refused,
+            "declared {declared}"
+        );
+        assert_eq!(
+            common::metric(&state, UNVERIFIED),
+            unverified,
+            "declared {declared}"
+        );
+    }
+}
+
+/// A gauge declared non-positive refuses a positive sample and ingests a
+/// negative one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_positive_gauge_refuses_a_positive_sample() {
+    let workload = workload(
+        "sum_over_time(loss[1m])",
+        Value::Null,
+        json!({"loss": {"series_count": 1, "sample_interval": 1000, "metric_type": "gauge",
+            "column_signs": {"value": "non_positive"}}}),
+    );
+    let (state, app, _) = data_plane(&workload, &common::inputs(false));
+    let loss = [("__name__", "loss")];
+    let (status, reason) = remote_write(&app, vec![series(&loss, vec![(1000, -1.0)])]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reason}");
+    let (status, reason) = remote_write(&app, vec![series(&loss, vec![(2000, 1.0)])]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reason}");
+    assert!(reason.contains("non_positive"), "{reason}");
+    common::barrier(&app, 60_000).await;
+    assert_eq!(common::metric(&state, REJECTED), 1.0);
+    assert_eq!(state.engine.stats().samples_accepted, 1);
+}
+
+/// `-0.0` of a gauge declared non-negative is ingested as `+0.0`, the zero
+/// of the declared sign (the Planner's `ValueSign` is of the sign bit):
+/// `1 / max_over_time` of it answers `+Inf`, not `-Inf`.
+#[tokio::test(flavor = "multi_thread")]
+async fn minus_zero_of_a_non_negative_gauge_is_stored_as_plus_zero() {
+    let query = "1 / max_over_time(z[1m])";
+    let workload = workload(
+        query,
+        Value::Null,
+        json!({"z": {"series_count": 1, "sample_interval": 1000, "metric_type": "gauge",
+            "column_signs": {"value": "non_negative"}}}),
+    );
+    let (_, app, _) = data_plane(&workload, &common::inputs(false));
+    let (status, reason) =
+        remote_write(&app, vec![series(&[("__name__", "z")], vec![(1000, -0.0)])]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{reason}");
+    common::barrier(&app, 60_000).await;
+    let (_, execution, body) = common::get(&app, &common::instant_uri(query, 60)).await;
+    assert_eq!(execution.as_deref(), Some("plan"), "{body}");
+    assert_eq!(body["data"]["result"][0]["value"][1], "+Inf", "{body}");
 }
