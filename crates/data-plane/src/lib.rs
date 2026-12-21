@@ -198,6 +198,7 @@ pub fn router(state: Arc<DataPlane>) -> Router {
         .route("/api/v1/write", post(write).layer(write_body_limit))
         .route("/api/v1/query", get(query).post(query))
         .route("/api/v1/query_range", get(query_range).post(query_range))
+        .route("/api/v1/rqe_query", post(rqe_query))
         .route("/api/v1/status/asap", get(status))
         .route("/metrics", get(metrics))
         .route("/api/v1/precompute/watermark", post(watermark))
@@ -1000,6 +1001,59 @@ async fn query(
             with_forward_reason(response, reason)
         }
     }
+}
+
+/// `POST /api/v1/rqe_query` (ASAPQuery's RQE route): an RQE expression
+/// tree at a time in unix seconds ([`prometheus_http::rqe::RqeQueryRequest`]),
+/// answered from the plan as the PromQL query it asks
+/// ([`RqeExpr::to_promql`](prometheus_http::rqe::RqeExpr::to_promql)), with
+/// Prometheus instant-vector JSON, as ASAPQuery answers it. Never
+/// forwarded: an invalid tree, a tree with no PromQL query, or one the
+/// plan does not hold is 400 `bad_data` (ASAPQuery: an unknown RQE id); a
+/// failed run is 500 `internal`; a window not stored yet is an empty
+/// result.
+async fn rqe_query(State(state): State<Arc<DataPlane>>, body: Bytes) -> Response {
+    let bad_data = |reason: &str| {
+        let body = axum::Json(prometheus_http::bad_data(reason));
+        (StatusCode::BAD_REQUEST, body).into_response()
+    };
+    let request: prometheus_http::rqe::RqeQueryRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => return bad_data(&format!("invalid RQE query body: {error}")),
+    };
+    if let Err(error) = request.expr.validate() {
+        return bad_data(&error.to_string());
+    }
+    if !request.time.is_finite() || request.time < 0.0 {
+        return bad_data(&format!(
+            "time must be a non-negative number of unix seconds, got {}",
+            request.time
+        ));
+    }
+    let query = match request.expr.to_promql() {
+        Ok(query) => query,
+        Err(reason) => return bad_data(&reason),
+    };
+    let time_ms = (request.time * 1000.0).round() as i64;
+    let samples = match state.engine.dispatcher().instant(&query, time_ms).await {
+        Ok(samples) => samples,
+        Err(NotAnswerableReason::NotReady(_)) => Default::default(),
+        Err(reason @ NotAnswerableReason::Unmatched) => {
+            return bad_data(&reason.into_message(&query))
+        }
+        Err(reason) => {
+            let error = reason.into_message(&query);
+            let body =
+                serde_json::json!({"status": "error", "errorType": "internal", "error": error});
+            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(body)).into_response();
+        }
+    };
+    let mut response =
+        axum::Json(prometheus_http::VectorResponse { time_ms, samples }).into_response();
+    response
+        .headers_mut()
+        .insert(EXECUTION_HEADER, HeaderValue::from_static("plan"));
+    response
 }
 
 /// Answers a planned range query from the plan, one evaluation per step;

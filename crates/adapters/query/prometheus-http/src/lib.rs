@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use common::{Answer, LabelSet, ResultSample, MAX_RANGE_STEPS, MAX_TIME_MS};
 
 pub mod fallback;
+pub mod rqe;
 
 /// Parameters of an instant query, from its URL query and form body.
 pub struct InstantQuery {

@@ -307,6 +307,17 @@ ClickHouse also `X-ClickHouse-User` and `X-ClickHouse-Key`, or `user` and
 (`x-asap-execution: forwarded`). Neither flag can be used with
 `--no-forward`.
 
+`POST /api/v1/rqe_query` takes ASAPQuery's RQE body, `{"expr": <tree>,
+"time": <unix seconds>}`, and answers the tree as the one PromQL query it
+asks, written canonically (`RqeExpr::to_promql` in `prometheus_http::rqe`):
+a `sum` leaf is `sum by (job) (sum_over_time(data[1m]))`, a
+`topk_by_value` leaf `topk by (job) (3, …)` over it, `agg` and `binary`
+nodes the PromQL aggregation and arithmetic. The installed plan must hold
+that text; the answer is Prometheus instant-vector JSON, never forwarded.
+A tree the plan does not hold, an invalid one, or one with a `quantile`,
+`cardinality` or SQL (`value`) leaf, which PromQL cannot ask, is 400
+`bad_data`; a window not stored yet is an empty result.
+
 `--forward-timeout-seconds` bounds each forwarded query (default 120, matching
 Prometheus's default query timeout); a query that runs longer gets 502.
 
@@ -333,7 +344,7 @@ not stored) with a Prometheus `execution` error (422,
 | `crates/adapters/ingest/otlp/` | package `otlp`: OTLP metrics decoding into samples, the OTLP replies, `POST /v1/metrics`, and the OTLP/gRPC `MetricsService` |
 | `crates/adapters/query/clickhouse-http/` | package `clickhouse_http`: the `query` parameter, TabSeparated bodies and the fallback client of a ClickHouse server, `/clickhouse/query` |
 | `crates/adapters/query/elastic-http/` | package `elastic_http`: `_sql` and `_search` bodies and the fallback client of an Elasticsearch server, `POST /_sql`, `POST /_search` |
-| `crates/adapters/query/prometheus-http/` | package `prometheus_http`: query parameters, response bodies and the fallback client of a Prometheus-compatible server |
+| `crates/adapters/query/prometheus-http/` | package `prometheus_http`: query parameters, response bodies and the fallback client of a Prometheus-compatible server; ASAPQuery's RQE trees (`rqe`), `POST /api/v1/rqe_query` |
 | `benchmarks/` | the backend alone: `micro/` benchmarks (examples of `data_plane`) and `scripts/` |
 | `eval/` | comparisons with other systems and the live demo; see [eval/README.md](eval/README.md) |
 | `deployment/` | the backend's Docker image (`Dockerfile`) and Compose file; `monitoring/`: Prometheus, exporters and Grafana for the demo and the comparisons |
