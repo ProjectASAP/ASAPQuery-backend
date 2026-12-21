@@ -98,6 +98,13 @@ const CONSTANT: u32 = 1;
 /// Bytes of one column descriptor: kind, flags, data offset and length,
 /// validity offset and length.
 const DESCRIPTOR_BYTES: usize = 40;
+/// A fragment with fewer rows than its segment's texts over this reads
+/// its text columns into dictionaries of its own rows' texts, rather than
+/// into the segment's dictionaries of every text: building those takes
+/// time and memory in the segment's texts (every series of every view
+/// its records hold), which a narrow view's window would pay for a few
+/// rows. A wider fragment shares the segment's, built once.
+const OWN_DICTIONARY_ROWS_PER_TEXT: usize = 8;
 /// The zstd level fragments are compressed at: level 1 compresses view
 /// fragments within a few percent of level 3 at about half the CPU.
 const ZSTD_LEVEL: i32 = 1;
@@ -603,6 +610,44 @@ impl Segment {
             .push(Arc::downgrade(&values));
         Ok(values)
     }
+
+    /// Whether `values` is one of the dictionaries built for the windows
+    /// read from the segment to share ([`Self::dictionary_bytes`] counts
+    /// it), rather than a window's own.
+    pub(crate) fn shares_dictionary(&self, values: &ArrayRef) -> bool {
+        self.dictionaries_built
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|built| std::ptr::addr_eq(built.as_ptr(), Arc::as_ptr(values)))
+    }
+
+    /// `keys` (keys into the segment's texts) re-keyed into the texts they
+    /// use, each once, in the order first used.
+    fn own_dictionary(&self, keys: &[u32]) -> Result<(UInt32Array, Vec<Arc<str>>), Error> {
+        let texts = self.texts.read().unwrap_or_else(|e| e.into_inner());
+        let mut own_key_of: HashMap<u32, u32> = HashMap::new();
+        let mut own_texts = Vec::new();
+        let own_keys = keys
+            .iter()
+            .map(|&key| {
+                if let Some(&own) = own_key_of.get(&key) {
+                    return Ok(own);
+                }
+                let text = texts.get(key as usize).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "{}: a text key past the segment's texts",
+                        self.path.display()
+                    ))
+                })?;
+                let own = own_texts.len() as u32;
+                own_texts.push(text.clone());
+                own_key_of.insert(key, own);
+                Ok(own)
+            })
+            .collect::<Result<Vec<u32>, Error>>()?;
+        Ok((UInt32Array::from(own_keys), own_texts))
+    }
 }
 
 /// Per label name, one value per segment text: that label of the text
@@ -647,11 +692,7 @@ impl Segment {
             .unwrap_or_default();
         let added: Vec<String> = added
             .iter()
-            .map(|text| {
-                parse_identity(text)
-                    .and_then(|labels| labels.get(label).cloned())
-                    .unwrap_or_default()
-            })
+            .map(|text| identity_label(text, label))
             .collect();
         let mut builder = StringBuilder::with_capacity(
             built_len + added.len(),
@@ -686,6 +727,14 @@ fn parse_identity(text: &str) -> Option<Arc<BTreeMap<String, String>>> {
         None if text.starts_with('{') => serde_json::from_str(text).ok().map(Arc::new),
         None => None,
     }
+}
+
+/// Label `label` of the series whose identity text is `text` (`""`
+/// without it, or for a text that is no identity).
+fn identity_label(text: &str, label: &str) -> String {
+    parse_identity(text)
+        .and_then(|labels| labels.get(label).cloned())
+        .unwrap_or_default()
 }
 
 /// The head of a record frame's payload.
@@ -837,6 +886,28 @@ impl WindowLocation {
             &self.segment,
             &grids,
         )
+    }
+
+    /// Asks the kernel to start reading the fragment and its grids into
+    /// the page cache, without waiting: a range's cold windows read one
+    /// after another then wait for one queue of disk reads, not each for
+    /// its own. Returns the bytes asked for.
+    pub(crate) fn prefetch(&self) -> u64 {
+        use std::os::fd::AsRawFd;
+        for (offset, len) in [(self.offset, self.len), self.grids] {
+            if len > 0 {
+                // SAFETY: a valid open descriptor; advice only.
+                unsafe {
+                    libc::posix_fadvise(
+                        self.segment.file.as_raw_fd(),
+                        offset as libc::off_t,
+                        len as libc::off_t,
+                        libc::POSIX_FADV_WILLNEED,
+                    )
+                };
+            }
+        }
+        self.read_bytes()
     }
 
     /// The segment holding the fragment.
@@ -1384,6 +1455,7 @@ fn decode_fragment(
     {
         return Err(damaged());
     }
+    let own_dictionaries = rows * OWN_DICTIONARY_ROWS_PER_TEXT < segment.text_count();
     // The Arrow layout of each plain column, as the executor builds it.
     let empty = Batch::try_new(schema.clone(), Vec::new())?;
     let mut out = Vec::with_capacity(columns);
@@ -1413,11 +1485,17 @@ fn decode_fragment(
                     decode_text_keys(&bytes[data.0..data.0 + data.1], rows).ok_or_else(damaged)?;
                 let keys = UInt32Array::try_new(keys.into(), nulls)
                     .map_err(|e| Error::Invalid(e.to_string()))?;
-                let needed = keys.iter().flatten().max().map_or(0, |k| k as usize + 1);
                 if field.name == PROMQL_SERIES_IDENTITY && keys.null_count() == 0 {
                     identity_keys = Some((column, keys.values().clone()));
                 }
-                let values = segment.dictionary(needed)?;
+                let (keys, values): (_, ArrayRef) = if own_dictionaries && keys.null_count() == 0 {
+                    let (keys, texts) = segment.own_dictionary(keys.values())?;
+                    let values = StringArray::from_iter_values(texts.iter().map(|t| &**t));
+                    (keys, Arc::new(values))
+                } else {
+                    let needed = keys.iter().flatten().max().map_or(0, |k| k as usize + 1);
+                    (keys, segment.dictionary(needed)?)
+                };
                 Arc::new(
                     DictionaryArray::<UInt32Type>::try_new(keys, values)
                         .map_err(|e| Error::Invalid(e.to_string()))?,
@@ -1450,9 +1528,19 @@ fn decode_fragment(
                         keys
                     }
                 };
-                let keys = UInt32Array::from(keys.to_vec());
-                let needed = keys.values().iter().max().map_or(0, |&k| k as usize + 1);
-                let values = segment.label_values(&field.name, needed)?;
+                let (keys, values): (_, ArrayRef) = if own_dictionaries {
+                    let (keys, texts) = segment.own_dictionary(&keys)?;
+                    let values = StringArray::from_iter_values(
+                        texts.iter().map(|text| identity_label(text, &field.name)),
+                    );
+                    (keys, Arc::new(values))
+                } else {
+                    let needed = keys.iter().max().map_or(0, |&k| k as usize + 1);
+                    (
+                        UInt32Array::from(keys.to_vec()),
+                        segment.label_values(&field.name, needed)?,
+                    )
+                };
                 Arc::new(
                     DictionaryArray::<UInt32Type>::try_new(keys, values)
                         .map_err(|e| Error::Invalid(e.to_string()))?,

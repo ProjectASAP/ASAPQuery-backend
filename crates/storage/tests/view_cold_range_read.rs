@@ -81,7 +81,11 @@ fn stored_windows(
     how: ViewRead,
 ) -> (Arc<ViewTier>, ViewStore) {
     let _ = std::fs::remove_dir_all(dir);
-    let tier = Arc::new(ViewTier::new(WindowCache::new(None, None), how, Duration::ZERO));
+    let tier = Arc::new(ViewTier::new(
+        WindowCache::new(None, None),
+        how,
+        Duration::ZERO,
+    ));
     let mut views = ViewStore::tiered(tier.clone());
     let mut files = ViewFiles::open(dir, 7, Duration::ZERO)
         .unwrap()
@@ -90,8 +94,12 @@ fn stored_windows(
         let range = ((w - 1) * WIDTH_MS, w * WIDTH_MS);
         let narrow = window(range.1, "requests_total", 1);
         let wide = window(range.1, "cpu_seconds_total", wide_series);
-        views.append(&view(VIEW), range, vec![narrow.clone()]).unwrap();
-        views.append(&view(WIDE_VIEW), range, vec![wide.clone()]).unwrap();
+        views
+            .append(&view(VIEW), range, vec![narrow.clone()])
+            .unwrap();
+        views
+            .append(&view(WIDE_VIEW), range, vec![wide.clone()])
+            .unwrap();
         let written = files
             .append(0, range, &[(VIEW, &[narrow]), (WIDE_VIEW, &[wide])], 0)
             .unwrap();
@@ -173,7 +181,7 @@ fn a_cold_read_of_one_series_builds_no_dictionary_of_the_segments_other_series()
 #[ignore = "a measurement"]
 fn time_a_cold_read_of_one_day() {
     const WINDOWS: i64 = 1_440;
-    for wide_series in [0, 2_000] {
+    for wide_series in [0, 2_000, 10_000] {
         let how = ViewRead::Mmap;
         let dir = std::env::temp_dir().join(format!("view_cold_range-{}", std::process::id()));
         let (tier, views) = stored_windows(&dir, WINDOWS, wide_series, how);

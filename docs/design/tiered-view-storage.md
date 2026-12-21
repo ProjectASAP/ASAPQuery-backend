@@ -277,6 +277,16 @@ identity's JSON once per label name per segment). At 10k series that array is ab
 100–150 KB per label name per segment, counted with the segment's
 dictionary; on disk it saves 4 B per row per label column.
 
+**Narrow fragments read into dictionaries of their own.** A segment's
+texts are every series of every view its records hold, so building its
+shared arrays costs time and memory in all of them: a one-series view
+whose records share segments with a view of tens of thousands of series
+would parse every one of those identities per label, per segment, on its
+first cold read. A fragment with fewer rows than an eighth of its
+segment's texts therefore reads its text and label columns into arrays of
+just the texts its rows use, re-keyed, and the window's cache charge
+includes them; a wider fragment shares the segment's arrays, built once.
+
 **Compact, compressed fragments (format version 4).** The mapped state
 layout is large for the small states of narrow panes. In the live demo a
 DDSketch of the ten samples one series has in a 1 s pane took 160 B a
