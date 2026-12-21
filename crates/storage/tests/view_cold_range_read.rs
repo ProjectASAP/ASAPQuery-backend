@@ -7,6 +7,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use asap_executor::arrow::array::{Array, DictionaryArray, StringArray};
+use asap_executor::arrow::compute::{cast, concat};
+use asap_executor::arrow::datatypes::{DataType as ArrowType, UInt32Type};
 use asap_executor::planner::ir::schema::{DataType, Field, Schema, PROMQL_SERIES_IDENTITY};
 use asap_executor::planner::plan::materialized_view::{MaterializedView, STATE_FORMAT_VERSION};
 use asap_executor::runtime::{Limits, RunContext, Scope};
@@ -71,12 +74,13 @@ fn view(node_id: usize) -> MaterializedView {
     .unwrap()
 }
 
-/// `windows` one-minute windows of one series of [`VIEW`], each written
-/// with `wide_series` series of [`WIDE_VIEW`] to files in `dir`, and
-/// evicted from the cache.
+/// `windows` one-minute windows of [`VIEW`], window `w` (from 1) of
+/// `view_series(w)` series, each written with `wide_series` series of
+/// [`WIDE_VIEW`] to files in `dir`, and evicted from the cache.
 fn stored_windows(
     dir: &std::path::Path,
     windows: i64,
+    view_series: impl Fn(i64) -> usize,
     wide_series: usize,
     how: ViewRead,
 ) -> (Arc<ViewTier>, ViewStore) {
@@ -92,7 +96,7 @@ fn stored_windows(
         .with_segment_ms(DEFAULT_SEGMENT_MS);
     for w in 1..=windows {
         let range = ((w - 1) * WIDTH_MS, w * WIDTH_MS);
-        let narrow = window(range.1, "requests_total", 1);
+        let narrow = window(range.1, "requests_total", view_series(w));
         let wide = window(range.1, "cpu_seconds_total", wide_series);
         views
             .append(&view(VIEW), range, vec![narrow.clone()])
@@ -114,8 +118,8 @@ fn stored_windows(
     (tier, views)
 }
 
-/// Reads `(0, windows * WIDTH_MS]` of the view; returns the rows read.
-fn read_range(views: ViewStore, windows: i64) -> usize {
+/// Reads `(0, windows * WIDTH_MS]` of [`VIEW`]; returns its batches.
+fn read_range(views: ViewStore, windows: i64) -> Vec<Batch> {
     let store = RunStore::new(Default::default(), Arc::new(views));
     let schema = schema();
     let request = MaterializedViewRequest {
@@ -133,12 +137,75 @@ fn read_range(views: ViewStore, windows: i64) -> usize {
         let mut stream = store
             .read_materialized_view(&view(VIEW), &request, context)
             .unwrap();
-        let mut rows = 0;
+        let mut batches = Vec::new();
         while let Some(batch) = stream.next().await {
-            rows += batch.unwrap().num_rows();
+            batches.push(batch.unwrap());
         }
-        rows
+        batches
     })
+}
+
+fn rows(batches: &[Batch]) -> usize {
+    batches.iter().map(Batch::num_rows).sum()
+}
+
+/// Column `index` of `batches`, concatenated, as plain texts.
+fn texts(batches: &[&Batch], index: usize) -> Vec<String> {
+    let columns: Vec<&dyn Array> = batches.iter().map(|b| b.column(index).as_ref()).collect();
+    let column = cast(&concat(&columns).unwrap(), &ArrowType::Utf8).unwrap();
+    let column = column.as_any().downcast_ref::<StringArray>().unwrap();
+    column
+        .iter()
+        .map(|text| text.unwrap().to_string())
+        .collect()
+}
+
+/// A read whose windows alternate between one series (read into
+/// dictionaries of their own texts) and 400 series (sharing the
+/// segment's, which also hold another view's 2,000 series) reads back
+/// the texts written: every row's identity and labels, per window and
+/// with the windows concatenated.
+#[test]
+fn own_and_shared_dictionaries_read_back_the_written_texts() {
+    const WINDOWS: i64 = 30;
+    let view_series = |w: i64| if w % 2 == 1 { 1 } else { 400 };
+    let dir = std::env::temp_dir().join(format!("view_cold_mixed-{}", std::process::id()));
+    let (_, views) = stored_windows(&dir, WINDOWS, view_series, 2_000, ViewRead::Mmap);
+    let read = read_range(views, WINDOWS);
+    assert_eq!(read.len(), WINDOWS as usize);
+    let written: Vec<Batch> = (1..=WINDOWS)
+        .map(|w| window(w * WIDTH_MS, "requests_total", view_series(w)))
+        .collect();
+    // The series identity, then the `job` and `instance` labels.
+    let identity = 1;
+    for (w, (read, written)) in (1..).zip(read.iter().zip(&written)) {
+        // Each path is taken: an own dictionary holds the window's texts
+        // only, the segment's every text of its records.
+        let values = read
+            .column(identity)
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap()
+            .values()
+            .len();
+        match view_series(w) {
+            1 => assert_eq!(values, 1, "window {w}"),
+            _ => assert!(values > 2_000, "window {w}: {values} values"),
+        }
+        for column in [identity, 2, 3] {
+            assert_eq!(
+                texts(&[read], column),
+                texts(&[written], column),
+                "window {w}"
+            );
+        }
+    }
+    let read: Vec<&Batch> = read.iter().collect();
+    let written: Vec<&Batch> = written.iter().collect();
+    for column in [identity, 2, 3] {
+        assert_eq!(texts(&read, column), texts(&written, column));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The bytes a cold read of `WINDOWS` windows of one series adds (the
@@ -150,9 +217,9 @@ fn bytes_added_by_a_cold_read(wide_series: usize) -> usize {
         "view_cold_narrow-{}-{wide_series}",
         std::process::id()
     ));
-    let (tier, views) = stored_windows(&dir, WINDOWS, wide_series, ViewRead::Mmap);
+    let (tier, views) = stored_windows(&dir, WINDOWS, |_| 1, wide_series, ViewRead::Mmap);
     let bytes_before = views.bytes();
-    assert_eq!(read_range(views.clone(), WINDOWS), WINDOWS as usize);
+    assert_eq!(rows(&read_range(views.clone(), WINDOWS)), WINDOWS as usize);
     assert_eq!(tier.cold_reads.load(Ordering::Relaxed), WINDOWS as u64);
     let bytes_added = views.bytes() - bytes_before;
     println!("{WINDOWS} windows of one series read cold beside {wide_series} series: {bytes_added} B added");
@@ -184,9 +251,9 @@ fn time_a_cold_read_of_one_day() {
     for wide_series in [0, 2_000, 10_000] {
         let how = ViewRead::Mmap;
         let dir = std::env::temp_dir().join(format!("view_cold_range-{}", std::process::id()));
-        let (tier, views) = stored_windows(&dir, WINDOWS, wide_series, how);
+        let (tier, views) = stored_windows(&dir, WINDOWS, |_| 1, wide_series, how);
         let start = Instant::now();
-        let rows = read_range(views.clone(), WINDOWS);
+        let rows = rows(&read_range(views.clone(), WINDOWS));
         let first = start.elapsed();
         assert_eq!(rows, WINDOWS as usize);
         let start = Instant::now();

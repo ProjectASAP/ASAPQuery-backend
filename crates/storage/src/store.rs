@@ -1451,8 +1451,9 @@ impl WindowSlot {
     /// stored and not cached ([`WindowLocation::prefetch`]); returns the
     /// bytes asked for.
     fn prefetch(&self) -> u64 {
-        let SlotState::Stored(location) = &self.lock().0 else {
-            return 0;
+        let location = match &self.lock().0 {
+            SlotState::Stored(location) => location.clone(),
+            _ => return 0,
         };
         match &self.tier {
             Some(tier) if !tier.cache.contains(self.key) => location.prefetch(),
@@ -2276,7 +2277,9 @@ fn merged_rows<'a>(batches: impl Iterator<Item = &'a Batch>) -> Result<Vec<Vec<V
 /// [`SharedTexts`] for a window as appended, its segment's dictionary for
 /// a window read back from its file. A window read back with dictionaries
 /// of its own rows' texts is charged them. A window's cache charge both
-/// when appended and when read back.
+/// when appended and when read back. A window evicted from the cache
+/// while a run still holds it is counted nowhere until the run drops it:
+/// its own dictionaries, as its states already were.
 fn window_batch_bytes(batch: &Batch, is_shared: impl Fn(&ArrayRef) -> bool) -> usize {
     let shared: usize = (0..batch.schema().fields.len())
         .filter(|&index| batch.state_column(index).is_none())

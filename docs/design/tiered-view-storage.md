@@ -282,10 +282,16 @@ texts are every series of every view its records hold, so building its
 shared arrays costs time and memory in all of them: a one-series view
 whose records share segments with a view of tens of thousands of series
 would parse every one of those identities per label, per segment, on its
-first cold read. A fragment with fewer rows than an eighth of its
-segment's texts therefore reads its text and label columns into arrays of
-just the texts its rows use, re-keyed, and the window's cache charge
-includes them; a wider fragment shares the segment's arrays, built once.
+first cold read. A fragment whose rows times the segment's records (about
+its windows) are fewer than the segment's texts therefore reads its text
+and label columns into arrays of just the texts its rows use, re-keyed.
+By that bound, building them for every window of the segment costs less
+than building the shared arrays once, and holding all of them less than
+holding the shared ones. They are charged to the window in the cache; the
+shared arrays are counted once per segment in the view bytes, outside the
+cache budget. A wider fragment shares the segment's arrays, built once.
+(The active segment's record count still grows, so its early windows lean
+to own arrays; they are mostly read hot.)
 
 **Compact, compressed fragments (format version 4).** The mapped state
 layout is large for the small states of narrow panes. In the live demo a

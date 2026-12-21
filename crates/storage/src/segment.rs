@@ -98,13 +98,6 @@ const CONSTANT: u32 = 1;
 /// Bytes of one column descriptor: kind, flags, data offset and length,
 /// validity offset and length.
 const DESCRIPTOR_BYTES: usize = 40;
-/// A fragment with fewer rows than its segment's texts over this reads
-/// its text columns into dictionaries of its own rows' texts, rather than
-/// into the segment's dictionaries of every text: building those takes
-/// time and memory in the segment's texts (every series of every view
-/// its records hold), which a narrow view's window would pay for a few
-/// rows. A wider fragment shares the segment's, built once.
-const OWN_DICTIONARY_ROWS_PER_TEXT: usize = 8;
 /// The zstd level fragments are compressed at: level 1 compresses view
 /// fragments within a few percent of level 3 at about half the CPU.
 const ZSTD_LEVEL: i32 = 1;
@@ -247,6 +240,8 @@ pub struct Segment {
     /// What [`IDENTITY_LABEL`] columns read from the segment are built
     /// from ([`Segment::label_values`]).
     identity_label_values: Mutex<IdentityLabelValues>,
+    /// How many records it holds (about one per window of its views).
+    records: AtomicU64,
     /// The newest window end of its records.
     max_end_ms: AtomicI64,
 }
@@ -325,6 +320,7 @@ impl Segment {
             dictionary: Mutex::new(None),
             dictionaries_built: Mutex::default(),
             identity_label_values: Mutex::default(),
+            records: AtomicU64::new(0),
             max_end_ms: AtomicI64::new(i64::MIN),
         }))
     }
@@ -425,6 +421,7 @@ impl Segment {
                 dictionary: Mutex::new(None),
                 dictionaries_built: Mutex::default(),
                 identity_label_values: Mutex::default(),
+                records: AtomicU64::new(heads.len() as u64),
                 max_end_ms: AtomicI64::new(max_end_ms),
             }),
             heads,
@@ -553,6 +550,7 @@ impl Segment {
             .unwrap_or_else(|e| e.into_inner())
             .extend(new_texts);
         self.max_end_ms.fetch_max(end_ms, Ordering::SeqCst);
+        self.records.fetch_add(1, Ordering::SeqCst);
         self.len
             .store(frame_start + bytes.len() as u64, Ordering::SeqCst);
         Ok((head, bytes.len() as u64))
@@ -1455,13 +1453,26 @@ fn decode_fragment(
     {
         return Err(damaged());
     }
-    let own_dictionaries = rows * OWN_DICTIONARY_ROWS_PER_TEXT < segment.text_count();
+    // A segment's shared dictionaries hold every text of its records:
+    // every series of every view of its refresh group. A fragment whose
+    // rows, over all the segment's windows, are fewer than those texts
+    // reads its text columns into dictionaries of its own rows' texts
+    // instead: building them for each window of the segment takes less
+    // time, and holding them all less memory, than the shared ones. A
+    // one-series view beside wide views otherwise builds and parses every
+    // series of the group, per label, on its first cold read of each
+    // segment. A wider fragment shares the segment's, built once.
+    let own_dictionaries = (rows as u64).saturating_mul(segment.records.load(Ordering::SeqCst))
+        < segment.text_count() as u64;
     // The Arrow layout of each plain column, as the executor builds it.
     let empty = Batch::try_new(schema.clone(), Vec::new())?;
     let mut out = Vec::with_capacity(columns);
     // The series identity column's index and keys, decoded once for every
     // label column read back from it.
     let mut identity_keys: Option<(usize, ScalarBuffer<u32>)> = None;
+    // With own dictionaries, the identity column's keys re-keyed into its
+    // own texts ([`Segment::own_dictionary`]), once for every label column.
+    let mut own_identity: Option<(usize, UInt32Array, Vec<Arc<str>>)> = None;
     for (column, field) in schema.fields.iter().enumerate() {
         let Descriptor {
             kind,
@@ -1489,9 +1500,12 @@ fn decode_fragment(
                     identity_keys = Some((column, keys.values().clone()));
                 }
                 let (keys, values): (_, ArrayRef) = if own_dictionaries && keys.null_count() == 0 {
-                    let (keys, texts) = segment.own_dictionary(keys.values())?;
+                    let (own_keys, texts) = segment.own_dictionary(keys.values())?;
                     let values = StringArray::from_iter_values(texts.iter().map(|t| &**t));
-                    (keys, Arc::new(values))
+                    if field.name == PROMQL_SERIES_IDENTITY {
+                        own_identity = Some((column, own_keys.clone(), texts));
+                    }
+                    (own_keys, Arc::new(values))
                 } else {
                     let needed = keys.iter().flatten().max().map_or(0, |k| k as usize + 1);
                     (keys, segment.dictionary(needed)?)
@@ -1529,11 +1543,15 @@ fn decode_fragment(
                     }
                 };
                 let (keys, values): (_, ArrayRef) = if own_dictionaries {
-                    let (keys, texts) = segment.own_dictionary(&keys)?;
+                    if !matches!(&own_identity, Some((at, ..)) if *at == identity_column) {
+                        let (own_keys, texts) = segment.own_dictionary(&keys)?;
+                        own_identity = Some((identity_column, own_keys, texts));
+                    }
+                    let (_, own_keys, texts) = own_identity.as_ref().expect("set above");
                     let values = StringArray::from_iter_values(
                         texts.iter().map(|text| identity_label(text, &field.name)),
                     );
-                    (keys, Arc::new(values))
+                    (own_keys.clone(), Arc::new(values))
                 } else {
                     let needed = keys.iter().max().map_or(0, |&k| k as usize + 1);
                     (
