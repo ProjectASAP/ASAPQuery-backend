@@ -347,6 +347,64 @@ async fn a_restart_before_any_window_was_written_leaves_the_first_window_missing
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A data plane over `dir` running `plan` for the stream starting at 1 ms,
+/// whose first window is (0, 10].
+fn data_plane_from_1ms(plan: &str, dir: &Path) -> (Router, Arc<DataPlane>) {
+    let mut options = EngineOptions {
+        view_dir: Some(dir.to_path_buf()),
+        ..common::no_forward_options()
+    };
+    options.ingestion.stream_start_ms = Some(1);
+    let state = Arc::new(
+        DataPlane::with_options(plan.into(), "http://127.0.0.1:1".into(), options).unwrap(),
+    );
+    (router(state.clone()), state)
+}
+
+/// A restart of the same stream with another plan file (an upgrade, or the
+/// same plan with a trailing newline: the view files are named by the
+/// file's bytes) is still a restart: the earlier plan's files are set
+/// aside, and the window open at the stop is left missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_with_another_plan_file_is_still_a_restart() {
+    let dir = view_dir("restart-other-plan");
+    let plan = plan_json(SUM);
+    let (app, state) = data_plane_from_1ms(&plan, &dir);
+    // Samples at 1..=5 s: the window (0, 10] stays open.
+    write(&app, "data", 0, 5).await;
+    drop((app, state));
+
+    let (app, _state) = data_plane_from_1ms(&format!("{plan}\n"), &dir);
+    write(&app, "data", 5, 40).await;
+    let (status, body) = query(&app, SUM, 10).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A directory written before the started file existed, with windows but
+/// no started file, is a restart: the window open at the stop is left
+/// missing, not taken as complete from the samples after the restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_without_a_started_file_are_a_restart() {
+    let dir = view_dir("restart-no-started-file");
+    let plan = plan_json(SUM);
+    let (app, state) = data_plane_from_1ms(&plan, &dir);
+    // (0, 10] and (10, 20] are written; (20, 30] is open with 21..=25 s.
+    write(&app, "data", 0, 25).await;
+    drop((app, state));
+    std::fs::remove_file(dir.join("started")).unwrap();
+
+    let (app, state) = data_plane_from_1ms(&plan, &dir);
+    assert!(common::metric(&state, "asap_view_windows_loaded_total") > 0.0);
+    write(&app, "data", 25, 60).await;
+    // (0, 30] holds (20, 30], whose samples at 21..=25 s were lost.
+    let (status, body) = query(&app, SUM, 30).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = query(&app, SUM, 20).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A view directory reused for a new stream (another declared stream
 /// start) is a first start, not a restart: the earlier stream's files are
 /// set aside, and the new stream's first window is complete and answers.
