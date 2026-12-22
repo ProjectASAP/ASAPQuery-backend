@@ -160,11 +160,13 @@ fn texts(batches: &[&Batch], index: usize) -> Vec<String> {
         .collect()
 }
 
-/// A read whose windows alternate between one series (read into
-/// dictionaries of their own texts) and 400 series (sharing the
+/// A read whose windows alternate between one series (decoded into
+/// dictionaries of their own texts) and 400 series (decoded over the
 /// segment's, which also hold another view's 2,000 series) reads back
 /// the texts written: every row's identity and labels, per window and
-/// with the windows concatenated.
+/// with the windows concatenated. The read hands both kinds of window out
+/// over the view's shared texts (its 400 series), so the decode path is
+/// not seen here.
 #[test]
 fn own_and_shared_dictionaries_read_back_the_written_texts() {
     const WINDOWS: i64 = 30;

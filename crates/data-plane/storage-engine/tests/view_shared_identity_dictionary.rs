@@ -213,3 +213,110 @@ fn every_window_of_a_read_shares_one_dictionary_per_text_column() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Each column's values array, one per batch, is the same array for all.
+fn assert_one_array_per_column(read: &[Batch], case: &str) {
+    for column in [1, 2, 3] {
+        let first = dictionary_values(&read[0], column);
+        for (w, batch) in (1..).zip(read) {
+            assert!(
+                Arc::ptr_eq(&dictionary_values(batch, column), &first),
+                "{case}: window {w}, column {column}: its own dictionary"
+            );
+        }
+    }
+}
+
+/// Twelve windows kept in memory, each with one series more than the last,
+/// so each append rebuilds the view's shared array: a read hands every
+/// window over the latest array (a window keyed into an older one keeps
+/// its keys), with the texts written.
+#[test]
+fn windows_appended_across_rebuilds_are_read_over_the_latest_array() {
+    const WINDOWS: i64 = 12;
+    let mut views = ViewStore::default();
+    let written: Vec<Batch> = (1..=WINDOWS)
+        .map(|w| window(w * WIDTH_MS, "requests_total", 100 + w as usize))
+        .collect();
+    for (w, batch) in (1..).zip(&written) {
+        views
+            .append(
+                &view(VIEW),
+                ((w - 1) * WIDTH_MS, w * WIDTH_MS),
+                vec![batch.clone()],
+            )
+            .unwrap();
+    }
+    let read = read_range(views, WINDOWS);
+    assert_one_array_per_column(&read, "in memory");
+    let read: Vec<&Batch> = read.iter().collect();
+    let written: Vec<&Batch> = written.iter().collect();
+    for column in [1, 2, 3] {
+        assert_eq!(
+            texts(&read, column),
+            texts(&written, column),
+            "column {column}"
+        );
+    }
+}
+
+/// Thirty windows of 400 series stored, then the data plane restarted on
+/// the view files (windows indexed, not decoded) and three windows of ten
+/// series appended: the first read adds the stored windows' texts (and may
+/// hand some out over their segments' dictionaries), the next shares one
+/// array per column, and both read the texts a data plane that never
+/// restarted reads.
+#[test]
+fn after_a_restart_reads_add_the_stored_texts_and_then_share_one_array() {
+    const STORED: i64 = 30;
+    let dir = std::env::temp_dir().join(format!("view_shared_restart-{}", std::process::id()));
+    let (_, mut never_restarted) = stored_windows(&dir, STORED, |_| 400, 2_000, ViewRead::Mmap);
+    let appended = |views: &mut ViewStore| {
+        for w in STORED + 1..=STORED + 3 {
+            let range = ((w - 1) * WIDTH_MS, w * WIDTH_MS);
+            views
+                .append(
+                    &view(VIEW),
+                    range,
+                    vec![window(range.1, "requests_total", 10)],
+                )
+                .unwrap();
+        }
+    };
+    appended(&mut never_restarted);
+    let windows = STORED + 3;
+    let expected = read_range(never_restarted, windows);
+
+    let tier = Arc::new(ViewTier::new(
+        WindowCache::new(None, None),
+        ViewRead::Mmap,
+        Duration::ZERO,
+    ));
+    let mut restarted = ViewStore::tiered(tier);
+    let mut files = ViewFiles::open(&dir, 7, Duration::ZERO)
+        .unwrap()
+        .with_segment_ms(DEFAULT_SEGMENT_MS);
+    let groups = vec![vec![(view(VIEW), schema()), (view(WIDE_VIEW), schema())]];
+    let mut index = files.index(&groups).unwrap();
+    for (range, location) in index.remove(&VIEW).unwrap() {
+        restarted
+            .append_stored(&view(VIEW), range, location, schema())
+            .unwrap();
+    }
+    appended(&mut restarted);
+    let first = read_range(restarted.clone(), windows);
+    let second = read_range(restarted, windows);
+    assert_one_array_per_column(&second, "the second read after the restart");
+    let expected: Vec<&Batch> = expected.iter().collect();
+    for read in [&first, &second] {
+        let read: Vec<&Batch> = read.iter().collect();
+        for column in [1, 2, 3] {
+            assert_eq!(
+                texts(&read, column),
+                texts(&expected, column),
+                "column {column}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
