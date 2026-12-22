@@ -81,7 +81,7 @@ pub struct IngestionOptions {
     /// have started before the data plane did, so it is never refreshed.
     pub stream_start_ms: Option<i64>,
     /// How much longer than its `retention_ms` a view's rows, and a
-    /// query-time `Scan`'s raw samples, are kept. The plan's retention
+    /// metric's raw samples (its raw-data retention), are kept. The plan's retention
     /// counts back from the newest evaluation, but ingestion runs ahead of
     /// the queries it answers: a query at `T` reads windows ending up to
     /// `retention_ms` before `T` while newer windows have already been
@@ -141,7 +141,7 @@ pub struct IngestionStats {
     /// first is kept, as Prometheus does; these are dropped.
     pub samples_duplicate: u64,
     /// Samples with nowhere to go: older than every window still to be
-    /// refreshed and every query-time `Scan`'s retention, and in no
+    /// refreshed and their metric's raw-data retention, and in no
     /// committed window still within its views' retention; or routed to a
     /// committed window whose merge changed nothing or failed.
     pub samples_dropped_late: u64,
@@ -740,7 +740,7 @@ impl Ingestion {
     /// which its samples are late, and whether a group still waits for its
     /// first sample.
     ///
-    /// A metric a query-time `Scan` reads is late at or before the
+    /// A metric with a raw-data retention is late at or before the
     /// watermark: an answer at a time the watermark has passed is final
     /// (kept in the result cache and the query-time results), so a sample
     /// it did not see must not change what a later run answers. Any other
@@ -935,8 +935,8 @@ impl Ingestion {
     }
 
     /// Samples of `metric` at or before this are no longer read: older than
-    /// every window still to be refreshed and than what a query-time `Scan`
-    /// reads back from the watermark (less the allowed lateness, for
+    /// every window still to be refreshed and than its raw-data retention
+    /// back from the watermark (less the allowed lateness, for
     /// evaluations up to the newest sample). `None` while all are kept.
     /// With `for_recompute`, a group whose windows are computed again from
     /// late samples needs those of every window it, or a group reading it,
