@@ -217,15 +217,17 @@ const STARTED_FILE_NAME: &str = "started";
 
 /// Notes that a data plane runs on the view directory `dir` (created if
 /// missing) for the stream starting at `stream_start_ms`, and returns
-/// whether one ran on it before for the same stream: a restart. Raw samples
-/// are not persisted, so after a restart the samples of a window still open
-/// at the stop are gone, also when no window was written yet (or no sample
-/// came at all): only this file tells that restart from a first start. The
-/// plan may change across a restart (its view files are then set aside),
-/// the stream does not: a start with another declared stream start is a new
-/// stream, a first start. Without a declared stream start, any earlier
-/// start is the same stream.
-pub fn note_started(dir: &Path, stream_start_ms: Option<i64>) -> std::io::Result<bool> {
+/// whether one ran on it before for the same stream (`Some(true)`, a
+/// restart), for another (`Some(false)`), or whether no started file was
+/// found (`None`: a first start, or a directory written before the file
+/// existed). Raw samples are not persisted, so after a restart the samples
+/// of a window still open at the stop are gone, also when no window was
+/// written yet (or no sample came at all): only this file tells that
+/// restart from a first start. The plan may change across a restart (its
+/// view files are then set aside), the stream does not: a start with
+/// another declared stream start is a new stream. Without a declared
+/// stream start, any earlier start is the same stream.
+pub fn note_started(dir: &Path, stream_start_ms: Option<i64>) -> std::io::Result<Option<bool>> {
     let missing: Vec<PathBuf> = dir
         .ancestors()
         .take_while(|ancestor| !ancestor.as_os_str().is_empty() && !ancestor.exists())
@@ -234,8 +236,12 @@ pub fn note_started(dir: &Path, stream_start_ms: Option<i64>) -> std::io::Result
     std::fs::create_dir_all(dir)?;
     // Each directory created is durable once its parent is synced.
     for created in &missing {
-        if let Some(parent) = created.parent().filter(|p| !p.as_os_str().is_empty()) {
-            sync_dir(parent)?;
+        // A relative path's top directory has the empty parent: the
+        // current directory.
+        match created.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => sync_dir(Path::new("."))?,
+            Some(parent) => sync_dir(parent)?,
+            None => {}
         }
     }
     let path = dir.join(STARTED_FILE_NAME);
@@ -243,13 +249,13 @@ pub fn note_started(dir: &Path, stream_start_ms: Option<i64>) -> std::io::Result
         Some(stream_start_ms) => format!("{stream_start_ms}\n"),
         None => "none\n".to_string(),
     };
-    match std::fs::read_to_string(&path) {
-        Ok(_) if stream_start_ms.is_none() => return Ok(true),
-        Ok(found) if found == contents => return Ok(true),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+    let started = match std::fs::read_to_string(&path) {
+        Ok(_) if stream_start_ms.is_none() => return Ok(Some(true)),
+        Ok(found) if found == contents => return Ok(Some(true)),
+        Ok(_) => Some(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
-    }
+    };
     // Written whole and renamed into place, so a crash leaves the old file
     // or the new one (a leftover `.tmp` is overwritten, never read).
     let written = dir.join(format!("{STARTED_FILE_NAME}.tmp"));
@@ -261,7 +267,7 @@ pub fn note_started(dir: &Path, stream_start_ms: Option<i64>) -> std::io::Result
     }
     std::fs::rename(&written, &path)?;
     sync_dir(dir)?;
-    Ok(false)
+    Ok(started)
 }
 
 /// Syncs directory `dir`, so the entries created or renamed in it are
@@ -1318,21 +1324,24 @@ mod tests {
     fn a_start_is_a_restart_only_for_the_stream_started_before() {
         let root = segment_dir("started");
         let dir = root.join("nested").join("views");
-        assert!(!note_started(&dir, Some(1)).unwrap());
-        assert!(note_started(&dir, Some(1)).unwrap());
-        assert!(note_started(&dir, None).unwrap());
-        assert!(!note_started(&dir, Some(2)).unwrap());
-        assert!(note_started(&dir, Some(2)).unwrap());
+        assert_eq!(note_started(&dir, Some(1)).unwrap(), None);
+        assert_eq!(note_started(&dir, Some(1)).unwrap(), Some(true));
+        assert_eq!(note_started(&dir, None).unwrap(), Some(true));
+        assert_eq!(note_started(&dir, Some(2)).unwrap(), Some(false));
+        assert_eq!(note_started(&dir, Some(2)).unwrap(), Some(true));
         std::fs::write(dir.join("started.tmp"), "1\n").unwrap();
-        assert!(note_started(&dir, Some(2)).unwrap());
-        assert!(!note_started(&dir, Some(1)).unwrap());
+        assert_eq!(note_started(&dir, Some(2)).unwrap(), Some(true));
+        assert_eq!(note_started(&dir, Some(1)).unwrap(), Some(false));
         assert!(!dir.join("started.tmp").exists());
         let fresh = root.join("fresh");
         std::fs::create_dir_all(&fresh).unwrap();
         std::fs::write(fresh.join("started.tmp"), "7\n").unwrap();
-        assert!(!note_started(&fresh, Some(7)).unwrap());
-        assert!(!note_started(&root.join("none"), None).unwrap());
-        assert!(!note_started(&root.join("none"), Some(3)).unwrap());
+        assert_eq!(note_started(&fresh, Some(7)).unwrap(), None);
+        assert_eq!(note_started(&root.join("none"), None).unwrap(), None);
+        assert_eq!(
+            note_started(&root.join("none"), Some(3)).unwrap(),
+            Some(false)
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

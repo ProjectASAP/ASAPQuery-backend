@@ -381,27 +381,37 @@ async fn a_restart_with_another_plan_file_is_still_a_restart() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A directory written before the started file existed, with windows but
-/// no started file, is a restart: the window open at the stop is left
-/// missing, not taken as complete from the samples after the restart.
+/// A directory written before the started file existed is a restart when
+/// it holds view files, also when they are set aside at this start: a data
+/// plane without a declared stream start names its files by the plan alone,
+/// as before the file existed, and one upgraded with `--stream-start-ms`
+/// names them differently. The window open at the stop is left missing,
+/// not taken as complete from the samples after the restart.
 #[tokio::test(flavor = "multi_thread")]
-async fn windows_without_a_started_file_are_a_restart() {
+async fn view_files_without_a_started_file_are_a_restart() {
     let dir = view_dir("restart-no-started-file");
     let plan = plan_json(SUM);
-    let (app, state) = data_plane_from_1ms(&plan, &dir);
-    // (0, 10] and (10, 20] are written; (20, 30] is open with 21..=25 s.
+    let mut options = EngineOptions {
+        view_dir: Some(dir.clone()),
+        ..common::no_forward_options()
+    };
+    options.ingestion.stream_start_ms = None;
+    let state = Arc::new(
+        DataPlane::with_options(plan.clone(), "http://127.0.0.1:1".into(), options).unwrap(),
+    );
+    let app = router(state.clone());
+    // Windows through 20 s are written; (20, 30] is open with 21..=25 s.
     write(&app, "data", 0, 25).await;
+    assert!(common::metric(&state, "asap_view_persisted_bytes_total") > 0.0);
     drop((app, state));
     std::fs::remove_file(dir.join("started")).unwrap();
 
     let (app, state) = data_plane_from_1ms(&plan, &dir);
-    assert!(common::metric(&state, "asap_view_windows_loaded_total") > 0.0);
+    assert!(common::metric(&state, "asap_view_files_set_aside_total") > 0.0);
     write(&app, "data", 25, 60).await;
     // (0, 30] holds (20, 30], whose samples at 21..=25 s were lost.
     let (status, body) = query(&app, SUM, 30).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    let (status, body) = query(&app, SUM, 20).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

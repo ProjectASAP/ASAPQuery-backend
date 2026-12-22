@@ -648,9 +648,11 @@ gauges count bytes recorded at append, which the budget also uses.
   Segments of another plan, or of another stream start (it is part of the
   hash in their header), are renamed `*.stale` and kept; nothing deletes
   them, so a directory reused for many streams grows until they are
-  removed by hand. Without view persistence a restart cannot be detected:
-  a restart of a stream that has already begun drops `--stream-start-ms`
-  or moves it to the restart time.
+  removed by hand. A directory without `started` (written before it
+  existed) is a restart when it holds view files: windows loaded, or
+  segments set aside at this start. Without view persistence a restart
+  cannot be detected: a restart of a stream that has already begun drops
+  `--stream-start-ms`.
 - Windows within each view's retention of its newest window become
   `Stored` entries with their locations. Nothing is decoded at startup;
   the first evaluations decode what they read and fill the cache.

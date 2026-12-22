@@ -578,7 +578,7 @@ impl InstalledPrecompute {
                 views = ViewStore::tiered(persisted.tier.clone())
                     .with_stream_start(options.ingestion.stream_start_ms);
                 let dir = &persisted.dir;
-                let started_before =
+                let started =
                     note_started(dir, options.ingestion.stream_start_ms).map_err(|error| {
                         std::io::Error::new(
                             error.kind(),
@@ -609,9 +609,15 @@ impl InstalledPrecompute {
                     views.mark_incomplete(view, end_ms);
                 }
                 tracing::info!(dir = %dir.display(), windows = loaded, incomplete = incomplete.len(), "indexed persisted views");
-                // Windows loaded mean a restart too (a directory written
-                // without the started file).
-                if started_before || loaded > 0 {
+                // A directory without the started file, written before it
+                // existed, is a restart when it holds view files: windows
+                // loaded, or segments set aside this start (an upgrade that
+                // renamed the view files).
+                let restarted = match started {
+                    Some(same_stream) => same_stream || loaded > 0,
+                    None => loaded > 0 || files.set_aside() > 0,
+                };
+                if restarted {
                     ingestion.restarted();
                 }
                 Some((files, loaded, persisted.persist, persisted.tier))

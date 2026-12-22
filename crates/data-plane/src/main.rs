@@ -80,8 +80,7 @@ struct Args {
     /// before the restart are gone. Another stream start is a new stream: it
     /// starts fresh and sets the directory's earlier views aside. With
     /// `--no-view-persistence` a restart cannot be told from a first start:
-    /// drop this flag, or move it to the restart time, when restarting a
-    /// stream that has already begun.
+    /// drop this flag when restarting a stream that has already begun.
     #[arg(long)]
     stream_start_ms: Option<i64>,
     /// How much longer than the plan's retention views and raw samples are

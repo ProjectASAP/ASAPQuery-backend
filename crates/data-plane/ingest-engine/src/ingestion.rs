@@ -560,7 +560,7 @@ impl Ingestion {
     }
 
     /// After a restart (the view directory's started file names the same
-    /// view files, or views were loaded from it): the raw samples before
+    /// stream, or the directory held view files): the raw samples before
     /// the restart are gone, so a declared stream start no longer makes a
     /// group's first window complete; it is skipped, as without one.
     pub fn restarted(&mut self) {
