@@ -195,3 +195,13 @@ fn sequence_frames_are_decoded_and_checked() {
     assert!(refused(with_state(vec![0xA1, 0x01, 0x03, 0x01])).contains("base 1"));
     assert!(refused(with_state(vec![0xA1, 0x00, 0x02])).contains("a full has sequence 2"));
 }
+
+/// A metadata key given twice counts by its last value, as the OTLP adapter
+/// read it before the identity moved here.
+#[test]
+fn a_repeated_metadata_key_counts_by_its_last_value() {
+    let mut metadata = view_metadata(1, VIEW_KEY);
+    metadata.insert(0, ("asap.plan_id".into(), "stale".into()));
+    let metric = view_metric(1, metadata, vec![(0, vec![frame_sequence(0, &[1])])]);
+    assert_eq!(view_states_of(vec![metric]).unwrap().views[0].plan_id, "p1");
+}

@@ -13,7 +13,7 @@ mod query_engine;
 mod query_request;
 mod query_result;
 mod summary_state;
-mod view_states;
+mod view_metrics;
 
 pub use fallback::{FallbackClient, FallbackError, FallbackResponse};
 pub use plan::{InstallError, InstalledPlan, PlanId};
@@ -24,7 +24,19 @@ pub use query_result::{
     ResultSample, Sample, Table, TableValue,
 };
 pub use summary_state::holds_order_sensitive_state;
-pub use view_states::{CollectorPointSeries, CollectorStatePoint, CollectorViewMetric};
+pub use view_metrics::{CollectorPointSeries, CollectorStatePoint, CollectorViewMetric};
+
+/// The resource attributes `--otlp-promote-resource-attributes` names: each
+/// trimmed, empty ones left out. The planner writes them into the
+/// collector-views file and the data plane labels OTLP series by them, and
+/// the data plane refuses a file whose list differs from its flag's, so both
+/// read the flag through this one rule.
+pub fn promoted_resource_attributes(flag: &[String]) -> Vec<String> {
+    flag.iter()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
 
 /// The largest time, in milliseconds either side of the epoch, the data
 /// plane takes a sample at or answers a query at; beyond it a sample is

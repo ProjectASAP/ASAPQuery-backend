@@ -35,5 +35,8 @@ pub struct CollectorPointSeries<Series> {
 pub struct CollectorStatePoint {
     pub window_start_ms: i64,
     pub window_end_ms: i64,
+    /// The point's `asap.state` attribute as sent: the collector's sequence
+    /// frame (its sequence, full or delta), then the state's bytes; the
+    /// ingest engine takes the frame off.
     pub framed_state: Vec<u8>,
 }

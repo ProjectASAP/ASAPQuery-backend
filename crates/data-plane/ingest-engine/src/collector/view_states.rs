@@ -160,9 +160,12 @@ fn view_identity(
     name: &str,
     metadata: &[(String, String)],
 ) -> Result<(String, PhysicalASAPNodeId, ViewMatchKey, u64), String> {
+    // A key given twice: the last one counts, as the adapter read metadata
+    // before.
     let text = |key: &str| {
         metadata
             .iter()
+            .rev()
             .find(|(entry_key, _)| entry_key == key)
             .map(|(_, value)| value.as_str())
             .ok_or_else(|| format!("no {key} in the metric's metadata"))

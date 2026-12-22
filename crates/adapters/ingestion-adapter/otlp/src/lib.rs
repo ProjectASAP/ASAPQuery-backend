@@ -127,11 +127,7 @@ impl LabelOptions {
     /// trimmed, empty ones left out.
     pub fn from_flag(names: &[String]) -> Self {
         Self {
-            promote_resource_attributes: names
-                .iter()
-                .map(|name| name.trim().to_string())
-                .filter(|name| !name.is_empty())
-                .collect(),
+            promote_resource_attributes: common::promoted_resource_attributes(names),
         }
     }
 }
@@ -147,7 +143,9 @@ pub enum OtlpError {
     #[error("request has more than {0} points")]
     TooManyPoints(usize),
     /// A collector view metric's point whose `asap.state` is missing or not
-    /// bytes.
+    /// bytes. Named as before the view identity moved to the ingest engine,
+    /// whose `ViewIdentityError` gives the same message shape, so a client
+    /// sees one kind of refusal for a bad view metric.
     #[error("metric {metric}: view identity: {reason}")]
     ViewIdentity { metric: String, reason: String },
 }
@@ -793,19 +791,21 @@ impl<B: SampleBuilder> Walk<'_, B> {
         if let Some(&index) = self.view_of_metadata.get(&seen[..]) {
             return Ok(Some(index));
         }
-        let mut texts = Vec::with_capacity(metadata.len());
-        for entry in metadata {
-            let (key, value) = key_value(entry)?;
-            texts.push((key.to_string(), value.label_text().into_owned()));
-        }
-        if !texts.iter().any(|(key, _)| {
-            matches!(
-                key.as_str(),
-                PLAN_ID | NODE_ID | VIEW_STATE_KEY | VIEW_SELECTION
-            )
-        }) {
+        let entries = metadata
+            .iter()
+            .map(|entry| key_value(entry))
+            .collect::<Result<Vec<_>, _>>()?;
+        // A metric with other metadata is a raw one: nothing is copied.
+        if !entries
+            .iter()
+            .any(|(key, _)| matches!(*key, PLAN_ID | NODE_ID | VIEW_STATE_KEY | VIEW_SELECTION))
+        {
             return Ok(None);
         }
+        let texts = entries
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.label_text().into_owned()))
+            .collect();
         self.decoded.view_metrics.push(CollectorViewMetric {
             name: name.to_string(),
             metadata: texts,
