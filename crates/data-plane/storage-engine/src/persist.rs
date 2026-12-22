@@ -211,22 +211,52 @@ fn set_aside(path: &Path, why: &str) -> std::io::Result<()> {
     std::fs::rename(path, stale)
 }
 
-/// The file in a view directory that says a data plane has run on it.
+/// The file in a view directory that says a data plane has run on it, and
+/// for which view files ([`ViewFiles::open`]'s `plan_hash`).
 const STARTED_FILE_NAME: &str = "started";
 
 /// Notes that a data plane runs on the view directory `dir` (created if
-/// missing), and returns whether one ran on it before. Raw samples are not
-/// persisted, so after a restart the samples of a window still open at
-/// the stop are gone, also when no window was written yet: only this file
-/// tells that restart from a first start.
-pub fn note_started(dir: &Path) -> std::io::Result<bool> {
+/// missing) for the view files named by `plan_hash`, and returns whether
+/// one ran on it before for the same files: a restart. Raw samples are not
+/// persisted, so after a restart the samples of a window still open at the
+/// stop are gone, also when no window was written yet (or no sample came at
+/// all): only this file tells that restart from a first start. A directory
+/// last run for other view files (another plan or stream start, whose
+/// files [`ViewFiles::index`] sets aside) is a first start.
+pub fn note_started(dir: &Path, plan_hash: u64) -> std::io::Result<bool> {
+    let created = !dir.exists();
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(STARTED_FILE_NAME);
-    if path.exists() {
-        return Ok(true);
+    if created {
+        if let Some(parent) = dir.parent() {
+            sync_dir(parent)?;
+        }
     }
-    std::fs::File::create(&path)?.sync_all()?;
+    let path = dir.join(STARTED_FILE_NAME);
+    let contents = format!("{plan_hash:016x}\n");
+    match std::fs::read_to_string(&path) {
+        Ok(found) if found == contents => return Ok(true),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // Written whole and renamed into place, so a crash leaves the old file
+    // or the new one.
+    let written = dir.join(format!("{STARTED_FILE_NAME}.tmp"));
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&written)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&written, &path)?;
+    sync_dir(dir)?;
     Ok(false)
+}
+
+/// Syncs directory `dir`, so the entries created or renamed in it are
+/// durable.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
 }
 
 impl ViewFiles {
@@ -1267,6 +1297,20 @@ mod tests {
     /// Each row of `batch` as a fragment row's source.
     fn sources_of(batch: &Batch) -> Vec<crate::segment::RowSource<'_>> {
         (0..batch.num_rows()).map(|row| (batch, row)).collect()
+    }
+
+    /// The started file tells a restart for the same view files from a
+    /// first start, or a start for other view files (another plan or
+    /// stream start), after which the directory belongs to those.
+    #[test]
+    fn a_start_is_a_restart_only_for_the_view_files_started_before() {
+        let dir = segment_dir("started").join("views");
+        assert!(!note_started(&dir, 1).unwrap());
+        assert!(note_started(&dir, 1).unwrap());
+        assert!(!note_started(&dir, 2).unwrap());
+        assert!(note_started(&dir, 2).unwrap());
+        assert!(!dir.join("started.tmp").exists());
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     /// A fresh directory for one test's segments.

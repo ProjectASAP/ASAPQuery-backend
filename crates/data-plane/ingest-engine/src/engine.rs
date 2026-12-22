@@ -578,7 +578,15 @@ impl InstalledPrecompute {
                 views = ViewStore::tiered(persisted.tier.clone())
                     .with_stream_start(options.ingestion.stream_start_ms);
                 let dir = &persisted.dir;
-                let started_before = note_started(dir)?;
+                let started_before = note_started(dir, persisted.plan_hash).map_err(|error| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "noting the start in view directory {}: {error}",
+                            dir.display()
+                        ),
+                    )
+                })?;
                 let mut files = ViewFiles::open(dir, persisted.plan_hash, persisted.sync_interval)?
                     .with_segment_ms(persisted.segment_ms);
                 // Indexed, not decoded: the first reads decode what they read.
@@ -600,8 +608,8 @@ impl InstalledPrecompute {
                     views.mark_incomplete(view, end_ms);
                 }
                 tracing::info!(dir = %dir.display(), windows = loaded, incomplete = incomplete.len(), "indexed persisted views");
-                // Windows loaded mean a restart too (a directory without
-                // the started file).
+                // Windows loaded mean a restart too (a directory written
+                // without the started file).
                 if started_before || loaded > 0 {
                     ingestion.restarted();
                 }

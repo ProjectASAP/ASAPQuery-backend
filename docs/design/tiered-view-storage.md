@@ -634,13 +634,20 @@ gauges count bytes recorded at append, which the budget also uses.
   and so is a whole record that does not decode (not a record frame, or
   its head or texts unreadable) with everything after it, since a later
   record's text keys would index the segment's texts shifted.
-- The view directory holds an empty file `started`, written (and synced)
-  the first time a data plane opens the directory. Raw samples are not
-  persisted, so the samples of a window still open at a stop are gone.
-  When `started` exists (or windows were loaded), startup is a restart: a
+- The view directory holds a file `started` naming the view files it was
+  last started for (the hash of the plan, its collector views and the
+  declared stream start, as in the segment headers), written whole and
+  synced, with the directory, when a data plane starts on it for other
+  view files or for the first time. Raw samples are not persisted, so the
+  samples of a window still open at a stop are gone. When `started` names
+  the same view files (or windows were loaded), startup is a restart: a
   declared stream start no longer makes a group's first window complete,
   and that window is skipped (left missing), also when no window had been
-  written before the stop.
+  written before the stop or no sample had come. A directory reused with
+  another plan or stream start is a first start; the earlier files are
+  renamed `*.stale` as for any other plan. Without view persistence a
+  restart cannot be detected: a restart of a stream that has already begun
+  drops `--stream-start-ms` or moves it to the restart time.
 - Windows within each view's retention of its newest window become
   `Stored` entries with their locations. Nothing is decoded at startup;
   the first evaluations decode what they read and fill the cache.

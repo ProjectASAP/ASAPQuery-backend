@@ -347,6 +347,42 @@ async fn a_restart_before_any_window_was_written_leaves_the_first_window_missing
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A view directory reused for a new stream (another declared stream
+/// start) is a first start, not a restart: the earlier stream's files are
+/// set aside, and the new stream's first window is complete and answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_reused_for_a_new_stream_starts_fresh() {
+    let dir = view_dir("new-stream");
+    let plan = plan_json(SUM);
+    let data_plane = |stream_start_ms: i64| {
+        let mut options = EngineOptions {
+            view_dir: Some(dir.clone()),
+            ..common::no_forward_options()
+        };
+        options.ingestion.stream_start_ms = Some(stream_start_ms);
+        let state = Arc::new(
+            DataPlane::with_options(plan.clone(), "http://127.0.0.1:1".into(), options).unwrap(),
+        );
+        (router(state.clone()), state)
+    };
+    let (app, state) = data_plane(1);
+    write(&app, "data", 0, 30).await;
+    assert!(state.engine.stats().windows_refreshed > 0);
+    drop((app, state));
+
+    // The new stream starts at 100 s + 1 ms: its first window is (100, 110].
+    let (app, state) = data_plane(100_001);
+    assert!(common::metric(&state, "asap_view_files_set_aside_total") > 0.0);
+    assert_eq!(
+        common::metric(&state, "asap_view_windows_loaded_total"),
+        0.0
+    );
+    write(&app, "data", 100, 140).await;
+    let (status, body) = query(&app, SUM, 110).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A data plane over `dir` with explicit persist options.
 fn data_plane_with(
     plan: &str,
