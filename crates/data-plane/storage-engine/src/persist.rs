@@ -604,9 +604,9 @@ impl ViewFiles {
         &mut self,
         groups: &[Vec<(MaterializedView, SchemaRef)>],
     ) -> std::io::Result<ViewIndex> {
-        let millis = |view: &MaterializedView| crate::store::millis(view.retention_ms());
         for (view, _) in groups.iter().flatten() {
-            self.view_retention_ms.insert(view.node_id, millis(view));
+            self.view_retention_ms
+                .insert(view.node_id, crate::store::kept_ms(view));
         }
         let mut index = ViewIndex::new();
         for (group, group_views) in groups.iter().enumerate() {

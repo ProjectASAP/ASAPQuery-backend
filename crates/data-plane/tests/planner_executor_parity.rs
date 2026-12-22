@@ -39,7 +39,7 @@ use asap_executor::planner::ir::{NonASAPOp, Operator};
 use asap_executor::runtime::{Limits, RunContext, Scope};
 use asap_executor::sources::InMemoryDataStore;
 use asap_executor::values::{Batch, Value};
-use asap_planner::{InstallablePlan, PlanningWorkload};
+use asap_planner::{IngestionRefresh, InstallablePlan, PlanningWorkload};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
@@ -111,7 +111,11 @@ fn reach_back_ms(plan: &InstallablePlan) -> i64 {
         .ingestion_refresh_groups()
         .unwrap()
         .iter()
-        .filter_map(|g| g.refresh_window.map(|w| w.width_ms))
+        .filter_map(|g| match g.refresh {
+            IngestionRefresh::Periodic(window) => Some(window.width_ms),
+            IngestionRefresh::Once(window) => Some(window.width_ms()),
+            IngestionRefresh::NoWindow => None,
+        })
         .max()
         .unwrap_or(0);
     (retention + 2 * widest).max(600_000) as i64
@@ -486,7 +490,11 @@ fn reference_answers_at(
     let mut runs = Vec::new();
     let mut windows = Vec::new();
     for (index, group) in groups.iter().enumerate() {
-        let window = group.refresh_window.unwrap();
+        let asap_executor::planner::plan::materialized_view::IngestionRefresh::Periodic(window) =
+            group.refresh
+        else {
+            panic!("a periodic refresh group: {:?}", group.refresh);
+        };
         let (width, phase) = (window.width_ms as i64, window.phase_ms as i64);
         let ids: Vec<u64> = group.views.iter().map(|v| v.node_id as u64).collect();
         let in_group: BTreeSet<_> = group.views.iter().map(|v| v.node_id).collect();
@@ -1073,7 +1081,7 @@ fn within_retention(
         .iter()
         .flat_map(|group| &group.views)
         .map(|view| {
-            let retention = i64::try_from(view.retention_ms()).unwrap_or(i64::MAX);
+            let retention = storage::store::kept_ms(view);
             (format!("{}", view.node_id), retention)
         })
         .collect();
@@ -1611,4 +1619,220 @@ async fn clickhouse_sql_queries_answer_what_clickhouse_answers() {
     }
     run("DROP DATABASE asap_sql_parity".into()).await;
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+// ── A fixed range, built once ──────────────────────────────────────────
+
+/// The SQL sum per `L1` over the fixed range `(21:58:30, 21:59:00]` UTC
+/// (half a minute ending a minute before [`EVALUATION_MS`]), written with
+/// literal bounds, every 10 s, on a deployment that keeps no raw data.
+fn fixed_range_plan() -> (InstallablePlan, i64, i64) {
+    let (_, tables) = sql_workload();
+    let workload: PlanningWorkload = serde_json::from_value(serde_json::json!({
+        "query_workload": {"language": {"sql": "clickhouse_sql"}, "repeating_queries": [{
+            "query": "SELECT L1, SUM(value) FROM cpu_usage \
+                      WHERE time > '2023-11-14 21:58:30' AND time <= '2023-11-14 21:59:00' \
+                      GROUP BY L1",
+            "demand": {"fixed_interval_at": {"interval": 10000, "evaluation_phase": 0}},
+            "requirements": {},
+            "predictability": {"predictable": {"known_at": null}},
+        }]},
+        "data_workload": {"arrival": {"ingesting": {"rows_per_second": 10.0}}, "sources": {
+            "cpu_usage": {"series_count": 10, "metric_type": "gauge", "sample_interval": 1000},
+        }},
+    }))
+    .unwrap();
+    let mut inputs = DeploymentInputs {
+        sql_tables: tables,
+        ..DeploymentInputs::default()
+    };
+    inputs.deployment_capabilities.raw_data_retained = false;
+    let (plan, _) = plan_workload(&workload, &inputs).unwrap();
+    let end_ms = EVALUATION_MS - 60_000;
+    (plan, end_ms - 30_000, end_ms)
+}
+
+/// The fixed-range sum of [`fixed_range_plan`]: its one view is refreshed
+/// once over exactly the range and kept until the plan is removed
+/// (`retention_ms: null`), with no raw data. Fed [`sql_points`] from 10
+/// minutes before the evaluation (the declared stream start), the data
+/// plane builds it in one ingestion run when the barrier passes the
+/// range's end and answers the sums of exactly the range's rows. Before
+/// that run the query is not answered (not ready).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fixed_range_is_built_once_and_answered_without_raw_data() {
+    let (plan, start_ms, end_ms) = fixed_range_plan();
+    assert!(plan.raw_data_retention().unwrap().is_empty());
+    let groups = plan.ingestion_refresh_groups().unwrap();
+    assert_eq!(groups.len(), 1);
+    let IngestionRefresh::Once(window) = groups[0].refresh else {
+        panic!("refreshed once: {:?}", groups[0].refresh);
+    };
+    assert_eq!((window.start_ms, window.end_ms), (start_ms, end_ms));
+    let stream_start_ms = EVALUATION_MS - 600_000;
+    let points = sql_points(stream_start_ms, 500);
+    let mut sums: BTreeMap<String, f64> = BTreeMap::new();
+    for point in points
+        .iter()
+        .filter(|point| start_ms < point.timestamp_ms && point.timestamp_ms <= end_ms)
+    {
+        *sums.entry(point.labels["L1"].clone()).or_default() += point.value;
+    }
+    let expected: Vec<SqlRow> = sums.into_iter().map(|(l1, sum)| (vec![l1], sum)).collect();
+    let query = &plan.query_texts[0];
+
+    // Before the range's end has passed, no state: not ready.
+    let options = EngineOptions {
+        clock: WallClock::stopped(),
+        no_forward: true,
+        ingestion: IngestionOptions {
+            allowed_lateness_ms: 0,
+            stream_start_ms: Some(stream_start_ms),
+            ..IngestionOptions::default()
+        },
+        ..EngineOptions::default()
+    };
+    let early = router(Arc::new(
+        DataPlane::with_options(
+            serde_json::to_string(&plan).unwrap(),
+            "http://127.0.0.1:1".into(),
+            options.clone(),
+        )
+        .unwrap(),
+    ));
+    let before: Vec<TimeSeries> = points
+        .iter()
+        .filter(|point| point.timestamp_ms <= end_ms - 10_000)
+        .map(|point| TimeSeries {
+            labels: point
+                .labels
+                .iter()
+                .map(|(name, value)| Label {
+                    name: name.clone(),
+                    value: value.clone(),
+                })
+                .collect(),
+            samples: vec![Sample {
+                timestamp: point.timestamp_ms,
+                value: point.value,
+            }],
+        })
+        .collect();
+    common::remote_write(&early, before).await;
+    let unanswered = served_sql(&early, query).await;
+    assert!(
+        unanswered
+            .as_ref()
+            .is_err_and(|reason| reason.contains("does not cover the query")),
+        "not ready: {unanswered:?}"
+    );
+    // The barrier passes the range's end: the one run builds the window
+    // from the samples that came, and the same query is then answered.
+    common::barrier(&early, end_ms).await;
+    let mut early_sums: BTreeMap<String, f64> = BTreeMap::new();
+    for point in points
+        .iter()
+        .filter(|point| start_ms < point.timestamp_ms && point.timestamp_ms <= end_ms - 10_000)
+    {
+        *early_sums.entry(point.labels["L1"].clone()).or_default() += point.value;
+    }
+    let early_expected: Vec<SqlRow> = early_sums
+        .into_iter()
+        .map(|(l1, sum)| (vec![l1], sum))
+        .collect();
+    let built = sorted(served_sql(&early, query).await.unwrap());
+    assert!(
+        same_sql_rows(&built, &early_expected, 1e-9),
+        "{built:?} vs {early_expected:?}"
+    );
+
+    let app = data_plane(&plan, &points, stream_start_ms, false, Views::InMemory).await;
+    let answered = sorted(served_sql(&app, query).await.unwrap());
+    assert!(
+        same_sql_rows(&answered, &expected, 1e-9),
+        "{answered:?} vs {expected:?}"
+    );
+}
+
+/// The fixed range starts before the declared stream start: no ingestion
+/// run sees its earlier samples and no raw data is kept, so the data plane
+/// refuses the plan at install.
+#[test]
+fn a_fixed_range_before_the_stream_start_is_refused_at_install() {
+    let (plan, start_ms, _) = fixed_range_plan();
+    let options = EngineOptions {
+        clock: WallClock::stopped(),
+        no_forward: true,
+        ingestion: IngestionOptions {
+            stream_start_ms: Some(start_ms + 1_000),
+            ..IngestionOptions::default()
+        },
+        ..EngineOptions::default()
+    };
+    let refused = DataPlane::with_options(
+        serde_json::to_string(&plan).unwrap(),
+        "http://127.0.0.1:1".into(),
+        options,
+    )
+    .err()
+    .expect("refused at install");
+    assert!(
+        format!("{refused:#}").contains("starts before the stream"),
+        "{refused:#}"
+    );
+}
+
+/// Without a declared stream start, the fixed range is built only when
+/// the data plane's first sample is at or before the range's start: then
+/// no sample of the range came before it did. Its first sample inside the
+/// range, the range's earlier samples may have been missed, so it is never
+/// built and the query stays not ready after the barrier passes its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_declared_stream_start_a_fixed_range_is_built_only_from_a_first_sample_before_it()
+{
+    let (plan, start_ms, end_ms) = fixed_range_plan();
+    let query = &plan.query_texts[0];
+    let points = sql_points(EVALUATION_MS - 600_000, 500);
+    for (first_ms, built) in [(start_ms - 10_000, true), (start_ms + 10_000, false)] {
+        let options = EngineOptions {
+            clock: WallClock::stopped(),
+            no_forward: true,
+            ingestion: IngestionOptions {
+                allowed_lateness_ms: 0,
+                stream_start_ms: None,
+                ..IngestionOptions::default()
+            },
+            ..EngineOptions::default()
+        };
+        let app = router(Arc::new(
+            DataPlane::with_options(
+                serde_json::to_string(&plan).unwrap(),
+                "http://127.0.0.1:1".into(),
+                options,
+            )
+            .unwrap(),
+        ));
+        let sent: Vec<TimeSeries> = points
+            .iter()
+            .filter(|point| first_ms <= point.timestamp_ms && point.timestamp_ms <= end_ms)
+            .map(|point| TimeSeries {
+                labels: point
+                    .labels
+                    .iter()
+                    .map(|(name, value)| Label {
+                        name: name.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+                samples: vec![Sample {
+                    timestamp: point.timestamp_ms,
+                    value: point.value,
+                }],
+            })
+            .collect();
+        common::remote_write(&app, sent).await;
+        common::barrier(&app, end_ms + 10_000).await;
+        let answer = served_sql(&app, query).await;
+        assert_eq!(answer.is_ok(), built, "first sample {first_ms}: {answer:?}");
+    }
 }

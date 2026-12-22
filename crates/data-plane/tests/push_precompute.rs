@@ -334,7 +334,12 @@ fn group_widths(plan: &InstallablePlan) -> Vec<u64> {
     plan.ingestion_refresh_groups()
         .unwrap()
         .iter()
-        .map(|g| g.refresh_window.map_or(0, |w| w.width_ms))
+        .map(|g| match g.refresh {
+            asap_executor::planner::plan::materialized_view::IngestionRefresh::Periodic(window) => {
+                window.width_ms
+            }
+            _ => 0,
+        })
         .collect()
 }
 

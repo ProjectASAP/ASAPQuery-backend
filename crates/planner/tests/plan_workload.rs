@@ -58,7 +58,13 @@ fn example4b_keeps_tumbling_windows_with_the_planners_retention() {
         .iter()
         .all(|v| v.refresh() == MaterializedViewRefresh::AtIngestion));
     assert_eq!(
-        views.iter().map(|v| v.retention_ms()).max(),
+        views
+            .iter()
+            .filter_map(|v| match v.retention() {
+                asap_planner::ViewRetention::BackFromNewestEvaluationMs(ms) => Some(ms),
+                asap_planner::ViewRetention::UntilPlanRemoved => None,
+            })
+            .max(),
         Some(3_600_000)
     );
     assert!(plan.raw_data_retention().unwrap().is_empty());

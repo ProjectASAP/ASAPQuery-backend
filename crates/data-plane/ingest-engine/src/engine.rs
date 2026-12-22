@@ -555,12 +555,15 @@ impl InstalledPrecompute {
             PrecomputeMode::Window => vec![None; precompute.groups().len()],
             PrecomputeMode::Push => {
                 let tasks = precompute.tasks();
+                // A group refreshed once is built in its one run over raw
+                // samples, not pushed window by window.
                 let candidates: Vec<bool> = (0..tasks.split_by_series.len())
                     .map(|g| {
                         tasks.split_by_series[g]
                             && !tasks.serial[g]
                             && tasks.reads[g].is_empty()
                             && !precompute.recomputes(g)
+                            && !ingestion.is_once_group(g)
                     })
                     .collect();
                 crate::push::probe(
@@ -3566,7 +3569,10 @@ mod tests {
                 .iter()
                 .map(|view| {
                     let margin_ms = IngestionOptions::default().view_retention_margin_ms;
-                    (view.node_id, (view.retention_ms() + margin_ms) as i64)
+                    (
+                        view.node_id,
+                        storage::store::kept_ms(view) + margin_ms as i64,
+                    )
                 })
                 .collect();
             let engine = engine_with(mode, 16);

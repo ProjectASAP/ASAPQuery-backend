@@ -19,6 +19,17 @@
 //! When the watermark jumps past a view's retention, the windows that would
 //! already be dropped are skipped.
 //!
+//! A group refreshed once over an absolute window `(start, end]`
+//! (`IngestionRefresh::Once`, a fixed range such as `m[w] @ T` or a SQL
+//! range between two constant bounds) is that one window: its run builds it
+//! when the watermark reaches `end`, its state is kept until the plan is
+//! removed (`retention_ms: null`), and no other window is refreshed. A
+//! query before the run finds no state and is not ready. The window is
+//! complete only if no sample of it can have arrived before the data plane
+//! did: a plan whose window starts before the declared stream start is
+//! refused at install; without a declared start, the window is built only
+//! when the group's first sample is at or before `start`.
+//!
 //! When no sample arrives, the watermark also follows the idle watermark:
 //! event time taken to advance with the wall clock from the newest sample,
 //! so the last windows of a stream that stopped close without a barrier.
@@ -53,15 +64,16 @@ use asap_executor::physical_planner::{compile, CompiledPhysicalDAG};
 use asap_executor::planner::ir::operator::Source;
 use asap_executor::planner::ir::{NonASAPOp, Operator};
 use asap_executor::planner::plan::materialized_view::{
-    IngestionRefreshGroup, MaterializedView, MaterializedViewRefresh,
+    IngestionRefresh, IngestionRefreshGroup, MaterializedView, MaterializedViewRefresh,
+    ViewRetention,
 };
 use asap_executor::planner::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_executor::runtime::{Limits, RunContext, Scope};
 use asap_executor::values::{Batch, SchemaRef};
 use futures::executor::block_on;
 use storage::store::{
-    millis, window_end, PanesToCompress, RawData, RawSample, RawShards, RunStore, SeriesPartition,
-    ViewStore,
+    kept_ms, millis, window_end, PanesToCompress, RawData, RawSample, RawShards, RunStore,
+    SeriesPartition, ViewStore,
 };
 
 use common::MAX_TIME_MS;
@@ -230,6 +242,10 @@ struct RefreshGroupRun {
 struct RefreshGroup {
     width_ms: i64,
     phase_ms: i64,
+    /// A group refreshed once over an absolute window
+    /// (`IngestionRefresh::Once`): that window's end. Its one window is
+    /// `(once_end_ms - width_ms, once_end_ms]`; it closes no other.
+    once_end_ms: Option<i64>,
     /// Its windows are computed again from the raw samples when late
     /// samples come, so it keeps them for its views' retention.
     recomputes: bool,
@@ -350,10 +366,37 @@ impl Ingestion {
         let mut tasks = RefreshTaskGraph::default();
         for (group, from_collector) in groups {
             let ids: Vec<PhysicalASAPNodeId> = group.views.iter().map(|v| v.node_id).collect();
-            let Some(window) = group.refresh_window else {
-                return Err(IngestionError::Unsupported(format!(
-                    "views {ids:?} are refreshed over an unbounded window"
-                )));
+            // A group refreshed once over `(start, end]` is one window of
+            // its width ending at `end`: the windows of that grid before it
+            // are never refreshed, and none after it.
+            let (width_ms, phase_ms, once_end_ms) = match group.refresh {
+                IngestionRefresh::Periodic(window) => {
+                    (millis(window.width_ms), millis(window.phase_ms), None)
+                }
+                IngestionRefresh::Once(window) => {
+                    let width_ms = window.width_ms() as i64;
+                    if let Some(stream_start) =
+                        options.stream_start_ms.filter(|&s| window.start_ms < s)
+                    {
+                        return Err(IngestionError::Unsupported(format!(
+                            "views {ids:?} are refreshed once over ({}, {}], which starts \
+                             before the stream ({stream_start}): no ingestion run sees its \
+                             earlier samples, and the data plane keeps no raw data before \
+                             the stream start",
+                            window.start_ms, window.end_ms
+                        )));
+                    }
+                    (
+                        width_ms,
+                        window.end_ms.rem_euclid(width_ms),
+                        Some(window.end_ms),
+                    )
+                }
+                IngestionRefresh::NoWindow => {
+                    return Err(IngestionError::Unsupported(format!(
+                        "views {ids:?} are refreshed over an unbounded window"
+                    )));
+                }
             };
             // The views of other groups it reads are view slots. A
             // collector view reads none: its inputs are on the collector.
@@ -420,11 +463,7 @@ impl Ingestion {
                 .iter()
                 .map(|view| with_retention_margin(view, margin_ms))
                 .collect::<Result<Vec<_>, _>>()?;
-            let retention_ms = views
-                .iter()
-                .map(|v| millis(v.retention_ms()))
-                .max()
-                .unwrap_or(0);
+            let retention_ms = views.iter().map(kept_ms).max().unwrap_or(0);
             let recomputes = ids.iter().any(|&id| {
                 compiled
                     .output_schema(id as u64)
@@ -433,16 +472,17 @@ impl Ingestion {
             runs.push(RefreshGroupRun {
                 views,
                 compiled,
-                width_ms: millis(window.width_ms),
-                phase_ms: millis(window.phase_ms),
+                width_ms,
+                phase_ms,
                 reads: read.iter().copied().collect(),
                 readers: Vec::new(),
                 recomputes,
                 scans_raw: !metrics.is_empty(),
             });
             clocks.push(RefreshGroup {
-                width_ms: millis(window.width_ms),
-                phase_ms: millis(window.phase_ms),
+                width_ms,
+                phase_ms,
+                once_end_ms,
                 recomputes,
                 metrics,
                 reads: tasks.reads.last().cloned().unwrap_or_default(),
@@ -543,7 +583,7 @@ impl Ingestion {
                 .views
                 .iter()
                 .map(|view| {
-                    let extra = needed[group].saturating_sub(millis(view.retention_ms()));
+                    let extra = needed[group].saturating_sub(kept_ms(view));
                     with_retention_margin(view, extra.max(0) as u64)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -872,6 +912,11 @@ impl Ingestion {
         self.groups[group].collector
     }
 
+    /// Whether group `group` is refreshed once over an absolute window.
+    pub(crate) fn is_once_group(&self, group: usize) -> bool {
+        self.groups[group].once_end_ms.is_some()
+    }
+
     /// An event-time barrier: the producer states that every sample at or
     /// before `barrier_ms` has been written, so every window ending at or
     /// before it closes without a later sample. Capped at `now_ms`; a
@@ -918,6 +963,23 @@ impl Ingestion {
                 continue;
             }
             let group = &mut self.groups[index];
+            if let Some(end) = group.once_end_ms {
+                // Its one window is complete when no sample of it can
+                // have arrived before the data plane did: it starts at or
+                // after the declared stream start (checked at install), or,
+                // with none, at or after this first sample. Otherwise it is
+                // never built, and its queries stay not ready.
+                let start = end - group.width_ms;
+                let complete = self.options.stream_start_ms.is_some() || timestamp_ms <= start;
+                group.refreshed_through = Some(match complete {
+                    true => start,
+                    false => {
+                        self.stats.windows_skipped_first += 1;
+                        end
+                    }
+                });
+                continue;
+            }
             let first_end = group.window_end(timestamp_ms);
             group.refreshed_through = Some(match self.options.stream_start_ms {
                 // The window holding the stream start: nothing arrives
@@ -1083,11 +1145,12 @@ impl Ingestion {
             .groups
             .iter()
             .zip(&closes_through)
-            .map(|(group, through)| match through {
-                Some(through) => {
+            .map(|(group, through)| match (through, group.once_end_ms) {
+                // A group refreshed once keeps its window for the plan's life.
+                (Some(_), Some(_)) | (None, _) => i64::MIN,
+                (Some(through), None) => {
                     group.window_end(through.saturating_sub(group.retention_ms)) - group.width_ms
                 }
-                None => i64::MIN,
             })
             .collect();
         for reader in (0..self.groups.len()).rev() {
@@ -1124,6 +1187,11 @@ impl Ingestion {
                 }
             }
             let group = &mut self.groups[index];
+            // A group refreshed once closes no window after its one.
+            let closes_through = closes_through.map(|through| match group.once_end_ms {
+                Some(end) => through.min(end),
+                None => through,
+            });
             let (Some(mut through), Some(closes_through)) =
                 (group.refreshed_through, closes_through)
             else {
@@ -2102,8 +2170,12 @@ fn with_retention_margin(
     let error = |e: serde_json::Error| {
         IngestionError::Unsupported(format!("materialized view {}: {e}", view.node_id))
     };
+    // A view kept until the plan is removed needs no margin.
+    let ViewRetention::BackFromNewestEvaluationMs(retention_ms) = view.retention() else {
+        return Ok(view.clone());
+    };
     let mut value = serde_json::to_value(view).map_err(error)?;
-    value["retention_ms"] = (view.retention_ms().saturating_add(margin_ms)).into();
+    value["retention_ms"] = (retention_ms.saturating_add(margin_ms)).into();
     serde_json::from_value(value).map_err(error)
 }
 
@@ -2159,7 +2231,7 @@ fn split_order_sensitive_views(
             })
         };
         let part = |views: Vec<MaterializedView>| IngestionRefreshGroup {
-            refresh_window: group.refresh_window,
+            refresh: group.refresh,
             views,
         };
         let sensitive_reads_others = reads_from(&sensitive, &others);
@@ -2201,9 +2273,7 @@ fn split_collector_views(
             .into_iter()
             .partition(|view| collector.contains(&view.node_id));
         for view in on_collector {
-            if group
-                .refresh_window
-                .is_none_or(|window| window.phase_ms != 0)
+            if !matches!(group.refresh, IngestionRefresh::Periodic(window) if window.phase_ms == 0)
             {
                 return Err(IngestionError::Unsupported(format!(
                     "collector view {}: its windows do not end on multiples of their width",
@@ -2214,7 +2284,7 @@ fn split_collector_views(
             let views = vec![view];
             split.push((
                 IngestionRefreshGroup {
-                    refresh_window: group.refresh_window,
+                    refresh: group.refresh,
                     views,
                 },
                 true,
@@ -2223,7 +2293,7 @@ fn split_collector_views(
         if !here.is_empty() {
             split.push((
                 IngestionRefreshGroup {
-                    refresh_window: group.refresh_window,
+                    refresh: group.refresh,
                     views: here,
                 },
                 false,
