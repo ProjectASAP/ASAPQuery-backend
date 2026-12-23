@@ -578,16 +578,15 @@ impl InstalledPrecompute {
                 views = ViewStore::tiered(persisted.tier.clone())
                     .with_stream_start(options.ingestion.stream_start_ms);
                 let dir = &persisted.dir;
-                let started =
-                    note_started(dir, options.ingestion.stream_start_ms).map_err(|error| {
-                        std::io::Error::new(
-                            error.kind(),
-                            format!(
-                                "noting the start in view directory {}: {error}",
-                                dir.display()
-                            ),
-                        )
-                    })?;
+                let restarted = note_started(dir).map_err(|error| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "noting the start in view directory {}: {error}",
+                            dir.display()
+                        ),
+                    )
+                })?;
                 let mut files = ViewFiles::open(dir, persisted.plan_hash, persisted.sync_interval)?
                     .with_segment_ms(persisted.segment_ms);
                 // Indexed, not decoded: the first reads decode what they read.
@@ -609,14 +608,6 @@ impl InstalledPrecompute {
                     views.mark_incomplete(view, end_ms);
                 }
                 tracing::info!(dir = %dir.display(), windows = loaded, incomplete = incomplete.len(), "indexed persisted views");
-                // A directory without the started file, written before it
-                // existed, is a restart when it holds view files: windows
-                // loaded, or segments set aside this start (an upgrade that
-                // renamed the view files).
-                let restarted = match started {
-                    Some(same_stream) => same_stream || loaded > 0,
-                    None => loaded > 0 || files.set_aside() > 0,
-                };
                 if restarted {
                     ingestion.restarted();
                 }

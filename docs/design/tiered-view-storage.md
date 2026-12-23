@@ -634,25 +634,21 @@ gauges count bytes recorded at append, which the budget also uses.
   and so is a whole record that does not decode (not a record frame, or
   its head or texts unreadable) with everything after it, since a later
   record's text keys would index the segment's texts shifted.
-- The view directory holds a file `started` naming the stream it was
-  last started for (the declared stream start, or `none`), written whole
-  and synced, with the directory (and each directory created for it), when
-  a data plane starts on it for another stream or for the first time. Raw
-  samples are not persisted, so the samples of a window still open at a
-  stop are gone. When `started` names the same stream (any stream when none
-  is declared), or windows were loaded, startup is a restart, whatever plan
-  is installed: a declared stream start no longer makes a group's first
-  window complete, and that window is skipped (left missing), also when no
-  window had been written before the stop or no sample had come. A start
-  with another declared stream start is a new stream and a first start.
-  Segments of another plan, or of another stream start (it is part of the
-  hash in their header), are renamed `*.stale` and kept; nothing deletes
-  them, so a directory reused for many streams grows until they are
-  removed by hand. A directory without `started` (written before it
-  existed) is a restart when it holds view files: windows loaded, or
-  segments set aside at this start. Without view persistence a restart
-  cannot be detected: a restart of a stream that has already begun drops
-  `--stream-start-ms`.
+- Only a view directory that never held view data starts fresh: any
+  start on a directory that holds the empty file `started` (created, and
+  synced with the directory and each directory created for it, at the
+  first start) or any other entry is a restart, whatever plan or stream
+  start it is started with. Raw samples are not persisted, so the samples
+  of a window still open at a stop are gone; after a restart a declared
+  stream start no longer makes a group's first window complete, and that
+  window is skipped (left missing, answered 422, never from part of its
+  samples). A new stream starts on an empty directory; on a reused one its
+  first window is left missing. The stream start is part of the hash in
+  the segment headers, so segments of another plan or stream start are
+  renamed `*.stale` and never read; nothing deletes them, so a directory
+  reused for many streams grows until they are removed by hand. Without
+  view persistence a restart cannot be detected: a restart of a stream
+  that has already begun drops `--stream-start-ms`.
 - Windows within each view's retention of its newest window become
   `Stored` entries with their locations. Nothing is decoded at startup;
   the first evaluations decode what they read and fill the cache.

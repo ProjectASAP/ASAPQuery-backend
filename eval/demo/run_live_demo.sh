@@ -313,6 +313,9 @@ start() {
     -httpListenAddr=127.0.0.1:$P_VM -retentionPeriod=2d -search.latencyOffset=${QUERY_DELAY_S}s \
     -search.maxQueryDuration=600s -search.maxSamplesPerQuery=100000000000 \
     -search.maxSamplesPerSeries=1000000000 -loggerLevel=WARN
+  # A new stream: an empty view directory, so the data plane starts fresh
+  # (on a used one it would restart, leaving its first window missing).
+  rm -rf "$ASAP_VIEW_DIR"; mkdir -p "$ASAP_VIEW_DIR"
   RUST_LOG=warn spawn data_plane "$BIN_DIR/data_plane" --plan "$PREP/backend/plan.json" \
     --workload "$PREP/backend/workloads/joint.json" \
     --prometheus-url http://127.0.0.1:9 --listen 127.0.0.1:$P_ASAP --no-forward \
