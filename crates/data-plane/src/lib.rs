@@ -798,14 +798,23 @@ pub async fn ingest_file(
     let reader_state = state.clone();
     let read = tokio::task::spawn_blocking(move || {
         remote_write::read_file_samples(&source, |batch| {
-            let refused = reader_state
-                .engine
-                .ingest_waiting_while_busy(batch)
-                .map_err(|error| error.to_string())?;
-            if let Some(refused) = &refused {
-                tracing::warn!(path = %source.path.display(), "{refused}");
+            // `try_ingest` takes the batch and drops it when busy, so each
+            // try hands it a copy (`RawSample`: an interned series pointer,
+            // a time and a value). Nothing is queued or counted on `Busy`.
+            loop {
+                match reader_state.engine.try_ingest(batch.clone()) {
+                    Ok(refused) => {
+                        if let Some(refused) = &refused {
+                            tracing::warn!(path = %source.path.display(), "{refused}");
+                        }
+                        return Ok(());
+                    }
+                    Err(IngestError::Busy) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(error @ (IngestError::Stopped | IngestError::ShuttingDown)) => {
+                        return Err(error.to_string())
+                    }
+                }
             }
-            Ok(())
         })
     })
     .await??;

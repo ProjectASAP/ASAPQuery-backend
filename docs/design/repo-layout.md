@@ -269,7 +269,6 @@ The engines are concrete types with inherent methods, called by
 impl IngestEngine { fn install(&self, plan: &InstalledPlan) -> Result<(), InstallError>; }
 impl InstalledPrecompute {   // what `IngestEngine::installed` returns once a plan is installed
     fn try_ingest(&self, samples: Vec<RawSample>) -> Result<Option<SignViolations>, IngestError>;   // Busy: back-pressure
-    fn ingest_waiting_while_busy(&self, samples: Vec<RawSample>) -> Result<Option<SignViolations>, IngestError>;
 }
 // crates/data-plane/query-engine
 impl ExecutorQueryEngine {

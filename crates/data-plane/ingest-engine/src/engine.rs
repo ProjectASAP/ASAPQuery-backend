@@ -348,7 +348,7 @@ impl Drop for RunningGuard {
     }
 }
 
-/// How the precompute engine ingests samples and builds the views.
+/// How the ingest engine ingests samples and builds the views.
 #[derive(Debug, Clone)]
 pub struct IngestOptions {
     /// Lateness, future bound and first-window checks of ingestion.
@@ -887,28 +887,6 @@ impl InstalledPrecompute {
         let check = self.declared_signs.check(&mut samples);
         if !samples.is_empty() {
             self.queue(samples)?;
-        }
-        self.count_sign_check(&check);
-        Ok(check.refused)
-    }
-
-    /// As [`Self::try_ingest`], but while the engine is `Busy` the calling
-    /// thread sleeps and tries again, for a producer that can wait (a file)
-    /// where a request would be refused.
-    pub fn ingest_waiting_while_busy(
-        &self,
-        mut samples: Vec<RawSample>,
-    ) -> Result<Option<SignViolations>, IngestError> {
-        let check = self.declared_signs.check(&mut samples);
-        // `queue` takes the samples and drops them when busy, so each try
-        // hands it a copy (`RawSample`: an interned series pointer, a time
-        // and a value).
-        while !samples.is_empty() {
-            match self.queue(samples.clone()) {
-                Ok(()) => break,
-                Err(IngestError::Busy) => std::thread::sleep(std::time::Duration::from_millis(10)),
-                Err(error) => return Err(error),
-            }
         }
         self.count_sign_check(&check);
         Ok(check.refused)

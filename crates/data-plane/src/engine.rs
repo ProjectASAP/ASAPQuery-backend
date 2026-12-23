@@ -305,15 +305,6 @@ impl EngineHandle {
         self.precompute.try_ingest(samples)
     }
 
-    /// As [`Self::try_ingest`], waiting while the engine is busy; see
-    /// [`InstalledPrecompute::ingest_waiting_while_busy`].
-    pub fn ingest_waiting_while_busy(
-        &self,
-        samples: Vec<RawSample>,
-    ) -> Result<Option<SignViolations>, IngestError> {
-        self.precompute.ingest_waiting_while_busy(samples)
-    }
-
     /// Stages collector states; see
     /// [`InstalledPrecompute::ingest_collector_states`].
     pub async fn ingest_collector_states(
