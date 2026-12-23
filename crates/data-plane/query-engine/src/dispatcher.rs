@@ -19,7 +19,7 @@ use crate::sql_window::WindowedSql;
 use crate::workers::InstalledQueries;
 use crate::{
     Answer, AnswerSource, EngineQueryResult, ExecutorQueryEngine, QueryEngineError, QueryEval,
-    QueryLanguage, QueryOptions, QueryRequest, QueryResult, SqlDialect, Unanswered,
+    QueryLanguage, QueryOptions, QueryRequest, QueryResult, QueryRunError, SqlDialect,
 };
 
 /// Why the plan did not answer a query ([`QueryEngine::answer`]'s `Err`);
@@ -33,14 +33,11 @@ pub enum NotAnswered {
     NotReady(String),
     /// The engine failed to run the query.
     EngineError(QueryEngineError),
-    /// The client asked for its answer in a format the route does not
-    /// write the plan's answers in: which.
-    Format(String),
 }
 
 impl NotAnswered {
     /// Why `unanswered` was not answered, as the dispatcher reports it.
-    pub fn new(unanswered: Unanswered) -> Self {
+    pub fn new(unanswered: QueryRunError) -> Self {
         if unanswered.is_not_ready() {
             Self::NotReady(unanswered.to_string())
         } else {
@@ -49,14 +46,11 @@ impl NotAnswered {
     }
 
     /// What a client is told: `query` was not answered because of this.
-    pub fn into_message(self, query: &str) -> String {
+    pub(crate) fn into_message(self, query: &str) -> String {
         match self {
             Self::Unmatched => format!("the installed plan has no query {:?}", query.trim()),
             Self::NotReady(reason) => reason,
             Self::EngineError(error) => error.message,
-            Self::Format(format) => {
-                format!("the plan's answers are written as TabSeparated, not {format}")
-            }
         }
     }
 }
@@ -74,22 +68,25 @@ pub enum Fallback {
 impl Fallback {
     /// For `query`, not answered because of `reason`, when the data plane
     /// may forward or not (`no_forward`).
-    pub fn new(reason: NotAnswered, query: &str, no_forward: bool) -> Self {
+    pub(crate) fn new(reason: NotAnswered, query: &str, no_forward: bool) -> Self {
         match reason {
-            _ if no_forward => Self::Refuse {
-                reason: reason.into_message(query),
+            NotAnswered::Unmatched if !no_forward => Self::Forward { reason: None },
+            reason => Self::because(reason.into_message(query), no_forward),
+        }
+    }
+
+    /// Forwarded with `reason`, or refused with it when `no_forward`.
+    fn because(reason: String, no_forward: bool) -> Self {
+        match no_forward {
+            true => Self::Refuse { reason },
+            false => Self::Forward {
+                reason: Some(reason),
             },
-            NotAnswered::Unmatched => Self::Forward { reason: None },
-            NotAnswered::NotReady(_) | NotAnswered::EngineError(_) | NotAnswered::Format(_) => {
-                Self::Forward {
-                    reason: Some(reason.into_message(query)),
-                }
-            }
         }
     }
 }
 
-/// The installed plan as the dispatcher matches it.
+/// The installed plan as the query engine matches it.
 struct Planned {
     id: PlanId,
     /// Each query text, trimmed, and its root, in plan order.
@@ -103,7 +100,7 @@ struct Planned {
 /// it on the executor engine, and decides how a query the plan does not
 /// answer falls back. v1 installs one plan.
 pub struct QueryEngine {
-    engine: Arc<ExecutorQueryEngine>,
+    engine: ExecutorQueryEngine,
     plan: OnceLock<Planned>,
     /// Every answer must come from the plan (`--no-forward`).
     no_forward: bool,
@@ -115,10 +112,17 @@ impl QueryEngine {
     pub fn new(options: QueryOptions, published: Arc<PublishedStore>) -> Self {
         let no_forward = options.no_forward;
         Self {
-            engine: Arc::new(ExecutorQueryEngine::new(options, published)),
+            engine: ExecutorQueryEngine::new(options, published),
             plan: OnceLock::new(),
             no_forward,
         }
+    }
+
+    /// Whether [`Self::install`] would take `plan`, without starting
+    /// anything: the install step checks this before the ingest engine,
+    /// whose start writes to the view directory, gets the plan.
+    pub fn check(&self, plan: &InstalledPlan) -> Result<(), InstallError> {
+        self.engine.check(plan)
     }
 
     /// Installs `plan`: compiles its queries and starts the query workers,
@@ -143,6 +147,17 @@ impl QueryEngine {
         Fallback::new(reason, query, self.no_forward || !can_forward)
     }
 
+    /// [`Self::fallback`] for a reason a route found itself (a format it
+    /// cannot write the plan's answers in), with its message.
+    pub fn fallback_because(&self, reason: String, can_forward: bool) -> Fallback {
+        Fallback::because(reason, self.no_forward || !can_forward)
+    }
+
+    /// Whether every answer must come from the plan (`--no-forward`).
+    pub fn no_forward(&self) -> bool {
+        self.no_forward
+    }
+
     /// Matches queries against `plan` from now on (v1: the first plan).
     fn match_queries(&self, plan: &InstalledPlan) {
         let queries: Vec<_> = plan
@@ -165,7 +180,7 @@ impl QueryEngine {
 
     /// The plan root answering `query`: the first query text equal to it,
     /// both trimmed.
-    pub fn resolve(&self, query: &str) -> Option<AnswerSource> {
+    pub(crate) fn resolve(&self, query: &str) -> Option<AnswerSource> {
         let plan = self.plan.get()?;
         let query = query.trim();
         let (_, root) = plan.queries.iter().find(|(planned, _)| planned == query)?;
@@ -274,6 +289,46 @@ mod tests {
             Fallback::new(NotAnswered::Unmatched, " up ", true),
             Fallback::Refuse {
                 reason: "the installed plan has no query \"up\"".into()
+            }
+        );
+    }
+
+    /// A query is refused under `--no-forward`, and also when the route has
+    /// no server to forward to; forwarded only when neither holds.
+    #[test]
+    fn the_engine_refuses_under_no_forward_or_without_a_server() {
+        let engine = |no_forward| {
+            let options = QueryOptions {
+                run_memory_limit_bytes: 1 << 20,
+                threads: 1,
+                share_one_evaluation_results: true,
+                query_time_results_retention_ms: 60_000,
+                query_time_results_max_bytes: 1 << 20,
+                result_cache: false,
+                result_cache_max_bytes: 0,
+                view_retention_margin_ms: 0,
+                no_forward,
+            };
+            QueryEngine::new(options, Arc::new(PublishedStore::new(Arc::default())))
+        };
+        let reason = || NotAnswered::NotReady("not yet".into());
+        for (no_forward, can_forward, forwarded) in [
+            (false, true, true),
+            (false, false, false),
+            (true, true, false),
+            (true, false, false),
+        ] {
+            let fallback = engine(no_forward).fallback(reason(), "q", can_forward);
+            assert_eq!(
+                matches!(fallback, Fallback::Forward { .. }),
+                forwarded,
+                "no_forward {no_forward}, can_forward {can_forward}: {fallback:?}"
+            );
+        }
+        assert_eq!(
+            engine(false).fallback_because("TabSeparated only".into(), true),
+            Fallback::Forward {
+                reason: Some("TabSeparated only".into())
             }
         );
     }

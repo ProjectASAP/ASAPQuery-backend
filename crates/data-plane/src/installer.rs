@@ -19,14 +19,17 @@ impl PlanInstaller {
         Self { ingest, query }
     }
 
-    /// Validates `plan`, then installs it into the ingest engine and then
-    /// the query engine, stopping at the first failure. Queries reach a plan
-    /// only through the query engine, which gets it last: on any failure no
-    /// query is answered from it. When the query engine refuses the plan,
-    /// the ingest engine, which already started ingesting for it, is
-    /// stopped, so neither engine runs a plan only one of them holds. v1
-    /// installs once: the engines refuse a second plan. A failed install at
-    /// startup ends the data plane.
+    /// Validates `plan` and checks that the query engine takes it, then
+    /// installs it into the ingest engine and then the query engine,
+    /// stopping at the first failure. The check comes first because the
+    /// ingest engine's start writes to the view directory (the start
+    /// marker, other plans' segments set aside): a plan the query engine
+    /// refuses never gets that far. Queries reach a plan only through the
+    /// query engine, which gets it last. Should the query engine still
+    /// refuse it, the ingest engine, already ingesting for it, is stopped,
+    /// so neither runs a plan only one of them holds. v1 installs once: the
+    /// engines refuse a second plan. A failed install at startup ends the
+    /// data plane.
     pub(crate) fn install(&self, plan: InstallablePlan) -> Result<PlanId, InstallError> {
         plan.validate()
             .map_err(|error| InstallError::new(format!("{:#}", anyhow::Error::from(error))))?;
@@ -35,6 +38,7 @@ impl PlanInstaller {
             id: PlanId(1),
             plan,
         };
+        self.query.check(&plan)?;
         self.ingest.install(plan.clone())?;
         if let Err(error) = self.query.install(&plan) {
             if let Some(ingest) = self.ingest.installed() {
@@ -48,7 +52,7 @@ impl PlanInstaller {
 
 #[cfg(test)]
 mod tests {
-    use query_engine::AnswerSource;
+    use query_engine::NotAnswered;
     use storage_engine::store::PublishedStore;
 
     use super::*;
@@ -75,35 +79,36 @@ mod tests {
         query.installed().map(|installed| installed.plan())
     }
 
+    /// Whether the query engine matches `query` to a plan (an unmatched
+    /// query is the only one answered `Unmatched`).
+    async fn matched(query: &QueryEngine, text: &str) -> bool {
+        !matches!(query.instant(text, 0).await, Err(NotAnswered::Unmatched))
+    }
+
     /// A plan installs into both engines as plan 1, and queries match it; a
     /// second plan is refused and the first stays.
-    #[test]
-    fn installs_one_plan_into_both_engines() {
+    #[tokio::test]
+    async fn installs_one_plan_into_both_engines() {
         let (ingest, query) = parts();
         let installer = PlanInstaller::new(ingest.clone(), query.clone());
-        let plan = one_query_plan(QUERY, false);
-        let root = plan.dag.roots[0];
-        assert_eq!(installer.install(plan), Ok(PlanId(1)));
+        assert_eq!(
+            installer.install(one_query_plan(QUERY, false)),
+            Ok(PlanId(1))
+        );
         let other = one_query_plan("count_over_time(data[10s])", false);
         assert!(installer.install(other).is_err());
         assert!(ingest.installed().is_some());
         assert_eq!(plan_of(&query), Some(PlanId(1)));
-        assert_eq!(
-            query.resolve(QUERY),
-            Some(AnswerSource::Planned {
-                plan: PlanId(1),
-                root
-            })
-        );
-        assert_eq!(query.resolve("count_over_time(data[10s])"), None);
+        assert!(matched(&query, QUERY).await);
+        assert!(!matched(&query, "count_over_time(data[10s])").await);
     }
 
-    /// An invalid plan reaches neither engine. A plan the ingest engine
-    /// refuses never reaches the query engine. A plan the query engine
-    /// refuses matches no query, and the ingest engine that took it is
-    /// stopped.
-    #[test]
-    fn a_failed_install_leaves_no_plan_answering() {
+    /// An invalid plan reaches neither engine. A plan the query engine
+    /// refuses (here: it already holds one) is refused before the ingest
+    /// engine gets it. A plan the ingest engine refuses never reaches the
+    /// query engine.
+    #[tokio::test]
+    async fn a_failed_install_leaves_no_plan_answering() {
         let held = || InstalledPlan {
             id: PlanId(7),
             plan: one_query_plan("count_over_time(data[10s])", false),
@@ -116,21 +121,20 @@ mod tests {
         assert!(installer.install(invalid).is_err());
         assert!(ingest.installed().is_none());
         assert_eq!(plan_of(&query), None);
+        // The query engine refuses: checked first, so the ingest engine
+        // does not get it.
+        let (ingest, query) = parts();
+        query.install(&held()).unwrap();
+        let installer = PlanInstaller::new(ingest.clone(), query.clone());
+        assert!(installer.install(one_query_plan(QUERY, false)).is_err());
+        assert!(ingest.installed().is_none());
+        assert!(!matched(&query, QUERY).await);
         // The ingest engine refuses: the query engine does not get it.
         let (ingest, query) = parts();
         ingest.install(held()).unwrap();
         let installer = PlanInstaller::new(ingest.clone(), query.clone());
         assert!(installer.install(one_query_plan(QUERY, false)).is_err());
         assert_eq!(plan_of(&query), None);
-        assert!(query.resolve(QUERY).is_none());
-        // The query engine refuses: no query matches the new plan, and the
-        // ingest engine is stopped.
-        let (ingest, query) = parts();
-        query.install(&held()).unwrap();
-        let installer = PlanInstaller::new(ingest.clone(), query.clone());
-        assert!(installer.install(one_query_plan(QUERY, false)).is_err());
-        assert!(query.resolve(QUERY).is_none());
-        let ingest = ingest.installed().expect("installed");
-        assert!(ingest.wait_stopped(std::time::Duration::from_secs(10)));
+        assert!(!matched(&query, QUERY).await);
     }
 }

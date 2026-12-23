@@ -15,7 +15,7 @@ use ingest_engine::engine::{
 };
 use ingest_engine::ingestion::{IngestionOptions, IngestionStats, WallClock};
 use query_engine::workers::InstalledQueries;
-use query_engine::{QueryEngine, QueryOptions, Unanswered};
+use query_engine::{QueryEngine, QueryOptions, QueryRunError};
 use self_instrumentation::{Metrics, QueryMetrics};
 use storage_engine::persist::{plan_hash, ViewRead};
 use storage_engine::persist_pool::PersistOptions;
@@ -353,7 +353,7 @@ impl EngineHandle {
     }
 
     /// The query-time partition of the view store.
-    pub fn query_time_results(&self) -> &QueryTimeResults<Unanswered> {
+    pub fn query_time_results(&self) -> &QueryTimeResults<QueryRunError> {
         self.query.compiled().query_time_results()
     }
 
@@ -554,7 +554,7 @@ mod query_engine_tests {
         let unmatched = query_engine.instant("up", 30_000).await;
         assert_eq!(unmatched, Err(NotAnswered::Unmatched));
         assert_eq!(
-            Fallback::new(NotAnswered::Unmatched, "up", false),
+            query_engine.fallback(NotAnswered::Unmatched, "up", true),
             Fallback::Forward { reason: None }
         );
     }
@@ -569,11 +569,12 @@ mod query_engine_tests {
         let Err(reason @ NotAnswered::NotReady(_)) = outcome else {
             panic!("expected not ready, got {outcome:?}");
         };
+        let NotAnswered::NotReady(why) = reason.clone() else {
+            unreachable!();
+        };
         assert_eq!(
-            Fallback::new(reason.clone(), QUERY, false),
-            Fallback::Forward {
-                reason: Some(reason.into_message(QUERY))
-            }
+            query_engine.fallback(reason, QUERY, true),
+            Fallback::Forward { reason: Some(why) }
         );
         let range = query_engine
             .range(QUERY, [30_000, 40_000].into_iter())
@@ -581,12 +582,10 @@ mod query_engine_tests {
         assert!(matches!(range, Err(NotAnswered::NotReady(_))));
     }
 
-    /// A planned query whose run does not compile is an engine error:
-    /// forwarded with the error, or refused with it under `--no-forward`.
-    #[tokio::test]
-    async fn a_query_the_engine_cannot_run_is_an_engine_error() {
-        // Raw data kept, so the query runs read the `Scan`, and a predicate
-        // on a column it does not have.
+    /// `QUERY`'s plan, raw data kept so its runs read the `Scan`, with a
+    /// predicate on a column the `Scan` does not have: a query the engine
+    /// cannot run.
+    fn unexecutable_plan() -> asap_executor::planner::plan::installable_plan::InstallablePlan {
         let mut plan = one_query_plan(QUERY, true);
         let scan = plan
             .dag
@@ -598,20 +597,60 @@ mod query_engine_tests {
             unreachable!();
         };
         predicates.push(Predicate(ScalarExpr::Column(99)));
-        let engine = engine(&plan).await;
-        let outcome = engine.query_engine().instant(QUERY, 30_000).await;
+        plan
+    }
+
+    /// A planned query whose run does not compile is an engine error:
+    /// forwarded with the error, or refused with it when it cannot be
+    /// forwarded.
+    #[tokio::test]
+    async fn a_query_the_engine_cannot_run_is_an_engine_error() {
+        let engine = engine(&unexecutable_plan()).await;
+        let query_engine = engine.query_engine();
+        let outcome = query_engine.instant(QUERY, 30_000).await;
         let Err(reason @ NotAnswered::EngineError(_)) = outcome else {
             panic!("expected an engine error, got {outcome:?}");
         };
-        let message = reason.clone().into_message(QUERY);
+        let Fallback::Refuse { reason: message } = query_engine.fallback(reason, QUERY, false)
+        else {
+            panic!("not refused");
+        };
         assert!(
             message.starts_with("the data plane cannot run this query"),
             "{message}"
         );
+    }
+
+    /// Under `--no-forward`, a plan with a query the engine cannot run is
+    /// refused before the ingest engine starts: its view directory gets no
+    /// start marker and no other plan's segment is set aside.
+    #[test]
+    fn a_refused_plan_leaves_the_view_directory_untouched() {
+        let dir =
+            std::env::temp_dir().join(format!("data-plane-refused-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A segment of another plan, which an ingest engine's start would
+        // set aside as `*.stale`.
+        let segment = dir.join("group-0/retention-60000/1000.seg");
+        std::fs::create_dir_all(segment.parent().unwrap()).unwrap();
+        std::fs::write(&segment, b"another plan").unwrap();
+        let options = super::EngineOptions {
+            no_forward: true,
+            view_dir: Some(dir.clone()),
+            ..test_support::options()
+        };
+        let plan_json = serde_json::to_string(&unexecutable_plan()).unwrap();
+        let refused = EngineHandle::spawn(plan_json, options);
+        assert!(refused.is_err());
+        assert!(!dir.join("started").exists());
+        assert_eq!(std::fs::read(&segment).unwrap(), b"another plan");
         assert_eq!(
-            Fallback::new(reason, QUERY, true),
-            Fallback::Refuse { reason: message }
+            std::fs::read_dir(segment.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
         );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Through `QueryEngine::answer`, a planned PromQL query is answered as
