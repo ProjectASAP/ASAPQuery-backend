@@ -8,8 +8,7 @@ edition.workspace = true
 # adapter: it depends on the ingest engine for the ingest boundary (the
 # caller's sample types, `SampleBuilder`, and the collector view metrics it
 # decodes, `CollectorViewMetric`), on `prometheus-remote-write` for the
-# in-place protobuf reader and the series cache its decoder shares (and the
-# Remote Write replies its routes share), and on
+# in-place protobuf reader and the series cache its decoder shares, and on
 # `asap-collector-otlp`,
 # for the OTLP -> Prometheus label rules and the view metadata and state key
 # names.
@@ -32,6 +31,7 @@ tonic = { version = "0.12", default-features = false, features = ["server", "cod
 axum.workspace = true
 self_instrumentation.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 http-body-util = "0.1"
 bytes = "1"
 flate2 = "1.0"

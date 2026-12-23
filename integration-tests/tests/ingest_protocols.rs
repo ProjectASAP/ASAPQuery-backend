@@ -252,7 +252,11 @@ fn decoders_give_the_same_series_and_samples() {
             &prost::Message::encode_to_vec(&otlp_request()),
             None,
             &otlp::LabelOptions::default(),
-            &limits,
+            &otlp::Limits {
+                max_compressed_bytes: limits.max_compressed_bytes,
+                max_decompressed_bytes: limits.max_decompressed_bytes,
+                max_points: limits.max_samples,
+            },
         )
         .unwrap()
         .samples,
@@ -556,7 +560,7 @@ async fn otlp_grpc_client(
     let address = listener.local_addr().unwrap();
     tokio::spawn(otlp::serve_grpc(
         state.engine.ingest().clone(),
-        state.limits.clone(),
+        state.otlp_limits(),
         state.otlp_label_options.clone(),
         listener,
         std::future::pending(),

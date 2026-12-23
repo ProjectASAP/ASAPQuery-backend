@@ -12,27 +12,22 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use ingest_engine::engine::InstalledPrecompute;
+use ingest_engine::engine::{IngestError, InstalledPrecompute};
 use ingest_engine::{InterningSampleBuilder, RawSample, Series};
-use prometheus_remote_write::{ingest_samples, refusal};
 
-use crate::{Decoded, Decoder, Encoding, LabelOptions};
+use crate::{Decoded, Decoder, Encoding, LabelOptions, Limits};
 
-/// What the OTLP routes need: the installed ingest engine, Remote Write's
-/// request limits, and how resource attributes become labels.
+/// What the OTLP routes need: the installed ingest engine, the request
+/// limits, and how resource attributes become labels.
 struct OtlpState {
     ingest: InstalledPrecompute,
-    limits: prometheus_remote_write::Limits,
+    limits: Limits,
     label_options: LabelOptions,
 }
 
-/// `POST /v1/metrics` over `ingest`, within Remote Write's `limits`, OTLP
-/// resource attributes labelled by `label_options`.
-pub fn router(
-    ingest: InstalledPrecompute,
-    limits: prometheus_remote_write::Limits,
-    label_options: LabelOptions,
-) -> Router {
+/// `POST /v1/metrics` over `ingest`, within `limits`, OTLP resource
+/// attributes labelled by `label_options`.
+pub fn router(ingest: InstalledPrecompute, limits: Limits, label_options: LabelOptions) -> Router {
     let body_limit = DefaultBodyLimit::max(limits.max_compressed_bytes);
     Router::new()
         .route("/v1/metrics", post(write_otlp).layer(body_limit))
@@ -51,7 +46,7 @@ pub fn router(
 /// states, its `partial_success` counting the points rejected (sums with
 /// DELTA temporality, states failing a check, samples breaking their
 /// metric's declared sign); 400 for a malformed body or view identity, 413
-/// past Remote Write's compressed size limit, 415 for OTLP/JSON, which is
+/// past the compressed size limit, 415 for OTLP/JSON, which is
 /// not decoded, and 503 or 500 as Remote Write, each with a
 /// `google.rpc.Status` body, encoded as the request was.
 async fn write_otlp(
@@ -95,8 +90,8 @@ async fn write_otlp(
 }
 
 /// OTLP over gRPC (`MetricsService/Export`, [`serve_grpc`]): the
-/// request's message, decoded (gunzipped within Remote Write's
-/// decompressed size limit) and ingested as a `/v1/metrics` body, with the
+/// request's message, decoded (gunzipped within the decompressed size
+/// limit) and ingested as a `/v1/metrics` body, with the
 /// same reply; a refusal's HTTP status becomes the gRPC code OTLP/gRPC
 /// asks for (400: `InvalidArgument`; 503: `Unavailable`, which senders
 /// retry; 500: `Internal`).
@@ -118,13 +113,12 @@ impl crate::grpc::ExportMetrics for OtlpState {
 /// Serves OTLP over gRPC on `listener` (port 4317 by convention) over
 /// `ingest`, as [`router`] serves `/v1/metrics`, until the server fails,
 /// or until `shutdown` completes and the requests in flight are answered.
-/// A message over Remote Write's compressed size limit, as sent, is
-/// refused with `ResourceExhausted`; one that gunzips past its
+/// A message over the compressed size limit, as sent, is refused with `ResourceExhausted`; one that gunzips past its
 /// decompressed size limit with `InvalidArgument` (`/v1/metrics`: 413 and
 /// 400).
 pub async fn serve_grpc(
     ingest: InstalledPrecompute,
-    limits: prometheus_remote_write::Limits,
+    limits: Limits,
     label_options: LabelOptions,
     listener: tokio::net::TcpListener,
     shutdown: impl std::future::Future<Output = ()>,
@@ -147,27 +141,23 @@ pub async fn serve_grpc(
 }
 
 /// The samples and collector view metrics of an OTLP metrics body
-/// ([`Decoder::decode`]), each point's series interned, within Remote
-/// Write's decompressed size and sample limits, with the points it rejected
-/// and dropped. `content_encoding` is the request's `Content-Encoding`.
+/// ([`Decoder::decode`]), each point's series interned, within `limits`'
+/// decompressed size and point limits, with the points it rejected and
+/// dropped. `content_encoding` is the request's `Content-Encoding`.
 /// `Err` with why the body is refused. Each thread keeps its own decoder.
 pub fn decode_samples(
     body: &[u8],
     content_encoding: Option<&str>,
     options: &LabelOptions,
-    limits: &prometheus_remote_write::Limits,
+    limits: &Limits,
 ) -> Result<Decoded<RawSample, &'static Series>, crate::OtlpError> {
     thread_local! {
         static DECODER: RefCell<Decoder<InterningSampleBuilder>> = RefCell::new(Decoder::new(InterningSampleBuilder));
     }
-    let limits = crate::Limits {
-        max_decompressed_bytes: limits.max_decompressed_bytes,
-        max_points: limits.max_samples,
-    };
     DECODER.with(|decoder| {
         decoder
             .borrow_mut()
-            .decode(body, content_encoding, options, &limits)
+            .decode(body, content_encoding, options, limits)
     })
 }
 
@@ -230,7 +220,11 @@ async fn ingest(
     if !request.samples.is_empty() {
         // Counted per sample, not per data point: a histogram point gives
         // several samples (`_sum`, `_count`, buckets).
-        if let Some(violations) = ingest_samples(&state.ingest, request.samples, "OTLP")? {
+        let violations = state
+            .ingest
+            .try_ingest(request.samples)
+            .map_err(|error| refusal(error, "OTLP"))?;
+        if let Some(violations) = violations {
             add_rejected(violations.sample_count, violations.to_string());
         }
     }
@@ -242,6 +236,23 @@ async fn ingest(
         .otlp_rejected_points
         .fetch_add(decode_rejected_points, Ordering::Relaxed);
     Ok(reply)
+}
+
+/// The HTTP status and reason of a request the ingest engine refused, as
+/// OTLP/HTTP asks: 503 while it is busy or shutting down (senders retry),
+/// 400 for a malformed collector view identity, 500 once it has stopped.
+/// OTLP over gRPC maps each to its code (`export`).
+fn refusal(error: IngestError, what: &str) -> (StatusCode, String) {
+    match error {
+        IngestError::Busy | IngestError::ShuttingDown => {
+            (StatusCode::SERVICE_UNAVAILABLE, error.to_string())
+        }
+        IngestError::ViewIdentity(_) => (StatusCode::BAD_REQUEST, error.to_string()),
+        IngestError::Stopped => {
+            tracing::error!("{what} refused: the engine has stopped");
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        }
+    }
 }
 
 /// A request body read into a buffer kept between requests: each body is

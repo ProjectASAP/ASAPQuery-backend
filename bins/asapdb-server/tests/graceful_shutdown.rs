@@ -3,9 +3,6 @@
 //! 0; a data plane restarted over the same view files answers from them.
 //! When the windows cannot all be written in time, it exits 1.
 
-#[path = "../../../integration-tests/tests/common/mod.rs"]
-mod common;
-
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -47,6 +44,39 @@ fn start(
         .stdout(std::fs::File::create(log).unwrap())
         .spawn()
         .unwrap()
+}
+
+/// The instant query `query` at `time_s` (Unix seconds).
+fn instant_uri(query: &str, time_s: i64) -> String {
+    format!(
+        "/api/v1/query?query={}&time={time_s}",
+        form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>()
+    )
+}
+
+/// The plan file of `query`, evaluated every 10 s over the gauge `data`
+/// (`series` series, one sample a second), for a deployment that keeps no
+/// raw data. `extra` adds fields to the query.
+fn one_query_plan_json(query: &str, series: usize, extra: Value) -> String {
+    let mut entry = json!({
+        "query": query,
+        "demand": {"fixed_interval_at": {"interval": 10000, "evaluation_phase": 0}},
+        "requirements": {},
+        "predictability": {"predictable": {"known_at": null}},
+    });
+    if let Value::Object(extra) = extra {
+        entry.as_object_mut().unwrap().extend(extra);
+    }
+    let workload = serde_json::from_value(json!({
+        "query_workload": {"language": "promql", "repeating_queries": [entry]},
+        "data_workload": {"arrival": {"ingesting": {"rows_per_second": series as f64}},
+          "sources": {"data": {"series_count": series, "sample_interval": 1000,
+            "metric_type": "gauge", "column_signs": {"value": "non_negative"}}}},
+    }))
+    .unwrap();
+    let mut inputs = planner::DeploymentInputs::default();
+    inputs.deployment_capabilities.raw_data_retained = false;
+    serde_json::to_string(&planner::plan_workload(&workload, &inputs).unwrap().0).unwrap()
 }
 
 /// A port free when asked.
@@ -111,7 +141,7 @@ async fn query(client: &reqwest::Client, port: u16, time_s: i64) -> (u16, Value)
     let response = client
         .get(format!(
             "http://127.0.0.1:{port}{}",
-            common::instant_uri(SUM, time_s)
+            instant_uri(SUM, time_s)
         ))
         .send()
         .await
@@ -170,7 +200,7 @@ fn setup(test: &str) -> Setup {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let plan = dir.join("plan.json");
-    std::fs::write(&plan, common::one_query_plan_json(SUM, 2, json!({}))).unwrap();
+    std::fs::write(&plan, one_query_plan_json(SUM, 2, json!({}))).unwrap();
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

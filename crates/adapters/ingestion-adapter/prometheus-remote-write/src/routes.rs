@@ -1,5 +1,4 @@
-//! `POST /api/v1/write`, and the replies every Remote Write-like route
-//! shares: a request is decoded with the ingest engine's
+//! `POST /api/v1/write`, and the replies the VictoriaMetrics route shares: a request is decoded with the ingest engine's
 //! [`InterningSampleBuilder`] and handed to the installed ingest engine.
 
 use std::cell::RefCell;
@@ -81,9 +80,9 @@ async fn write(State(state): State<Arc<WriteState>>, body: Bytes) -> Response {
                 },
                 None => None,
             };
-            let violations = match ingest_samples(&state.ingest, samples, "Remote Write") {
+            let violations = match state.ingest.try_ingest(samples) {
                 Ok(violations) => violations,
-                Err(refused) => return refused.into_response(),
+                Err(error) => return refusal(error, "Remote Write").into_response(),
             };
             // The raw store gets the whole body, refused samples too, so
             // forwarded answers read them: it assumes no sign, and the
@@ -111,29 +110,15 @@ pub fn write_reply(violations: Option<SignViolations>) -> Response {
     }
 }
 
-/// Hands decoded samples to `ingest`, but for those breaking their
-/// metric's declared sign ([`ingest_engine::declared_signs`]): `Ok` once it
-/// has the others, with the refused ones, if any; `Err` with the status and
-/// reason refusing them all ([`refusal`]). `protocol` names the request in
-/// the log.
-pub fn ingest_samples(
-    ingest: &InstalledPrecompute,
-    samples: Vec<RawSample>,
-    protocol: &str,
-) -> Result<Option<SignViolations>, (StatusCode, String)> {
-    ingest
-        .try_ingest(samples)
-        .map_err(|error| refusal(error, protocol))
-}
-
-/// The status and reason a request the ingest engine refused gets: 503
-/// while it is busy or shutting down (senders retry), 400 for a malformed
-/// collector view, 500 once it has stopped.
+/// The status and reason of a Remote Write request the ingest engine
+/// refused: 503 while it is busy or shutting down (senders retry), 500
+/// once it has stopped (logged, with `protocol` naming the request).
 pub fn refusal(error: IngestError, protocol: &str) -> (StatusCode, String) {
     match error {
         IngestError::Busy | IngestError::ShuttingDown => {
             (StatusCode::SERVICE_UNAVAILABLE, error.to_string())
         }
+        // Only collector view states give it; Remote Write sends none.
         IngestError::ViewIdentity(_) => (StatusCode::BAD_REQUEST, error.to_string()),
         IngestError::Stopped => {
             tracing::error!("{protocol} refused: the engine has stopped");

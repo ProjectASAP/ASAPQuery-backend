@@ -109,6 +109,9 @@ pub use opentelemetry_proto::tonic as proto;
 /// Request size limits; a request over any limit is rejected whole.
 #[derive(Debug, Clone)]
 pub struct Limits {
+    /// The largest body as sent (compressed, when it is): `/v1/metrics`
+    /// answers 413 past it, OTLP over gRPC `ResourceExhausted`.
+    pub max_compressed_bytes: usize,
     pub max_decompressed_bytes: usize,
     pub max_points: usize,
 }

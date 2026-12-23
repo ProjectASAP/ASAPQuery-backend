@@ -17,7 +17,7 @@ mod routes;
 pub mod series_cache;
 pub mod wire;
 
-pub use routes::{decode_samples, ingest_samples, refusal, router, write_reply};
+pub use routes::{decode_samples, refusal, router, write_reply};
 
 use series_cache::SeriesCache;
 use wire::{Reader, Value};

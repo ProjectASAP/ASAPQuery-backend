@@ -13,7 +13,7 @@ use axum::routing::post;
 use axum::Router;
 use ingest_engine::engine::InstalledPrecompute;
 use ingest_engine::{InterningSampleBuilder, RawSample};
-use prometheus_remote_write::{ingest_samples, write_reply, Limits};
+use prometheus_remote_write::{refusal, write_reply, Limits};
 
 use crate::{Decoder, VictoriaMetricsRemoteWriteError};
 
@@ -58,8 +58,8 @@ async fn import(State(state): State<Arc<ImportState>>, body: Bytes) -> Response 
     if samples.is_empty() {
         return StatusCode::NO_CONTENT.into_response();
     }
-    match ingest_samples(&state.ingest, samples, "VictoriaMetrics Remote Write") {
+    match state.ingest.try_ingest(samples) {
         Ok(violations) => write_reply(violations),
-        Err(refused) => refused.into_response(),
+        Err(error) => refusal(error, "VictoriaMetrics Remote Write").into_response(),
     }
 }

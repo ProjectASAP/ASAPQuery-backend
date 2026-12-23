@@ -2377,7 +2377,6 @@ dependencies = [
  "query_engine",
  "reqwest",
  "self_instrumentation",
- "serde",
  "serde_json",
  "snap",
  "storage_engine",
@@ -2930,6 +2929,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tonic",
+ "tracing",
 ]
 
 [[package]]

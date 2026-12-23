@@ -295,7 +295,7 @@ async fn every_ingest_path_refuses_a_sample_breaking_its_declared_sign() {
     let address = listener.local_addr().unwrap();
     tokio::spawn(otlp::serve_grpc(
         state.engine.ingest().clone(),
-        state.limits.clone(),
+        state.otlp_limits(),
         state.otlp_label_options.clone(),
         listener,
         std::future::pending(),

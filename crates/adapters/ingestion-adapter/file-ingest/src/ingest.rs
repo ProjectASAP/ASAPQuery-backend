@@ -4,22 +4,14 @@
 use std::time::Duration;
 
 use ingest_engine::engine::{IngestError, InstalledPrecompute};
-use ingest_engine::{InterningSampleBuilder, RawSample};
+use ingest_engine::InterningSampleBuilder;
 
 use crate::{read_file, FileIngestError, FileRead, FileSource};
 
-/// The samples of a CSV or JSON-lines file ([`read_file`]), each row's
-/// series interned, handed to `send` in batches.
-pub fn read_file_samples(
-    source: &FileSource,
-    send: impl FnMut(Vec<RawSample>) -> Result<(), String>,
-) -> Result<FileRead, FileIngestError> {
-    read_file(source, &mut InterningSampleBuilder, send)
-}
-
-/// Ingests a CSV or JSON-lines file into `ingest` through the path Remote
-/// Write requests take, one batch of rows at a time, a batch waiting while
-/// the engine is busy where a request would get 503. A row breaking its
+/// Ingests a CSV or JSON-lines file ([`read_file`], each row's series
+/// interned) into `ingest` through the path Remote Write requests take, one
+/// batch of rows at a time, a batch retried while the engine is busy where
+/// a request would get 503. A row breaking its
 /// metric's declared sign is skipped, counted and logged, as Remote Write
 /// refuses such a sample. With `advance_watermark`, then raises the
 /// event-time barrier to the file's newest sample (as
@@ -38,7 +30,7 @@ pub async fn ingest_file(
 ) -> Result<FileRead, FileIngestError> {
     let reader = ingest.clone();
     let read = tokio::task::spawn_blocking(move || {
-        read_file_samples(&source, |batch| {
+        read_file(&source, &mut InterningSampleBuilder, |batch| {
             // `try_ingest` takes the batch and drops it when busy, so each
             // try hands it a copy (`RawSample`: an interned series pointer,
             // a time and a value). Nothing is queued or counted on `Busy`.

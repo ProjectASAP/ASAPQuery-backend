@@ -25,7 +25,6 @@ asap_sketchlib.workspace = true
 planner = { workspace = true, features = ["test-support"] }
 axum.workspace = true
 tokio.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 form_urlencoded = "1"

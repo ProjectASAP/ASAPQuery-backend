@@ -31,7 +31,7 @@ use ingest_engine::SampleBuilder;
 
 mod ingest;
 
-pub use ingest::{ingest_file, read_file_samples};
+pub use ingest::ingest_file;
 
 /// A file to ingest and how its rows become samples.
 #[derive(Debug, Clone, PartialEq)]

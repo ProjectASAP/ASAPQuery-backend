@@ -44,8 +44,9 @@ form_urlencoded = "1"
 
 [dev-dependencies]
 asapdb_server = { path = ".", features = ["test-support"] }
-# Plans and IR the unit tests, `tests/graceful_shutdown.rs` (through the
-# integration tests' helpers) and the micro benchmarks build.
+# Plans and IR the unit tests, `tests/graceful_shutdown.rs` and the micro
+# benchmarks build (`offset_bench` through the integration tests' helpers,
+# which name `asap-planner`'s types).
 asap-planner.workspace = true
 planner = { workspace = true, features = ["test-support"] }
 asap_sketchlib.workspace = true

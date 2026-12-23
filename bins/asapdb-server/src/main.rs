@@ -492,7 +492,7 @@ async fn main() -> anyhow::Result<()> {
         match grpc_listener {
             Some(listener) => otlp::serve_grpc(
                 state.engine.ingest().clone(),
-                state.limits.clone(),
+                state.otlp_limits(),
                 state.otlp_label_options.clone(),
                 listener,
                 stopped(serving_stopped.clone()),

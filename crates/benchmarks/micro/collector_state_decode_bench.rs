@@ -16,7 +16,6 @@ use otlp::proto::common::v1::{any_value, AnyValue, KeyValue};
 use otlp::proto::metrics::v1::{
     metric::Data, Metric, ResourceMetrics, ScopeMetrics, Summary, SummaryDataPoint,
 };
-use prometheus_remote_write::Limits;
 
 /// Counts the heap allocated and its peak.
 struct Counting;
@@ -111,10 +110,10 @@ fn request() -> Vec<u8> {
 /// Decodes `body` until each state has its interned series; the number
 /// of states.
 fn decode(body: &[u8]) -> usize {
-    let limits = Limits {
+    let limits = otlp::Limits {
+        max_compressed_bytes: usize::MAX,
         max_decompressed_bytes: 1 << 30,
-        max_samples: 1 << 24,
-        ..Limits::default()
+        max_points: 1 << 24,
     };
     let decoded =
         otlp::decode_samples(body, None, &otlp::LabelOptions::default(), &limits).unwrap();

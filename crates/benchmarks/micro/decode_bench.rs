@@ -104,6 +104,11 @@ fn per_sample<T>(body: &[u8], samples: usize, decode: impl Fn(&[u8]) -> Vec<T>) 
 
 fn main() {
     let limits = Limits::default();
+    let otlp_limits = otlp::Limits {
+        max_compressed_bytes: limits.max_compressed_bytes,
+        max_decompressed_bytes: limits.max_decompressed_bytes,
+        max_points: limits.max_samples,
+    };
     let options = otlp::LabelOptions::default();
     for (name, series, per_series) in [
         ("one series per sample", 10_000, 1),
@@ -114,7 +119,7 @@ fn main() {
             prometheus_remote_write::decode_samples(b, &limits).unwrap()
         });
         let otlp = per_sample(&otlp_request(series, per_series), samples, |b| {
-            otlp::decode_samples(b, None, &options, &limits)
+            otlp::decode_samples(b, None, &options, &otlp_limits)
                 .unwrap()
                 .samples
         });

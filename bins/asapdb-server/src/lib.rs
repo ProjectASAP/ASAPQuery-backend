@@ -45,7 +45,8 @@ pub struct DataPlane {
     /// The installed plan's queries, in root order.
     pub queries: Vec<String>,
     pub engine: EngineHandle,
-    /// The Remote Write request limits, which the OTLP routes share.
+    /// The Remote Write request limits; the OTLP routes take the same
+    /// sizes ([`Self::otlp_limits`]).
     pub limits: prometheus_remote_write::Limits,
     /// How OTLP resource attributes become labels (`/v1/metrics`, OTLP
     /// over gRPC).
@@ -136,6 +137,16 @@ impl DataPlane {
         self
     }
 
+    /// The OTLP request limits: Remote Write's sizes, a data point
+    /// counted as a sample.
+    pub fn otlp_limits(&self) -> otlp::Limits {
+        otlp::Limits {
+            max_compressed_bytes: self.limits.max_compressed_bytes,
+            max_decompressed_bytes: self.limits.max_decompressed_bytes,
+            max_points: self.limits.max_samples,
+        }
+    }
+
     /// Bounds each forwarded query by `timeout`, from sending the request to
     /// reading the whole response (default [`DEFAULT_FORWARD_TIMEOUT`]).
     pub fn with_forward_timeout(mut self, timeout: Duration) -> Self {
@@ -189,7 +200,7 @@ pub fn router(state: Arc<DataPlane>) -> Router {
             ))
             .merge(otlp::router(
                 ingest.clone(),
-                state.limits.clone(),
+                state.otlp_limits(),
                 state.otlp_label_options.clone(),
             ))
     }
