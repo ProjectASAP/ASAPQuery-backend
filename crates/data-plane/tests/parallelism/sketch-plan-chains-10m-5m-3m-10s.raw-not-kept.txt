@@ -1,0 +1,34 @@
+# sketch-plan-chains-10m-5m-3m-10s.raw-not-kept: corpus workload, raw data not kept
+# plan views: 1 SummaryTumblingWindowChain, 10 SummaryTumblingWindowChain, 11 SummaryMergeWindows
+
+== threads: ingest 1, close-time 1, query 1; build as samples arrive: off; query-time sharing: on ==
+ingest: shards 1, close-time workers 1
+refresh group g0 [5m views: 1]: no data parallelism; built: when the window closes; waits for: -
+refresh group g1 [10s views: 10]: no data parallelism; built: when the window closes; waits for: -
+refresh group g2 [1m views: 11]: no data parallelism; built: when the window closes; waits for: g1
+query: workers 1, data parallelism by time: 1 range steps in flight
+shared query-time nodes: none
+
+== threads: ingest 1, close-time 1, query 1; build as samples arrive: allowed; query-time sharing: on ==
+ingest: shards 1, close-time workers 1
+refresh group g0 [5m views: 1]: no data parallelism; built: as samples arrive; waits for: -
+refresh group g1 [10s views: 10]: no data parallelism; built: as samples arrive; waits for: -
+refresh group g2 [1m views: 11]: no data parallelism; built: when the window closes (not a candidate to build as samples arrive); waits for: g1
+query: workers 1, data parallelism by time: 1 range steps in flight
+shared query-time nodes: none
+
+== threads: ingest 4, close-time 4, query 4; build as samples arrive: off; query-time sharing: on ==
+ingest: shards 4, close-time workers 4
+refresh group g0 [5m views: 1]: data parallelism ×4 by series_id % 4, merge: concatenate at window close; built: when the window closes; waits for: -
+refresh group g1 [10s views: 10]: data parallelism ×4 by series_id % 4, merge: concatenate at window close; built: when the window closes; waits for: -
+refresh group g2 [1m views: 11]: no data parallelism; built: when the window closes; waits for: g1
+query: workers 4, data parallelism by time: 4 range steps in flight
+shared query-time nodes: none
+
+== threads: ingest 4, close-time 4, query 4; build as samples arrive: allowed; query-time sharing: on ==
+ingest: shards 4, close-time workers 4
+refresh group g0 [5m views: 1]: data parallelism ×4 by series_id % 4, merge: concatenate at window close; built: as samples arrive; waits for: -
+refresh group g1 [10s views: 10]: data parallelism ×4 by series_id % 4, merge: concatenate at window close; built: as samples arrive; waits for: -
+refresh group g2 [1m views: 11]: no data parallelism; built: when the window closes (not a candidate to build as samples arrive); waits for: g1
+query: workers 4, data parallelism by time: 4 range steps in flight
+shared query-time nodes: none
