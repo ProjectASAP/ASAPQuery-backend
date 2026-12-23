@@ -642,8 +642,12 @@ gauges count bytes recorded at append, which the budget also uses.
   of a window still open at a stop are gone; after a restart a declared
   stream start no longer makes a group's first window complete, and that
   window is skipped (left missing, answered 422, never from part of its
-  samples). A new stream starts on an empty directory; on a reused one its
-  first window is left missing. The stream start is part of the hash in
+  samples). A new stream starts on an empty directory; on a reused one
+  (such as a campaign script's reused output directory) its first window is
+  left missing. Never wipe the directory to restart the same stream: the
+  restart would then take the window open at the stop as complete. A
+  `--view-dir` at the root of a fresh filesystem (which holds `lost+found`)
+  is always a restart, so use a subdirectory. The stream start is part of the hash in
   the segment headers, so segments of another plan or stream start are
   renamed `*.stale` and never read; nothing deletes them, so a directory
   reused for many streams grows until they are removed by hand. Without
