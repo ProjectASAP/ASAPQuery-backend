@@ -176,8 +176,9 @@ Grafana queries each engine through `demo/live/proxy.py`, a pass-through that lo
 every request (start/end/step, status, the data plane's refusal reason) to
 `demo/live/logs/requests-*.jsonl` and exports `live_proxy_*` metrics. Data sources
 `ASAP`, `VictoriaMetrics`, `Prometheus (exact)` are provisioned
-(`../demo/monitoring/grafana-datasources-live.yml`, dropped into the monitoring stack by `demo/run_live_demo.sh`); the dashboard
-`asap-vs-vm-live` (`../demo/monitoring/make_live_dashboard.py`) has one row
+(`../demo/monitoring/grafana-datasources-live.yml`, which `../demo/run_live_demo.sh` drops into
+the monitoring stack); the dashboard `asap-vs-vm-live`
+(`../demo/monitoring/make_live_dashboard.py`) has one row
 per query with the three panels side by side, all `query_range` over the last
 hour at a 15 s step (min interval 15 s, max data points 11000), shifted 6 s
 back (the query delay). Grafana aligns start and end down to a multiple of the step (UTC

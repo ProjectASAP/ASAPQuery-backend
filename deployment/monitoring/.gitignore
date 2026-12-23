@@ -6,3 +6,4 @@
 /prometheus/scrape.d/
 /process-exporter/demo.yml
 /grafana/provisioning/datasources/live.yml
+/.env

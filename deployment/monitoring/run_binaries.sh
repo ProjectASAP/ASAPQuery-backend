@@ -11,6 +11,9 @@
 set -euo pipefail
 BIN_DIR=${BIN_DIR:?set BIN_DIR}
 MON=$(cd "$(dirname "$0")" && pwd)   # this repository's deployment/monitoring
+# Settings a run drops in (the live demo's PROCESS_EXPORTER_CONFIG), as
+# compose reads them.
+if [ -f "$MON/.env" ]; then set -a; . "$MON/.env"; set +a; fi
 MON_DATA=${MON_DATA:-$MON/data}
 GRAFANA_PORT=${GRAFANA_PORT:-13000}
 PIDS=$MON_DATA/pids
