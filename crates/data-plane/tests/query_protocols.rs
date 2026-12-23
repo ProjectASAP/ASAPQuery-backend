@@ -441,6 +441,14 @@ async fn forward_mode_keeps_protocol_routes_and_proxies_the_rest() {
         (status, execution.as_deref(), body),
         (StatusCode::OK, Some("forwarded"), b"1\n".to_vec())
     );
+    // ClickHouse's route reached the ClickHouse server (`POST /`, the query
+    // in the body), not the raw store's proxy.
+    {
+        let received = received.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert!(received[0].0.starts_with("/?"), "{}", received[0].0);
+        assert_eq!(received[0].2, "SELECT 1");
+    }
     // The mock has no such route: its 404, proxied.
     let labels = Request::get("/api/v1/labels").body(Body::empty()).unwrap();
     let (status, _, execution, _) = send(&app, labels).await;
