@@ -4,27 +4,30 @@
 //!
 //! For every workload in `docs/examples/` and `tests/workloads/`, and for
 //! the synthetic cases in [`synthetic_cases`], the plan is installed with
-//! 1 and 4 threads per pool, with building as samples arrive allowed or
-//! not, and what the engine decided is written in the text form the
-//! parallelism viewer will print (`tests/parallelism/<case>.txt`):
+//! the thread counts and switches of [`configs`], and what the engine
+//! decided is written in the text form the parallelism viewer will print
+//! (`tests/parallelism/<case>.txt`):
 //!
 //! - per refresh group as the engine runs it (after splitting off
 //!   order-sensitive views and collector views): its window and views; its
 //!   data parallelism (copies by `series_id % N`, concatenated at window
 //!   close) or none; when it is built (as samples arrive, when the window
-//!   closes, or by the collector); and the groups it waits for (node
-//!   parallelism: the groups whose views it reads);
-//! - for the queries: the worker count, the range steps in flight
-//!   (data parallelism by time), and the query-time `OneEvaluation` nodes
-//!   cut into runs of their own because several queries read them.
+//!   closes, or by the collector) and, when it could not be built as
+//!   samples arrive, why; whether its windows run one at a time; and the
+//!   groups it waits for (node parallelism: the groups whose views it
+//!   reads);
+//! - for the queries: the worker count and range steps in flight (data
+//!   parallelism by time), both the input thread count today, and the
+//!   query-time `OneEvaluation` nodes cut into runs of their own because
+//!   several queries read them.
 //!
-//! Everything is read from what the engine exposes: its measurements (the
-//! refresh groups it runs and how many parts a window is split into) and
-//! its install log (which groups the probe lets build as samples arrive,
-//! and the shared query-time nodes). The groups a group waits for are the
-//! groups holding the views its views read, from the plan. Whether a group
-//! runs one window at a time is not exposed, and no plan the Planner makes
-//! has an operator that carries state across windows, so it is not pinned.
+//! Everything but the query worker count is read from what the engine
+//! exposes: its measurements (the refresh groups it runs, the close-time
+//! workers and shards, and how many parts a window is split into) and its
+//! install log (each group's split, serial and read groups; which groups
+//! the probe lets build as samples arrive; the shared query-time nodes).
+//! The snapshots also pin the Planner's output (node ids, groups): a
+//! Planner bump that changes the plans rewrites them.
 //!
 //! `UPDATE_PARALLELISM_SNAPSHOTS=1` rewrites the files instead of comparing.
 
@@ -33,6 +36,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -79,7 +83,9 @@ impl Case {
 /// The threads of each pool and the switches one installation is pinned with.
 #[derive(Clone, Copy)]
 struct Config {
-    threads: usize,
+    ingest_threads: usize,
+    close_time_threads: usize,
+    query_threads: usize,
     build_as_samples_arrive: bool,
     share_query_time_results: bool,
 }
@@ -87,7 +93,10 @@ struct Config {
 impl Config {
     fn header(&self) -> String {
         format!(
-            "== threads: ingest {t}, close-time {t}, query {t}; build as samples arrive: {}; query-time sharing: {} ==",
+            "== threads: ingest {}, close-time {}, query {}; build as samples arrive: {}; query-time sharing: {} ==",
+            self.ingest_threads,
+            self.close_time_threads,
+            self.query_threads,
             if self.build_as_samples_arrive {
                 "allowed"
             } else {
@@ -98,27 +107,33 @@ impl Config {
             } else {
                 "off"
             },
-            t = self.threads,
         )
     }
 }
 
+/// 1 and 4 threads per pool, building as samples arrive off and allowed;
+/// unequal pools (each count read back from its own pool); and with
+/// `sharing_off_too`, query-time sharing off.
 fn configs(case: &Case) -> Vec<Config> {
+    let config =
+        |(ingest_threads, close_time_threads, query_threads), build_as_samples_arrive| Config {
+            ingest_threads,
+            close_time_threads,
+            query_threads,
+            build_as_samples_arrive,
+            share_query_time_results: true,
+        };
     let mut configs = Vec::new();
-    for threads in [1, 4] {
+    for threads in [(1, 1, 1), (4, 4, 4)] {
         for build_as_samples_arrive in [false, true] {
-            configs.push(Config {
-                threads,
-                build_as_samples_arrive,
-                share_query_time_results: true,
-            });
+            configs.push(config(threads, build_as_samples_arrive));
         }
     }
+    configs.push(config((2, 3, 4), true));
     if case.sharing_off_too {
         configs.push(Config {
-            threads: 4,
-            build_as_samples_arrive: false,
             share_query_time_results: false,
+            ..config((4, 4, 4), false)
         });
     }
     configs
@@ -201,9 +216,9 @@ fn operator(plan: &InstallablePlan, id: usize) -> String {
 /// Installs `plan` as `config` says and writes what the engine decided.
 fn installed(plan: &InstallablePlan, collector_views: &BTreeSet<usize>, config: Config) -> String {
     let options = EngineOptions {
-        ingest_threads: config.threads,
-        precompute_threads: config.threads,
-        query_threads: config.threads,
+        ingest_threads: config.ingest_threads,
+        precompute_threads: config.close_time_threads,
+        query_threads: config.query_threads,
         precompute_mode: if config.build_as_samples_arrive {
             PrecomputeMode::Push
         } else {
@@ -244,13 +259,15 @@ fn installed(plan: &InstallablePlan, collector_views: &BTreeSet<usize>, config: 
             (label(labels, "window_ms").parse().unwrap(), views)
         })
         .collect();
-    let group_of: BTreeMap<usize, usize> = groups
-        .iter()
-        .enumerate()
-        .flat_map(|(group, (_, views))| views.iter().map(move |&v| (v, group)))
-        .collect();
+    // The engine's own view of each group, in the same order: whether a
+    // window's run may be split by series, whether its windows run one at
+    // a time, and the groups whose views it reads (and waits for).
+    let group_events = log.events("refresh group");
+    assert_eq!(group_events.len(), groups.len());
     // The groups the probe ran on, and whether it let each build as
-    // samples arrive.
+    // samples arrive. A candidate whose probe could not even start a run
+    // (`push::probe` returning early) logs nothing and reads as not a
+    // candidate below.
     let probed: BTreeMap<usize, bool> = log
         .events("push probe")
         .iter()
@@ -261,36 +278,52 @@ fn installed(plan: &InstallablePlan, collector_views: &BTreeSet<usize>, config: 
             )
         })
         .collect();
-    let view_inputs: BTreeMap<usize, Vec<usize>> = plan
-        .materialized_views()
-        .unwrap()
-        .into_iter()
-        .map(|v| (v.node_id, v.inputs.materialized_views.clone()))
-        .collect();
-
+    let close_time_workers = metrics.precompute_threads.load(Ordering::Relaxed);
+    // Only built as samples arrive does the engine measure per shard.
+    let shards = match &metrics.push {
+        Some(push) => push.open_instances.len().to_string(),
+        None => format!("{} (input)", config.ingest_threads),
+    };
     writeln!(
         out,
-        "ingest: shards {t}, close-time workers {t}",
-        t = config.threads
+        "ingest: shards {shards}, close-time workers {close_time_workers}"
     )
     .unwrap();
-    for (group, (width_ms, views)) in groups.iter().enumerate() {
-        let from_collector = views.iter().all(|v| collector_views.contains(v));
+    for (group, ((width_ms, views), event)) in groups.iter().zip(&group_events).enumerate() {
+        let split_by_series = event["split_by_series"] == "true";
+        let serial = event["serial"] == "true";
+        let reads: Vec<String> = event["reads"]
+            .trim_matches(|c| c == '[' || c == ']')
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("g{}", s.trim()))
+            .collect();
+        let from_collector = !views.is_empty() && views.iter().all(|v| collector_views.contains(v));
+        // The parts a closed window's run is split into: the engine stores
+        // them per group when the close-time pool starts.
         let parts = metrics.precompute_windows[group]
             .parts
-            .load(std::sync::atomic::Ordering::Relaxed) as usize;
+            .load(Ordering::Relaxed) as usize;
+        let not_a_candidate = match () {
+            _ if !reads.is_empty() => "not a candidate to build as samples arrive: reads other views",
+            _ if !split_by_series => "not a candidate to build as samples arrive: a node combines series",
+            _ if serial => "not a candidate to build as samples arrive: one window at a time",
+            _ => "not a candidate to build as samples arrive: order-sensitive, computed again on late data",
+        };
         let (copies, built) = match probed.get(&group) {
-            _ if from_collector => (1, "by the collector"),
-            Some(true) => (config.threads, "as samples arrive"),
+            _ if from_collector => (1, "by the collector".to_string()),
+            Some(true) => (
+                metrics.push.as_ref().unwrap().open_instances.len(),
+                "as samples arrive".to_string(),
+            ),
             Some(false) => (
                 parts,
-                "when the window closes (the probe refused building as samples arrive)",
+                "when the window closes (the probe refused building as samples arrive)".to_string(),
             ),
-            None if config.build_as_samples_arrive => (
-                parts,
-                "when the window closes (not a candidate to build as samples arrive)",
-            ),
-            None => (parts, "when the window closes"),
+            None if config.build_as_samples_arrive => {
+                (parts, format!("when the window closes ({not_a_candidate})"))
+            }
+            None => (parts, "when the window closes".to_string()),
         };
         let parallelism = if copies > 1 {
             format!(
@@ -299,36 +332,26 @@ fn installed(plan: &InstallablePlan, collector_views: &BTreeSet<usize>, config: 
         } else {
             "no data parallelism".into()
         };
-        let waits_for: BTreeSet<usize> = if from_collector {
-            BTreeSet::new()
-        } else {
-            views
-                .iter()
-                .flat_map(|v| view_inputs.get(v).into_iter().flatten())
-                .filter_map(|read| group_of.get(read).copied())
-                .filter(|&read| read != group)
-                .collect()
-        };
-        let waits_for = if waits_for.is_empty() {
+        let waits_for = if reads.is_empty() {
             "-".to_string()
         } else {
-            let groups: Vec<String> = waits_for.iter().map(|g| format!("g{g}")).collect();
-            groups.join(",")
+            reads.join(",")
         };
         let views: Vec<String> = views.iter().map(ToString::to_string).collect();
         writeln!(
             out,
-            "refresh group g{group} [{} views: {}]: {parallelism}; built: {built}; waits for: {waits_for}",
+            "refresh group g{group} [{} views: {}]: {parallelism}; built: {built}; one window at a time: {}; waits for: {waits_for}",
             duration(*width_ms),
             views.join(","),
+            if serial { "yes" } else { "no" },
         )
         .unwrap();
     }
 
     writeln!(
         out,
-        "query: workers {t}, data parallelism by time: {t} range steps in flight",
-        t = config.threads
+        "query: workers {t} (input), data parallelism by time: {t} range steps in flight (input)",
+        t = config.query_threads
     )
     .unwrap();
     let shared: Vec<usize> = log
@@ -498,14 +521,6 @@ fn synthetic_cases() -> Vec<Case> {
     }
     cases.push(collector);
 
-    let mut shared = Case::planned(
-        "synthetic-shared-one-evaluation",
-        "two queries read one query-time OneEvaluation node (raw data kept)",
-        &common::workload("example1"),
-        &common::inputs(true),
-    );
-    shared.sharing_off_too = true;
-    cases.push(shared);
     cases
 }
 
@@ -516,7 +531,7 @@ fn corpus_cases() -> Vec<Case> {
     let mut cases = Vec::new();
     for (name, workload) in common::workloads("") {
         for (suffix, raw_data_retained) in [("raw-kept", true), ("raw-not-kept", false)] {
-            cases.push(Case::planned(
+            let mut case = Case::planned(
                 &format!("{name}.{suffix}"),
                 &format!(
                     "corpus workload, raw data {}",
@@ -528,7 +543,10 @@ fn corpus_cases() -> Vec<Case> {
                 ),
                 &workload,
                 &common::inputs(raw_data_retained),
-            ));
+            );
+            // Its two queries share a query-time `OneEvaluation` node.
+            case.sharing_off_too = name == "planner-layering-example1" && raw_data_retained;
+            cases.push(case);
         }
     }
     cases
@@ -566,15 +584,16 @@ fn check(cases: Vec<Case>) {
     );
 }
 
-/// Every corpus workload's plan is parallelized as its snapshot records.
+/// Every corpus workload's plan is parallelized as its snapshot records
+/// (example 1 with raw data kept also with query-time sharing off).
 #[test]
 fn corpus_parallelism_matches_snapshots() {
     check(corpus_cases());
 }
 
 /// Each synthetic case (one decision each: data parallelism by series,
-/// waits, the order-sensitive and collector splits, series combined, shared
-/// query-time nodes) is parallelized as its snapshot records.
+/// waits and one window at a time, the order-sensitive and collector
+/// splits, series combined) is parallelized as its snapshot records.
 #[test]
 fn synthetic_parallelism_matches_snapshots() {
     check(synthetic_cases());
