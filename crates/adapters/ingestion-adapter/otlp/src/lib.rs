@@ -83,6 +83,9 @@
 //! compare (or a hash); only a new one is translated and interned.
 
 pub mod grpc;
+mod routes;
+
+pub use routes::{decode_samples, router, serve_grpc};
 
 use std::borrow::Cow;
 use std::collections::HashMap;
