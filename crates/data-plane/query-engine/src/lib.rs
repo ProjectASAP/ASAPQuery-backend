@@ -45,15 +45,18 @@ use crate::reader_intervals::ReaderIntervals;
 use crate::result_cache::ResultCache;
 
 mod answer;
+mod dispatcher;
 mod engine;
 mod fallback;
 mod reader_intervals;
 mod request;
 mod result;
 pub mod result_cache;
+mod sql_window;
 pub mod workers;
 
 pub use answer::{AnswerSource, EngineQueryResult, QueryEngineError};
+pub use dispatcher::{Fallback, NotAnswered, QueryEngine};
 pub use engine::{ExecutorQueryEngine, QueryOptions};
 pub use fallback::{FallbackClient, FallbackError, FallbackResponse};
 pub use request::{QueryEval, QueryRequest};

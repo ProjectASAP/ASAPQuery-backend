@@ -39,8 +39,10 @@ pub struct QueryOptions {
     /// How much longer than the plan's retention views are kept, which
     /// bounds how far back the result cache keeps answers.
     pub view_retention_margin_ms: u64,
-    /// Refuse a plan with a query the engine cannot run (`--no-forward`).
-    pub refuse_unexecutable: bool,
+    /// Every answer must come from the plan (`--no-forward`): a plan with a
+    /// query the engine cannot run is refused at install, and a query the
+    /// plan does not answer is refused, not forwarded.
+    pub no_forward: bool,
 }
 
 /// The query engine: answers the installed plan's queries on the `query-N`
@@ -99,7 +101,7 @@ impl ExecutorQueryEngine {
             "query-time OneEvaluation nodes shared across queries"
         );
         let unexecutable = compiled.unexecutable();
-        if options.refuse_unexecutable && !unexecutable.is_empty() {
+        if options.no_forward && !unexecutable.is_empty() {
             let reasons: Vec<String> = unexecutable
                 .iter()
                 .map(|(query, reason)| format!("{query:?}: {reason}"))
@@ -252,7 +254,7 @@ mod tests {
             result_cache: true,
             result_cache_max_bytes: 1 << 20,
             view_retention_margin_ms: 60_000,
-            refuse_unexecutable: false,
+            no_forward: false,
         };
         let engine =
             ExecutorQueryEngine::new(options, Arc::new(PublishedStore::new(Arc::default())));

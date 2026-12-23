@@ -246,7 +246,7 @@ trait FallbackClient {
 
 type LabelSet = BTreeMap<String, String>;
 const MAX_RANGE_STEPS: i64;
-pub use asap_types::workload::{QueryLanguage, SqlDialect};   // with QueryRequest
+pub use asap_executor::planner::workload::{QueryLanguage, SqlDialect};   // asap-types' names, with QueryRequest
 pub use storage_engine::MAX_TIME_MS;                          // the time bound a request stays within
 
 // crates/data-plane/ingest-engine: the ingest boundary (ingestion adapters → engine)
