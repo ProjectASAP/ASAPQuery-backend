@@ -15,9 +15,8 @@ ingest: shards 4, close-time workers 4
     13 Scan requests_total  [x4 by series] [reads all x4]
       14 SummaryTumblingWindowChain  [x4 by series] <MERGE concatenate
 
-query: workers 16, data parallelism by time: 16 range steps in flight
+query: workers 16, data parallelism by time: up to 16 range steps in flight (range queries only)
   mix: node parallelism between 2 tasks, data parallelism inside 2
-  range queries only: up to 16 steps in flight
   Q0 output 5: not shared; waits for: -
     why: the run of q1
     2 TimeRange  [by time x16]

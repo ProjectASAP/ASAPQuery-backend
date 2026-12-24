@@ -723,7 +723,6 @@ fn lane_kind_line(kind: LaneParallelism, tasks: &[TaskView]) -> String {
 impl ParallelismView {
     /// The view as text: per lane its pools and kind, per task its line and
     /// nodes (leaves first), then the edges crossing tasks and the legend.
-    /// The `ingest:` and `query:` lines are the parallelism snapshots' lines.
     pub fn to_text(&self) -> String {
         let operator: HashMap<PhysicalASAPNodeId, &NodeView> =
             self.nodes.iter().map(|node| (node.id, node)).collect();
@@ -770,19 +769,11 @@ impl ParallelismView {
         let query = &self.query;
         writeln!(
             w,
-            "\nquery: workers {}, data parallelism by time: {} range steps in flight",
+            "\nquery: workers {}, data parallelism by time: up to {} range steps in flight (range queries only)",
             query.workers, query.range_steps_in_flight
         )
         .unwrap();
         writeln!(w, "  {}", lane_kind_line(query.kind, &query.tasks)).unwrap();
-        if query.range_steps_in_flight > 1 {
-            writeln!(
-                w,
-                "  range queries only: up to {} steps in flight",
-                query.range_steps_in_flight
-            )
-            .unwrap();
-        }
         for task in &query.tasks {
             writeln!(
                 w,

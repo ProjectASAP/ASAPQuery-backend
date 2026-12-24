@@ -576,6 +576,33 @@ mod tests {
     use super::*;
     use crate::{plan_workload, DeploymentInputs};
 
+    /// The server's default pools on 1, 2, 4, 16 and 64 cores: (shards,
+    /// close-time workers, query workers). The only source of the
+    /// server's defaults, so pinned here.
+    #[test]
+    fn defaults_for_cores_are_the_servers_pool_sizes() {
+        for (cores, pools) in [
+            (1, (1, 1, 1)),
+            (2, (1, 1, 2)),
+            (4, (1, 1, 4)),
+            (16, (4, 4, 16)),
+            (64, (16, 4, 64)),
+        ] {
+            let inputs = ParallelismInputs::defaults_for_cores(cores);
+            assert_eq!(
+                (
+                    inputs.ingest_shards,
+                    inputs.close_time_workers,
+                    inputs.query_workers
+                ),
+                pools,
+                "{cores} cores"
+            );
+            assert!(inputs.build_as_samples_arrive && inputs.share_one_evaluation_results);
+            assert!(inputs.collector_views.is_empty());
+        }
+    }
+
     /// The plan of PromQL `queries`, each evaluated every 10 s, over
     /// `metrics` (`*_total` counters, the others gauges) of 16 series
     /// sampled every second, for a deployment that keeps no raw data.

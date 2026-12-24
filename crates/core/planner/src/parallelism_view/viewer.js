@@ -215,7 +215,7 @@ function render(view, legend) {
   const laneMeta = {
     ingest: lane => [el('b', {}, 'ingest'), el('code', {}, `shards ${lane.shards}, close-time workers ${lane.close_time_workers}`)],
     query: lane => [el('b', {}, 'query'), el('code', {}, `workers ${lane.workers}`),
-      lane.range_steps_in_flight > 1 ? el('div', {}, `range queries only: up to ${lane.range_steps_in_flight} steps in flight`) : null],
+      el('div', {}, `data parallelism by time: up to ${lane.range_steps_in_flight} range steps in flight (range queries only)`)],
   };
   for (const name of ['ingest', 'query']) {
     const lane = view[name];
