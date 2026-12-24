@@ -408,25 +408,26 @@ impl Ingestion {
                     reads_tasks.into_iter().collect::<Vec<_>>()
                 )));
             }
-            // Its nodes are the views and every node below them down to the
-            // views it reads: each input of a node is one of its nodes or a
-            // view it reads.
+            // Its nodes are exactly the walk down from its views, stopping
+            // at scans and at the views it reads.
+            let stop: HashSet<PhysicalASAPNodeId> = read.iter().copied().collect();
+            let below = index.below(&ids, &stop);
             let nodes: BTreeSet<PhysicalASAPNodeId> = task.nodes.iter().copied().collect();
-            if let Some(&view) = ids.iter().find(|view| !nodes.contains(view)) {
+            if nodes != below {
+                let extra: Vec<_> = nodes.difference(&below).collect();
+                let missing: Vec<_> = below.difference(&nodes).collect();
                 return Err(refused(format!(
-                    "does not list its view {view} among its nodes"
+                    "lists nodes {extra:?} not below its views and leaves out nodes {missing:?} below them"
                 )));
             }
-            if !from_collector {
-                if let Some(missing) = nodes
-                    .iter()
-                    .flat_map(|&node| index.inputs_of(node))
-                    .find(|input| !nodes.contains(input) && !read.contains(input))
-                {
-                    return Err(refused(format!(
-                        "reads node {missing}, which is neither in it nor another task's view"
-                    )));
-                }
+            let carries_state = nodes
+                .iter()
+                .any(|id| common::carries_state_across_windows(&index.nodes[id].payload));
+            if carries_state && !task.one_window_at_a_time {
+                return Err(refused(
+                    "has a node that carries state across windows, but runs its windows in parallel"
+                        .into(),
+                ));
             }
             if from_collector
                 && !matches!(group.refresh, IngestionRefresh::Periodic(window) if window.phase_ms == 0)
@@ -466,7 +467,7 @@ impl Ingestion {
                 (BTreeSet::new(), BTreeSet::new())
             } else {
                 (
-                    storage_engine::store::scanned_metrics(nodes.iter().map(|id| index.nodes[id])),
+                    storage_engine::scanned_metrics(nodes.iter().map(|id| index.nodes[id])),
                     index.metrics_below(&ids, &collector.views),
                 )
             };
@@ -2072,11 +2073,6 @@ impl<'a> DagIndex<'a> {
             nodes: dag.nodes.iter().map(|n| (n.id, n)).collect(),
             inputs,
         }
-    }
-
-    /// The nodes `id` reads.
-    fn inputs_of(&self, id: PhysicalASAPNodeId) -> impl Iterator<Item = PhysicalASAPNodeId> + '_ {
-        self.inputs.get(&id).into_iter().flatten().copied()
     }
 
     /// The nodes reachable down from `from`, not passing a node of

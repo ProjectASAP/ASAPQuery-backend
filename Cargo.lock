@@ -2328,7 +2328,6 @@ dependencies = [
  "asap-executor",
  "asap_sketchlib",
  "bytes",
- "clap",
  "common",
  "futures",
  "planner",

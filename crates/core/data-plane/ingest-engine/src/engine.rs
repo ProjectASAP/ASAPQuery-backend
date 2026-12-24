@@ -3764,7 +3764,22 @@ mod tests {
                     let views = tasks[0].views.clone();
                     tasks[0].nodes.retain(|node| views.contains(node));
                 }),
-                "neither in it nor another task's view",
+                "leaves out nodes",
+            ),
+            (
+                "a task's nodes holding a node not below its views",
+                chain(),
+                Box::new(|tasks| {
+                    let other = tasks[1].views[0];
+                    tasks[0].nodes.push(other);
+                }),
+                "not below its views",
+            ),
+            (
+                "a chain level (SummaryMergeWindows, carries state) running windows in parallel",
+                chain(),
+                Box::new(|tasks| tasks[1].one_window_at_a_time = false),
+                "carries state across windows",
             ),
             (
                 "the collector building views the collector does not",

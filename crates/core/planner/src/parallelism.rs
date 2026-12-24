@@ -8,8 +8,9 @@
 //! server's flags, and no rule reads a cost. Where ASAPPlanner's operator
 //! mergeability ([`mergeability`]) gives the same answer as those rules, the
 //! rule asks it; the other operators keep the rule they had (listed at
-//! [`common::computes_each_series_alone`], [`carries_state_across_windows`]
-//! and [`holds_order_sensitive_state`]).
+//! [`common::computes_each_series_alone`],
+//! [`common::carries_state_across_windows`] and
+//! [`holds_order_sensitive_state`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -24,8 +25,8 @@ use asap_types::plan::materialized_view::{
 use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_types::plan::time_window::{windows_computed_from, TimeWindow};
 use common::{
-    computes_each_series_alone, BuildTiming, DataParallelism, IngestParallelism, IngestTask,
-    ParallelismPlan,
+    carries_state_across_windows, computes_each_series_alone, BuildTiming, DataParallelism,
+    IngestParallelism, IngestTask, ParallelismPlan,
 };
 
 /// What the parallelism plan is decided for: the deployment's threads and
@@ -215,29 +216,6 @@ fn scans_exactly_its_window(index: &DagIndex, group: &IngestionRefreshGroup) -> 
             windows_computed_from(index.dag, view)
                 .is_some_and(|windows| windows.iter().all(|w| *w == window))
         })
-}
-
-/// Whether `operator` may carry state from one window's run to the next.
-/// Conservative: only operators known to compute from the run's own
-/// inputs are not; any operator added later is, until classified.
-/// Mergeability does not answer this (a split into whole windows is not
-/// its by-time partition). `SummaryMergeWindows` is among the operators not
-/// classified, so a window chain's wider levels run one window at a time.
-fn carries_state_across_windows(operator: &Operator<PhysicalASAPNodeId>) -> bool {
-    match operator {
-        Operator::NonASAP(_) => false,
-        Operator::ASAP(
-            ASAPOp::SummaryAgg { .. }
-            | ASAPOp::SummaryEstimate { .. }
-            | ASAPOp::FinalizeExactAccumulator { .. }
-            | ASAPOp::EvaluatePopulation { .. }
-            | ASAPOp::SummaryMerge { .. }
-            | ASAPOp::SummaryTumblingWindowChain { .. },
-        ) => false,
-        // `MaintainPopulation` maintains membership over time; the others
-        // are reserved and not implemented.
-        _ => true,
-    }
 }
 
 /// Whether a view computed by `operator`, of output `schema`, holds a state

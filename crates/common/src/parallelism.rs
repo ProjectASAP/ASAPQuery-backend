@@ -122,6 +122,32 @@ pub fn computes_each_series_alone<C>(operator: &Operator<C>, schema: &Schema) ->
     listed && mergeability(operator, schema, PartitionKey::BySeries) == Mergeability::Concatenate
 }
 
+/// Whether `operator` may carry state from one window's run to the next,
+/// so the task holding it runs its windows one at a time, in order. The
+/// one rule the planner sets `one_window_at_a_time` by and the ingest
+/// engine checks it against. Conservative: only operators known to compute
+/// from the run's own inputs are not; any operator added later is, until
+/// classified. Mergeability does not answer this (a split into whole
+/// windows is not its by-time partition). `SummaryMergeWindows` is among the
+/// operators not classified, so a window chain's wider levels run one
+/// window at a time (#1016).
+pub fn carries_state_across_windows<C>(operator: &Operator<C>) -> bool {
+    match operator {
+        Operator::NonASAP(_) => false,
+        Operator::ASAP(
+            ASAPOp::SummaryAgg { .. }
+            | ASAPOp::SummaryEstimate { .. }
+            | ASAPOp::FinalizeExactAccumulator { .. }
+            | ASAPOp::EvaluatePopulation { .. }
+            | ASAPOp::SummaryMerge { .. }
+            | ASAPOp::SummaryTumblingWindowChain { .. },
+        ) => false,
+        // `MaintainPopulation` maintains membership over time; the others
+        // are reserved and not implemented.
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use asap_types::ir::scalar::CompareOpKind;
