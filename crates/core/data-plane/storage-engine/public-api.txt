@@ -104,7 +104,6 @@ impl storage_engine::Snapshot
 pub fn storage_engine::Snapshot::for_partition(storage_engine::RawShards, alloc::rcs::arc::Arc<storage_engine::ViewStore>, core::option::Option<storage_engine::SeriesPartition>) -> Self
 pub fn storage_engine::Snapshot::for_run(&self, core::option::Option<alloc::rcs::arc::Arc<storage_engine::RawReads>>, std::collections::hash::map::HashMap<asap_types::plan::physical_asap_dag::PhysicalASAPNodeId, alloc::rcs::arc::Arc<alloc::vec::Vec<asap_executor::values::batch::Batch>>>) -> Self
 pub fn storage_engine::Snapshot::missing_rows(&self) -> core::option::Option<alloc::string::String>
-pub fn storage_engine::Snapshot::new(storage_engine::RawShards, alloc::rcs::arc::Arc<storage_engine::ViewStore>) -> Self
 pub fn storage_engine::Snapshot::views(&self) -> &alloc::rcs::arc::Arc<storage_engine::ViewStore>
 pub fn storage_engine::Snapshot::watermark_ms(&self) -> core::option::Option<i64>
 impl asap_executor::sources::data_store::DataStore for storage_engine::Snapshot
@@ -117,15 +116,11 @@ pub struct storage_engine::StorageConfig
 pub storage_engine::StorageConfig::persisted_views: core::option::Option<storage_engine::PersistedViews>
 pub struct storage_engine::ViewPersistence
 impl storage_engine::ViewPersistence
-pub fn storage_engine::ViewPersistence::file_bytes(&self) -> u64
-pub fn storage_engine::ViewPersistence::files_set_aside(&self) -> u64
 pub fn storage_engine::ViewPersistence::restarted(&self) -> bool
 pub fn storage_engine::ViewPersistence::start(self, alloc::rcs::arc::Arc<storage_engine::PersistBacklog>, alloc::rcs::arc::Arc<self_instrumentation::Metrics>, alloc::rcs::arc::Arc<core::sync::atomic::AtomicBool>) -> core::io::error::Result<storage_engine::PersistPool>
-pub fn storage_engine::ViewPersistence::windows_loaded(&self) -> u64
 pub struct storage_engine::ViewStore
 impl storage_engine::ViewStore
 pub fn storage_engine::ViewStore::append(&mut self, &asap_types::plan::materialized_view::MaterializedView, (i64, i64), alloc::vec::Vec<asap_executor::values::batch::Batch>) -> core::result::Result<(), asap_executor::error::Error>
-pub fn storage_engine::ViewStore::append_stored(&mut self, &asap_types::plan::materialized_view::MaterializedView, (i64, i64), storage_engine::WindowLocation, asap_executor::values::SchemaRef) -> core::result::Result<(), asap_executor::error::Error>
 pub fn storage_engine::ViewStore::changed_since(&self, u64, i64) -> bool
 pub fn storage_engine::ViewStore::hold_for_readers(&mut self, asap_types::plan::physical_asap_dag::PhysicalASAPNodeId, &[usize])
 pub fn storage_engine::ViewStore::mark_incomplete(&mut self, asap_types::plan::physical_asap_dag::PhysicalASAPNodeId, i64)
@@ -135,11 +130,9 @@ pub fn storage_engine::ViewStore::replace_window(&mut self, &asap_types::plan::m
 pub fn storage_engine::ViewStore::revision(&self) -> u64
 pub fn storage_engine::ViewStore::slot(&self, asap_types::plan::physical_asap_dag::PhysicalASAPNodeId, i64) -> core::option::Option<alloc::rcs::arc::Arc<storage_engine::WindowSlot>>
 pub fn storage_engine::ViewStore::stored_through(&self, asap_types::plan::physical_asap_dag::PhysicalASAPNodeId) -> core::option::Option<i64>
-pub fn storage_engine::ViewStore::tiered(alloc::rcs::arc::Arc<storage_engine::ViewTier>) -> Self
 pub fn storage_engine::ViewStore::unmark_incomplete(&mut self, asap_types::plan::physical_asap_dag::PhysicalASAPNodeId, i64)
 pub fn storage_engine::ViewStore::window_cache(&self) -> core::option::Option<&storage_engine::WindowCache>
 pub fn storage_engine::ViewStore::window_revision(&self, asap_types::plan::physical_asap_dag::PhysicalASAPNodeId, i64) -> core::option::Option<u64>
-pub fn storage_engine::ViewStore::with_stream_start(self, core::option::Option<i64>) -> Self
 impl storage_engine::ViewStore
 pub fn storage_engine::ViewStore::bytes(&self) -> usize
 pub struct storage_engine::ViewTier
@@ -174,16 +167,9 @@ pub struct storage_engine::WindowKey
 pub storage_engine::WindowKey::end_ms: i64
 pub storage_engine::WindowKey::revision: u64
 pub storage_engine::WindowKey::view: asap_types::plan::physical_asap_dag::PhysicalASAPNodeId
-pub struct storage_engine::WindowLocation
-impl storage_engine::WindowLocation
-pub fn storage_engine::WindowLocation::is_empty(&self) -> bool
-pub fn storage_engine::WindowLocation::len(&self) -> u32
-pub fn storage_engine::WindowLocation::read(&self, &asap_executor::values::SchemaRef, storage_engine::ViewRead) -> core::result::Result<asap_executor::values::batch::Batch, asap_executor::error::Error>
-pub fn storage_engine::WindowLocation::revision(&self) -> u64
 pub struct storage_engine::WindowSlot
 impl storage_engine::WindowSlot
 pub fn storage_engine::WindowSlot::pin(&self)
-pub fn storage_engine::WindowSlot::stored(&self, storage_engine::WindowLocation)
 pub const storage_engine::DEFAULT_SEGMENT_MS: i64
 pub const storage_engine::MAX_TIME_MS: i64
 pub fn storage_engine::by_identity(&str) -> core::option::Option<&'static storage_engine::Series>
