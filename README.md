@@ -19,76 +19,43 @@ PlanningWorkload (JSON) ──asapdb-cli──> plan.json (InstallablePlan) + re
 
 ## Quick start
 
-### 1. Install
+The full walk-through is the [quickstart](docs/user-guide/getting-started/quickstart.md).
+These steps run the bundled Example 1 workload
+([docs/examples/planner-layering-example1.json](docs/examples/planner-layering-example1.json)).
+Writing your own workload will be covered in a forthcoming guide.
 
-Build from source; the executables are `target/release/asapdb-cli` (plans a
-workload) and `target/release/asapdb-server` (serves the plan):
+**1. Install.**
 
 ```sh
 cargo build --release -p asapdb-server -p asapdb-cli
+# or: docker compose -f deployment/docker-compose.yml up --build   (plans Example 1, serves :8088)
 ```
 
-Or with Docker, which plans Example 1 and serves it on port 8088:
+**2. Connect it to your data.**
 
 ```sh
-docker compose -f deployment/docker-compose.yml up --build
-```
-
-### 2. Connect it to your data
-
-The steps below run the bundled Example 1 workload
-([docs/examples/planner-layering-example1.json](docs/examples/planner-layering-example1.json):
-two PromQL queries over `http_requests_total`, evaluated every 10 s).
-Writing your own workload will be covered in a forthcoming guide.
-
-```sh
-# (a) Plan the workload once.
-target/release/asapdb-cli \
-  --workload docs/examples/planner-layering-example1.json --out plan.json
-
-# (b) Serve the plan on 0.0.0.0:8088. Queries the plan does not cover are
-# forwarded to --prometheus-url.
+target/release/asapdb-cli --workload docs/examples/planner-layering-example1.json --out plan.json
 target/release/asapdb-server --plan plan.json \
   --workload docs/examples/planner-layering-example1.json \
-  --prometheus-url http://localhost:9090
+  --prometheus-url http://localhost:9090   # listens on 0.0.0.0:8088; unplanned queries go here
 ```
 
-(c) Send data in any of these ways:
+Then send samples: Prometheus `remote_write` to
+`http://localhost:8088/api/v1/write`, OTLP/HTTP to `/v1/metrics` (gRPC with
+`--otlp-grpc-listen 0.0.0.0:4317`), VictoriaMetrics to `/api/v1/import`, or
+a CSV/JSON file at startup with `--ingest-file data.csv`.
 
-- Prometheus Remote Write: add `remote_write: [{url: http://localhost:8088/api/v1/write}]` to `prometheus.yml`.
-- OTLP/HTTP metrics to `/v1/metrics`; OTLP/gRPC with `--otlp-grpc-listen 0.0.0.0:4317`.
-- VictoriaMetrics Remote Write to `/api/v1/import`.
-- A CSV or JSON-lines file at startup with `--ingest-file data.csv`.
-
-To try it without a data source, `cargo run --release -p examples --example
-remote_write_load -- 127.0.0.1:8088 http_requests_total 0 20 1 35
-$(($(date +%s) * 1000)) 1` sends 35 s of samples for 20 series.
-
-### 3. Run your first query
+**3. Run your first query.**
 
 ```sh
-# An instant query from Example 1.
-curl -sG http://localhost:8088/api/v1/query \
+curl -sG -i http://localhost:8088/api/v1/query \
   --data-urlencode 'query=sum by (job) (rate(http_requests_total[1m]))'
-
-# A range query over the last minute, one step every 10 s (Example 1's plan
-# keeps about a minute of history; plan longer ranges with the workload's
-# range_evaluation, see docs/execution.md).
-curl -sG http://localhost:8088/api/v1/query_range \
-  --data-urlencode 'query=sum by (job) (rate(http_requests_total[1m]))' \
-  --data-urlencode "start=$(($(date +%s) - 60))" \
-  --data-urlencode "end=$(date +%s)" --data-urlencode 'step=10'
-
-# The backend's own measurements, in the Prometheus text format.
-curl -s http://localhost:8088/metrics
 ```
 
-A query the plan answers carries the header `x-asap-execution: plan`; a
-forwarded one carries `x-asap-execution: forwarded`. To use it from
-Grafana, add `http://localhost:8088` as a Prometheus data source.
-
-Every flag of both executables is described in
-[docs/running.md](docs/running.md) and in their `--help`.
+`x-asap-execution: plan` means the plan answered; `forwarded` means
+Prometheus did. Add `http://localhost:8088` as a Prometheus data source in
+Grafana; `/metrics` serves the server's own measurements. Every flag:
+[CLI reference](docs/cli-reference/index.md).
 
 ## Architecture
 
@@ -111,10 +78,11 @@ Every flag of both executables is described in
 
 ## Documentation
 
-- [docs/running.md](docs/running.md): every flag, ingest protocols, source facts, collector views, SQL workloads, forwarding.
-- [docs/execution.md](docs/execution.md): how the data plane stores data, ingests, answers queries, measures itself and persists views.
-- [docs/design/repo-layout.md](docs/design/repo-layout.md): what each folder holds and the boundaries between crates.
-- [docs/design/](docs/design/): design documents for the data plane, parallel precompute, tiered view storage and collector sketch ingest.
+- [User guide](docs/user-guide/index.md): quickstart, workloads, loading data, querying, operating.
+- [CLI reference](docs/cli-reference/index.md): every command and flag, generated from the code.
+- [API reference](docs/api-reference/index.md): the HTTP routes and their replies.
+- [Developer guide](docs/developer-guide/index.md): architecture, repository layout, plan interface, build and test.
+- [docs/design/](docs/design/): per-feature design records.
 
 ## Development
 

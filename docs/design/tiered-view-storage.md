@@ -1,7 +1,7 @@
 # Design: tiered view storage (hot windows in the heap, cold windows in files)
 
 > **Paths.** This document predates the folder moves of
-> `docs/design/repo-layout.md` and keeps its original paths: `data_plane/` is
+> `docs/developer-guide/repo-layout.md` and keeps its original paths: `data_plane/` is
 > now `bins/asapdb-server/` (its tests in `integration-tests/`), `control_plane/` is `crates/core/planner/` (its executable in `bins/asapdb-cli/`),
 > `examples/*_bench.rs` are in `crates/benchmarks/micro/` (`remote_write_load.rs`
 > is in `examples/examples/`), the workloads in `examples/` are in

@@ -1,7 +1,7 @@
 # Design: parallel precompute (push pipelines)
 
 > **Paths.** This document predates the folder moves of
-> `docs/design/repo-layout.md` and keeps its original paths: `data_plane/` is
+> `docs/developer-guide/repo-layout.md` and keeps its original paths: `data_plane/` is
 > now `bins/asapdb-server/` (its tests in `integration-tests/`), `control_plane/` is `crates/core/planner/` (its executable in `bins/asapdb-cli/`),
 > `examples/*_bench.rs` are in `crates/benchmarks/micro/` (`remote_write_load.rs`
 > is in `examples/examples/`), the workloads in `examples/` are in
@@ -416,7 +416,7 @@ In push mode:
   allowed lateness) is pushed into that window's instance.
 - A sample for a window already sealed is merged into the committed
   window while it is within retention, as on the window path (late
-  samples, `docs/design/repo-layout.md`). It is still appended to the raw
+  samples, `docs/developer-guide/architecture.md`). It is still appended to the raw
   data if a query-time `Scan` reads its metric.
   `asap_samples_total{outcome="merged_late"}` counts it.
 - Counter states see each series' samples in arrival order. A series is
