@@ -7,11 +7,11 @@ pub ingest_prometheus_remote_write::RemoteWriteError::MissingMetricName
 pub ingest_prometheus_remote_write::RemoteWriteError::Protobuf(alloc::string::String)
 pub ingest_prometheus_remote_write::RemoteWriteError::Snappy(alloc::string::String)
 pub ingest_prometheus_remote_write::RemoteWriteError::TooManySamples(usize)
-pub enum ingest_prometheus_remote_write::Value<'a>
-pub ingest_prometheus_remote_write::Value::Bytes(&'a [u8])
-pub ingest_prometheus_remote_write::Value::Fixed32
-pub ingest_prometheus_remote_write::Value::Fixed64(u64)
-pub ingest_prometheus_remote_write::Value::Varint(u64)
+pub enum ingest_prometheus_remote_write::WireValue<'a>
+pub ingest_prometheus_remote_write::WireValue::Bytes(&'a [u8])
+pub ingest_prometheus_remote_write::WireValue::Fixed32
+pub ingest_prometheus_remote_write::WireValue::Fixed64(u64)
+pub ingest_prometheus_remote_write::WireValue::Varint(u64)
 pub struct ingest_prometheus_remote_write::Decoder<B: ingest_engine::sample_builder::SampleBuilder>
 impl<B: ingest_engine::sample_builder::SampleBuilder> ingest_prometheus_remote_write::Decoder<B>
 pub fn ingest_prometheus_remote_write::Decoder<B>::decode(&mut self, &[u8], &ingest_prometheus_remote_write::Limits) -> core::result::Result<alloc::vec::Vec<<B as ingest_engine::sample_builder::SampleBuilder>::Sample>, ingest_prometheus_remote_write::RemoteWriteError>
@@ -33,12 +33,6 @@ pub ingest_prometheus_remote_write::Limits::max_decompressed_bytes: usize
 pub ingest_prometheus_remote_write::Limits::max_samples: usize
 impl core::default::Default for ingest_prometheus_remote_write::Limits
 pub fn ingest_prometheus_remote_write::Limits::default() -> Self
-pub struct ingest_prometheus_remote_write::Reader<'a>
-pub ingest_prometheus_remote_write::Reader::field_start: usize
-pub ingest_prometheus_remote_write::Reader::position: usize
-impl<'a> ingest_prometheus_remote_write::Reader<'a>
-pub fn ingest_prometheus_remote_write::Reader<'a>::field(&mut self) -> core::result::Result<core::option::Option<(u64, ingest_prometheus_remote_write::Value<'a>)>, ingest_prometheus_remote_write::RemoteWriteError>
-pub fn ingest_prometheus_remote_write::Reader<'a>::new(&'a [u8]) -> Self
 pub struct ingest_prometheus_remote_write::Sample
 pub ingest_prometheus_remote_write::Sample::timestamp: i64
 pub ingest_prometheus_remote_write::Sample::value: f64
@@ -64,6 +58,12 @@ pub fn ingest_prometheus_remote_write::TimeSeries::fmt(&self, &mut core::fmt::Fo
 impl prost::message::Message for ingest_prometheus_remote_write::TimeSeries
 pub fn ingest_prometheus_remote_write::TimeSeries::clear(&mut self)
 pub fn ingest_prometheus_remote_write::TimeSeries::encoded_len(&self) -> usize
+pub struct ingest_prometheus_remote_write::WireReader<'a>
+pub ingest_prometheus_remote_write::WireReader::field_start: usize
+pub ingest_prometheus_remote_write::WireReader::position: usize
+impl<'a> ingest_prometheus_remote_write::WireReader<'a>
+pub fn ingest_prometheus_remote_write::WireReader<'a>::field(&mut self) -> core::result::Result<core::option::Option<(u64, ingest_prometheus_remote_write::WireValue<'a>)>, ingest_prometheus_remote_write::RemoteWriteError>
+pub fn ingest_prometheus_remote_write::WireReader<'a>::new(&'a [u8]) -> Self
 pub struct ingest_prometheus_remote_write::WriteRequest
 pub ingest_prometheus_remote_write::WriteRequest::timeseries: alloc::vec::Vec<ingest_prometheus_remote_write::TimeSeries>
 impl core::default::Default for ingest_prometheus_remote_write::WriteRequest
