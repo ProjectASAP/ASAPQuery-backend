@@ -29,7 +29,23 @@ pub common::InstalledPlan::parallelism: common::ParallelismPlan
 pub common::InstalledPlan::plan: asap_types::plan::installable_plan::InstallablePlan
 pub struct common::ParallelismPlan
 pub common::ParallelismPlan::ingest: common::IngestParallelism
+pub common::ParallelismPlan::query: common::QueryParallelism
 pub struct common::PlanId(pub u64)
+pub struct common::QueryParallelism
+pub common::QueryParallelism::range_steps_in_flight: u32
+pub common::QueryParallelism::share_one_evaluation_results: bool
+pub common::QueryParallelism::tasks: alloc::vec::Vec<common::QueryTask>
+pub common::QueryParallelism::workers: u32
+pub struct common::QueryRun
+pub common::QueryRun::nodes: alloc::collections::btree::set::BTreeSet<asap_types::plan::physical_asap_dag::PhysicalASAPNodeId>
+pub common::QueryRun::reads: alloc::collections::btree::set::BTreeSet<asap_types::plan::physical_asap_dag::PhysicalASAPNodeId>
+pub struct common::QueryTask
+pub common::QueryTask::nodes: alloc::vec::Vec<asap_types::plan::physical_asap_dag::PhysicalASAPNodeId>
+pub common::QueryTask::output: asap_types::plan::physical_asap_dag::PhysicalASAPNodeId
+pub common::QueryTask::shared: bool
+pub common::QueryTask::waits_for: alloc::vec::Vec<usize>
 pub fn common::carries_state_across_windows<C>(&asap_types::ir::operator::node::Operator<C>) -> bool
 pub fn common::computes_each_series_alone<C>(&asap_types::ir::operator::node::Operator<C>, &asap_types::ir::schema::Schema) -> bool
 pub fn common::holds_order_sensitive_state(&asap_types::ir::schema::Schema) -> bool
+pub fn common::query_run(&asap_types::plan::physical_asap_dag::PhysicalASAPDAG, asap_types::plan::physical_asap_dag::PhysicalASAPNodeId, &alloc::collections::btree::set::BTreeSet<asap_types::plan::physical_asap_dag::PhysicalASAPNodeId>, &alloc::collections::btree::set::BTreeSet<asap_types::plan::physical_asap_dag::PhysicalASAPNodeId>) -> common::QueryRun
+pub fn common::shareable_at_query_time(&asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode) -> bool

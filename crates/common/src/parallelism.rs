@@ -13,16 +13,23 @@
 //! closes) is not a kind of parallelism; it is a separate attribute
 //! ([`BuildTiming`]).
 
+use std::collections::BTreeSet;
+
 use asap_types::ir::operator::arguments::Source;
 use asap_types::ir::operator::{mergeability, Mergeability, PartitionKey};
+use asap_types::ir::properties::ExecutionTiming;
 use asap_types::ir::schema::{Schema, PROMQL_SERIES_IDENTITY};
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator};
-use asap_types::plan::physical_asap_dag::PhysicalASAPNodeId;
+use asap_types::plan::physical_asap_dag::{
+    PhysicalASAPDAG, PhysicalASAPDAGNode, PhysicalASAPNodeId,
+};
+use asap_types::stages::Lifetime;
 
 /// The parallelism of one installed plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParallelismPlan {
     pub ingest: IngestParallelism,
+    pub query: QueryParallelism,
 }
 
 /// How the ingest engine runs the plan's materialized views.
@@ -87,6 +94,94 @@ pub enum BuildTiming {
     WhenWindowCloses,
     /// By the collector: the task stages the collector's states.
     ByCollector,
+}
+
+/// How the query engine runs the plan's queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryParallelism {
+    /// Query worker threads (`query-N`): the most query runs at once;
+    /// independent queries queue FIFO.
+    pub workers: u32,
+    /// Data parallelism by time: a range query's steps run on different
+    /// workers, at most this many of one request in flight.
+    pub range_steps_in_flight: u32,
+    /// Whether a query-time `OneEvaluation` node several queries' runs read
+    /// is computed once per evaluation time, in a shared task; off, every
+    /// run reading it computes it (no shared task, no waits).
+    pub share_one_evaluation_results: bool,
+    /// Node parallelism: one task per query root and per shared node; a
+    /// task comes after every task it waits for.
+    pub tasks: Vec<QueryTask>,
+}
+
+/// One query run as the query engine runs it: its part of the DAG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryTask {
+    /// The node the run outputs: a query root, or a shared node.
+    pub output: PhysicalASAPNodeId,
+    /// Every node the run computes ([`query_run`]): the output and the
+    /// nodes below it, not passing materialized views or other tasks'
+    /// shared outputs, in id order.
+    pub nodes: Vec<PhysicalASAPNodeId>,
+    /// A query-time `OneEvaluation` node several queries' runs read:
+    /// computed once per evaluation time by the first run that reads it;
+    /// the others wait for it (single flight).
+    pub shared: bool,
+    /// The shared tasks whose outputs the run reads, by index: the edges
+    /// the cut crosses.
+    pub waits_for: Vec<usize>,
+}
+
+/// The nodes one query run outputting `output` computes, and the slots it
+/// reads instead: walking down from `output`, a node of `views` (a
+/// materialized view) or of `slots` other than `output` (another task's
+/// shared output) is read, not computed, and not walked below. A view is
+/// never computed, even as `output`. The one walk the planner cuts query
+/// tasks with and the query engine checks a plan's tasks against.
+pub fn query_run(
+    dag: &PhysicalASAPDAG,
+    output: PhysicalASAPNodeId,
+    views: &BTreeSet<PhysicalASAPNodeId>,
+    slots: &BTreeSet<PhysicalASAPNodeId>,
+) -> QueryRun {
+    let mut run = QueryRun::default();
+    let mut pending = vec![output];
+    while let Some(id) = pending.pop() {
+        if views.contains(&id) || (id != output && slots.contains(&id)) {
+            if id != output {
+                run.reads.insert(id);
+            }
+            continue;
+        }
+        if !run.nodes.insert(id) {
+            continue;
+        }
+        pending.extend(
+            dag.edges
+                .iter()
+                .filter(|edge| edge.consumer == id)
+                .map(|edge| edge.producer),
+        );
+    }
+    run
+}
+
+/// Whether `node` may be a shared query task's output: a query-time
+/// `OneEvaluation` node, whose output the query engine keeps once per
+/// evaluation time. The one rule the planner cuts shared tasks by and the
+/// query engine checks a plan's shared tasks against.
+pub fn shareable_at_query_time(node: &PhysicalASAPDAGNode) -> bool {
+    matches!(node.lifetime, Lifetime::OneEvaluation(_))
+        && node.output_state.timing == ExecutionTiming::QueryTime
+}
+
+/// What one query run computes and reads ([`query_run`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryRun {
+    /// The nodes it computes, its `Scan`s included.
+    pub nodes: BTreeSet<PhysicalASAPNodeId>,
+    /// The views and other tasks' shared outputs it reads.
+    pub reads: BTreeSet<PhysicalASAPNodeId>,
 }
 
 /// Whether `operator` (of output `schema`) computes each series' rows from
