@@ -312,7 +312,8 @@ enum QueryResult { Vector(InstantVector), Matrix(RangeVector), Scalar(Sample), T
 type Answer = Arc<Vec<ResultSample>>;   // an instant answer as the query engine returns it natively
 struct ResultSample { labels: Arc<LabelSet>, value: f64 }   // labels shared with the stored series: no copy
 
-// Query (QueryEngine → its executor engine)
+// Query (QueryEngine → its executor engine): the two enums are crate-private like
+// ExecutorQueryEngine; QueryEngineError is public, carried by NotAnswered::EngineError
 enum AnswerSource { Planned { plan: PlanId, root: PhysicalASAPNodeId } }
 enum EngineQueryResult { Ready { result: QueryResult }, NotReady }
 struct QueryEngineError { message: String }
