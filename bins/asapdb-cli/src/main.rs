@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use asap_collector_contract::capabilities::CollectorCapabilities;
-use asap_collector_contract::views_file::CollectorViewsFile;
 use asap_planner::{InstallablePlan, PlanningWorkload};
 use clap::{Parser, Subcommand, ValueEnum};
 use planner::collector_views::collector_sub_dag;
@@ -69,10 +68,6 @@ struct ParallelismArgs {
     /// server's `--no-shared-results`).
     #[arg(long)]
     no_shared_results: bool,
-    /// The collector-views file the server runs with (`--collector-views`):
-    /// its views are built by the collector.
-    #[arg(long)]
-    collector_views: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = ViewFormat::Text)]
     format: ViewFormat,
     /// Where to write the output (default: standard output).
@@ -268,10 +263,6 @@ fn parallelism(args: &ParallelismArgs) -> anyhow::Result<()> {
     inputs.query_workers = args.query_workers.unwrap_or(inputs.query_workers).max(1);
     inputs.build_as_samples_arrive = args.build_as_samples_arrive;
     inputs.share_one_evaluation_results = !args.no_shared_results;
-    if let Some(path) = &args.collector_views {
-        let file: CollectorViewsFile = read_json(path)?;
-        inputs.collector_views = file.dag.roots.iter().copied().collect();
-    }
     let view = parallelism_view(&plan, &plan_parallelism(&plan, &inputs)?);
     let text = match args.format {
         ViewFormat::Text => view.to_text(),

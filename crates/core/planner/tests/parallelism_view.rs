@@ -5,10 +5,13 @@
 //!
 //! `UPDATE_PARALLELISM_VIEW=1` rewrites the snapshots instead of comparing.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use asap_planner::{InstallablePlan, PlanningWorkload};
-use planner::parallelism_view::{DataParallelismView, EdgeKind, SCHEMA};
+use asap_types::ir::operator::{mergeability, Mergeability, PartitionKey};
+use common::DataParallelism;
+use planner::parallelism_view::{BuiltView, DataParallelismView, EdgeKind, SCHEMA};
 use planner::{
     parallelism_view, plan_parallelism, plan_workload, DeploymentInputs, ParallelismInputs,
     ParallelismView,
@@ -93,8 +96,8 @@ fn the_html_page_has_no_external_url() {
 }
 
 /// Building when the window closes, each copy of a task split by series
-/// reads every sample of the window: its `Scan` is duplicated, once per
-/// copy, and the task's views are merge points (concatenate).
+/// scans every sample of the window and keeps 1/N: its `Scan` reads all
+/// ×4, and the task's views are merge points (concatenate).
 #[test]
 fn built_when_the_window_closes_a_split_tasks_scan_is_duplicated() {
     let inputs = ParallelismInputs {
@@ -113,11 +116,7 @@ fn built_when_the_window_closes_a_split_tasks_scan_is_duplicated() {
         for placement in &task.nodes {
             let node = view.nodes.iter().find(|n| n.id == placement.node).unwrap();
             let scan = node.operator == "Scan";
-            assert_eq!(
-                placement.duplicated.as_ref().map(|d| d.times),
-                scan.then_some(4),
-                "{task:?}"
-            );
+            assert_eq!(placement.reads_all, scan.then_some(4), "{task:?}");
             assert_eq!(
                 placement.merge_point.as_deref(),
                 task.outputs
@@ -179,4 +178,140 @@ fn with_sharing_off_a_node_two_queries_read_is_duplicated() {
         .edges
         .iter()
         .any(|e| e.kind == EdgeKind::Duplicates && e.from.node == node));
+}
+
+/// A view the collector builds: its task's nodes are "on the collector",
+/// not serial, and the task is built by the collector.
+#[test]
+fn a_collector_tasks_nodes_are_on_the_collector() {
+    let plan = example_plan();
+    let first = plan_parallelism(&plan, &ParallelismInputs::defaults_for_cores(16)).unwrap();
+    let view = first.ingest.tasks[0].views[0];
+    let inputs = ParallelismInputs {
+        collector_views: BTreeSet::from([view]),
+        ..ParallelismInputs::defaults_for_cores(16)
+    };
+    let view_of = parallelism_view(&plan, &plan_parallelism(&plan, &inputs).unwrap());
+    let task = view_of
+        .ingest
+        .tasks
+        .iter()
+        .find(|task| task.outputs == [view])
+        .unwrap();
+    assert_eq!(task.built, Some(BuiltView::ByCollector));
+    assert!(task
+        .nodes
+        .iter()
+        .all(|p| p.data == DataParallelismView::OnCollector));
+}
+
+// ── Over the corpus ─────────────────────────────────────────────────────
+
+/// Every corpus workload (`docs/examples`, `integration-tests/tests/workloads`)
+/// that plans, for a deployment keeping raw data and one that does not.
+fn corpus_plans() -> Vec<(String, InstallablePlan)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut files: Vec<PathBuf> = ["docs/examples", "integration-tests/tests/workloads"]
+        .iter()
+        .flat_map(|dir| std::fs::read_dir(root.join(dir)).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .collect();
+    files.sort();
+    let mut plans = Vec::new();
+    for file in files {
+        let workload: PlanningWorkload =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        for raw_data_retained in [true, false] {
+            let mut inputs = DeploymentInputs::default();
+            inputs.deployment_capabilities.raw_data_retained = raw_data_retained;
+            if let Ok((plan, _)) = plan_workload(&workload, &inputs) {
+                plans.push((format!("{} raw {raw_data_retained}", file.display()), plan));
+            }
+        }
+    }
+    assert!(plans.len() > 20, "{} plans", plans.len());
+    plans
+}
+
+/// 16 cores, building as samples arrive allowed and off, sharing on and off.
+fn corpus_inputs() -> Vec<ParallelismInputs> {
+    let mut all = Vec::new();
+    for build_as_samples_arrive in [true, false] {
+        for share_one_evaluation_results in [true, false] {
+            all.push(ParallelismInputs {
+                build_as_samples_arrive,
+                share_one_evaluation_results,
+                ..ParallelismInputs::defaults_for_cores(16)
+            });
+        }
+    }
+    all
+}
+
+/// A node placed in several tasks of one lane is marked duplicated, as
+/// many times as the tasks holding it; a node in one task is not.
+#[test]
+fn a_node_in_several_tasks_is_always_duplicated() {
+    for (name, plan) in corpus_plans() {
+        for inputs in corpus_inputs() {
+            let Ok(parallelism) = plan_parallelism(&plan, &inputs) else {
+                continue;
+            };
+            let view = parallelism_view(&plan, &parallelism);
+            for tasks in [&view.ingest.tasks, &view.query.tasks] {
+                let mut holders: BTreeMap<usize, u32> = BTreeMap::new();
+                for task in tasks {
+                    for placement in &task.nodes {
+                        *holders.entry(placement.node).or_default() += 1;
+                    }
+                }
+                for task in tasks {
+                    for placement in &task.nodes {
+                        let times = holders[&placement.node];
+                        assert_eq!(
+                            placement.duplicated.as_ref().map(|d| d.times),
+                            (times > 1).then_some(times),
+                            "{name}: {} node {}",
+                            task.id,
+                            placement.node
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every node of an ingest task split by series concatenates by series
+/// per ASAPPlanner's mergeability: the backend's split rule never splits
+/// a node ASAPPlanner would merge or refuse, so the merge rule the viewer
+/// prints at the views is `concatenate`.
+#[test]
+fn every_node_of_a_task_split_by_series_concatenates_per_asapplanner() {
+    let mut split = 0;
+    for (name, plan) in corpus_plans() {
+        let nodes: BTreeMap<usize, _> = plan.dag.nodes.iter().map(|n| (n.id, n)).collect();
+        for inputs in corpus_inputs() {
+            let Ok(parallelism) = plan_parallelism(&plan, &inputs) else {
+                continue;
+            };
+            for task in &parallelism.ingest.tasks {
+                if !matches!(task.data_parallelism, DataParallelism::BySeries { .. }) {
+                    continue;
+                }
+                split += 1;
+                for id in &task.nodes {
+                    let node = nodes[id];
+                    assert_eq!(
+                        mergeability(&node.payload, &node.output_schema, PartitionKey::BySeries),
+                        Mergeability::Concatenate,
+                        "{name}: node {id} ({})",
+                        node.payload.kind_name()
+                    );
+                }
+            }
+        }
+    }
+    assert!(split > 0);
 }

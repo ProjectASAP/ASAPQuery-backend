@@ -21,6 +21,7 @@ const mapped = [
   ...Object.values(viewer.BUILT_KEY),
   ...Object.values(viewer.EDGE_KEY),
   'merge_point',
+  'reads_all',
   'duplicated',
 ];
 for (const key of mapped) {
@@ -33,13 +34,27 @@ assert.deepEqual([...mapped].sort(), Object.keys(legend).sort());
 assert.equal(viewer.placementKey({data: {kind: 'none'}}), 'data_none');
 assert.equal(viewer.placementKey({data: {kind: 'by_series', copies: 4}}), 'data_by_series');
 assert.equal(viewer.placementKey({data: {kind: 'by_time', steps_in_flight: 16}}), 'data_by_time');
+assert.equal(viewer.placementKey({data: {kind: 'on_collector'}}), 'data_on_collector');
 assert.equal(viewer.builtKey({built: 'as_samples_arrive'}), 'built_as_samples_arrive');
 assert.equal(viewer.builtKey({built: 'when_window_closes'}), 'built_when_window_closes');
 assert.equal(viewer.builtKey({built: 'by_collector'}), 'built_by_collector');
 assert.equal(viewer.builtKey({built: null}), null);
 assert.deepEqual(
-  viewer.placementKeys({data: {kind: 'by_series', copies: 4}, duplicated: {times: 4}, merge_point: 'concatenate'}),
-  ['data_by_series', 'duplicated', 'merge_point']);
+  viewer.placementKeys({data: {kind: 'by_series', copies: 4}, reads_all: 4, duplicated: {times: 2}, merge_point: 'concatenate'}),
+  ['data_by_series', 'reads_all', 'duplicated', 'merge_point']);
+
+// Edges between tasks: one per (from, to, kind), counting node-level edges;
+// edges inside a task are not drawn between boxes.
+const end = (task, node) => ({task, node});
+assert.deepEqual(viewer.taskEdges([
+  {from: end('T0', 1), to: end('Q0', 2), kind: 'via_store'},
+  {from: end('T0', 3), to: end('Q0', 4), kind: 'via_store'},
+  {from: end('T0', 3), to: end('T1', 5), kind: 'waits'},
+  {from: end('Q0', 2), to: end('Q0', 6), kind: 'within'},
+]), [
+  {from: 'T0', to: 'Q0', kind: 'via_store', count: 2},
+  {from: 'T0', to: 'T1', kind: 'waits', count: 1},
+]);
 for (const kind of ['within', 'waits', 'via_store', 'duplicates']) {
   assert.equal(viewer.edgeKey({kind}), `edge_${kind}`);
 }

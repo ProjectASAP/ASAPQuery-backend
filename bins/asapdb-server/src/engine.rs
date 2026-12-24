@@ -204,16 +204,17 @@ pub const DEFAULT_VIEW_CACHE_IDLE_MS: u64 = 60_000;
 
 impl Default for EngineOptions {
     fn default() -> Self {
+        // The pool sizes `planner parallelism` assumes without thread flags.
+        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        let pools = ParallelismInputs::defaults_for_cores(u32::try_from(cores).unwrap_or(u32::MAX));
         Self {
             ingestion: IngestionOptions::default(),
             // Two Remote Write requests of the default sample limit.
             max_queued_samples: 2_000_000,
             max_precompute_backlog: 256,
-            ingest_threads: std::thread::available_parallelism()
-                .map_or(1, |cores| (usize::from(cores) / 4).max(1)),
+            ingest_threads: pools.ingest_shards as usize,
             shard_delay_ms: 0,
-            precompute_threads: std::thread::available_parallelism()
-                .map_or(1, |cores| (usize::from(cores) / 4).clamp(1, 4)),
+            precompute_threads: pools.close_time_workers as usize,
             slow_refreshes: Vec::new(),
             check_task_inputs: false,
             persist_threads: std::thread::available_parallelism()
@@ -222,7 +223,7 @@ impl Default for EngineOptions {
             persist_delay_ms: 0,
             no_forward: false,
             run_memory_limit_bytes: 4 << 30,
-            query_threads: std::thread::available_parallelism().map_or(1, usize::from),
+            query_threads: pools.query_workers as usize,
             share_one_evaluation_results: true,
             query_time_results_retention_ms: 60_000,
             query_time_results_max_bytes: 1 << 30,
@@ -746,38 +747,6 @@ mod query_engine_tests {
         assert_eq!(
             query_engine.answer(&request(sql, 30_000)).await,
             Err(NotAnswered::Unmatched)
-        );
-    }
-}
-
-#[cfg(test)]
-mod thread_default_tests {
-    use planner::ParallelismInputs;
-
-    use super::EngineOptions;
-
-    /// The server's default pool sizes are the ones `planner parallelism`
-    /// assumes when no thread flag is given.
-    #[test]
-    fn the_default_pools_are_the_planners_defaults_for_this_hosts_cores() {
-        let cores = std::thread::available_parallelism().map_or(1, |c| c.get() as u32);
-        let planner = ParallelismInputs::defaults_for_cores(cores);
-        let options = EngineOptions::default();
-        assert_eq!(
-            [
-                options.ingest_threads,
-                options.precompute_threads,
-                options.query_threads
-            ],
-            [
-                planner.ingest_shards as usize,
-                planner.close_time_workers as usize,
-                planner.query_workers as usize
-            ]
-        );
-        assert_eq!(
-            options.share_one_evaluation_results,
-            planner.share_one_evaluation_results
         );
     }
 }

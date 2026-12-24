@@ -13,7 +13,10 @@
 //!   inside some of them;
 //! - **merge point**: the views of a task split by series, with the merge
 //!   rule ASAPPlanner's [`mergeability`] gives the view's operator;
-//! - **duplicated**: a node computed or read once per copy or per task;
+//! - **reads all ×N**: the `Scan` of a task split by series built when the
+//!   window closes: each copy scans every sample of the window, keeps 1/N;
+//! - **duplicated**: a node in several tasks, computed or read once per task;
+//! - **on the collector**: the nodes of a task the collector builds;
 //! - edges: inside a task, `waits` (a task reads another task's output: data
 //!   crosses threads with synchronization), `via store` (a query reads a
 //!   stored view) and `duplicates` (the same node in several tasks).
@@ -128,8 +131,8 @@ pub struct TaskView {
     pub waits_for: Vec<String>,
     /// Why it runs as it does.
     pub why: String,
-    /// Its nodes, outputs first: by layer (longest path down to the task's
-    /// inputs), highest first, then by id.
+    /// Its nodes, leaves first (data flows down): by layer (longest path
+    /// down to the task's inputs), lowest first, then by id.
     pub nodes: Vec<PlacementView>,
 }
 
@@ -142,8 +145,10 @@ pub enum DataParallelismView {
     /// `copies` copies, copy `i` over the series with `series_id % copies == i`.
     BySeries { copies: u32 },
     /// A range request's steps on different workers, at most
-    /// `steps_in_flight` at once.
+    /// `steps_in_flight` at once (range queries only).
     ByTime { steps_in_flight: u32 },
+    /// Built on the collector: no copy runs in this engine.
+    OnCollector,
 }
 
 /// When an ingest task's states are built.
@@ -166,11 +171,15 @@ pub struct PlacementView {
     pub data: DataParallelismView,
     /// A merge point: the merge rule joining the copies' outputs.
     pub merge_point: Option<String>,
-    /// Computed or read more than once.
+    /// A `Scan` of a task split by series built when the window closes:
+    /// each of these many copies scans every sample of the window and
+    /// keeps its 1/N of the series.
+    pub reads_all: Option<u32>,
+    /// In several tasks: computed or read once per task.
     pub duplicated: Option<DuplicationView>,
 }
 
-/// A node computed or read more than once.
+/// A node placed in several tasks of one lane.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DuplicationView {
@@ -232,9 +241,11 @@ pub enum EdgeKind {
 pub enum LegendKey {
     Data(DataParallelism),
     DataByTime,
+    DataOnCollector,
     Built(BuildTiming),
     Edge(EdgeKind),
     MergePoint,
+    ReadsAll,
     Duplicated,
 }
 
@@ -245,6 +256,7 @@ impl LegendKey {
             LegendKey::Data(DataParallelism::None) => "data_none",
             LegendKey::Data(DataParallelism::BySeries { .. }) => "data_by_series",
             LegendKey::DataByTime => "data_by_time",
+            LegendKey::DataOnCollector => "data_on_collector",
             LegendKey::Built(BuildTiming::AsSamplesArrive) => "built_as_samples_arrive",
             LegendKey::Built(BuildTiming::WhenWindowCloses) => "built_when_window_closes",
             LegendKey::Built(BuildTiming::ByCollector) => "built_by_collector",
@@ -253,6 +265,7 @@ impl LegendKey {
             LegendKey::Edge(EdgeKind::ViaStore) => "edge_via_store",
             LegendKey::Edge(EdgeKind::Duplicates) => "edge_duplicates",
             LegendKey::MergePoint => "merge_point",
+            LegendKey::ReadsAll => "reads_all",
             LegendKey::Duplicated => "duplicated",
         }
     }
@@ -298,13 +311,17 @@ pub fn parallelism_view(plan: &InstallablePlan, parallelism: &ParallelismPlan) -
 
     // ── Ingest ──────────────────────────────────────────────────────────
     let ingest = &parallelism.ingest;
+    let ingest_holders = holders(ingest.tasks.iter().map(|task| &task.nodes));
     let mut ingest_tasks = Vec::with_capacity(ingest.tasks.len());
     for (index, task) in ingest.tasks.iter().enumerate() {
-        let data = match task.data_parallelism {
-            DataParallelism::BySeries { copies } if copies > 1 => {
+        let data = match (task.built, task.data_parallelism) {
+            (BuildTiming::ByCollector, _) => DataParallelismView::OnCollector,
+            (_, DataParallelism::BySeries { copies }) if copies > 1 => {
                 DataParallelismView::BySeries { copies }
             }
-            DataParallelism::BySeries { .. } | DataParallelism::None => DataParallelismView::None,
+            (_, DataParallelism::BySeries { .. } | DataParallelism::None) => {
+                DataParallelismView::None
+            }
         };
         let built = match task.built {
             BuildTiming::AsSamplesArrive => BuiltView::AsSamplesArrive,
@@ -316,29 +333,27 @@ pub fn parallelism_view(plan: &InstallablePlan, parallelism: &ParallelismPlan) -
             .into_iter()
             .map(|(node, layer)| {
                 let is_scan = nodes.get(&node).is_some_and(|n| is_scan(&n.payload));
-                let (data, duplicated) = match data {
-                    // Built when the window closes, each copy reads every
-                    // chunk of the window's samples and keeps its series.
+                // Built when the window closes, each copy scans every
+                // sample of the window and keeps 1/N of the series.
+                let reads_all = match data {
                     DataParallelismView::BySeries { copies }
                         if is_scan && built == BuiltView::WhenWindowCloses =>
                     {
-                        let why = format!(
-                            "each of the {copies} copies reads every sample of the window and keeps its own series"
-                        );
-                        (data, Some(DuplicationView { times: copies, why }))
+                        Some(copies)
                     }
-                    _ => (data, None),
+                    _ => None,
                 };
+                let duplicated = duplication(&ingest_holders, node, is_scan, "refresh tasks");
                 let merge_point = match data {
-                    DataParallelismView::BySeries { .. } if task.views.contains(&node) => nodes
-                        .get(&node)
-                        .map(|n| {
+                    DataParallelismView::BySeries { .. } if task.views.contains(&node) => {
+                        nodes.get(&node).map(|n| {
                             describe(&mergeability(
                                 &n.payload,
                                 &n.output_schema,
                                 PartitionKey::BySeries,
                             ))
-                        }),
+                        })
+                    }
                     _ => None,
                 };
                 PlacementView {
@@ -346,6 +361,7 @@ pub fn parallelism_view(plan: &InstallablePlan, parallelism: &ParallelismPlan) -
                     layer,
                     data,
                     merge_point,
+                    reads_all,
                     duplicated,
                 }
             })
@@ -375,36 +391,21 @@ pub fn parallelism_view(plan: &InstallablePlan, parallelism: &ParallelismPlan) -
     } else {
         DataParallelismView::None
     };
-    // How many query tasks hold each node: more than one computes (or, for
-    // a scan, reads) it again.
-    let mut holders: HashMap<PhysicalASAPNodeId, u32> = HashMap::new();
-    for task in &query.tasks {
-        for node in &task.nodes {
-            *holders.entry(*node).or_default() += 1;
-        }
-    }
+    let query_holders = holders(query.tasks.iter().map(|task| &task.nodes));
     let mut query_tasks = Vec::with_capacity(query.tasks.len());
     for (index, task) in query.tasks.iter().enumerate() {
         let member: BTreeSet<PhysicalASAPNodeId> = task.nodes.iter().copied().collect();
         let placements = layered(&task.nodes, &member, &inputs)
             .into_iter()
             .map(|(node, layer)| {
-                let times = holders.get(&node).copied().unwrap_or(1);
-                let duplicated = (times > 1).then(|| {
-                    let scan = nodes.get(&node).is_some_and(|n| is_scan(&n.payload));
-                    let why = if scan {
-                        format!("read by {times} query runs")
-                    } else {
-                        format!("computed by {times} query runs (not shared)")
-                    };
-                    DuplicationView { times, why }
-                });
+                let scan = nodes.get(&node).is_some_and(|n| is_scan(&n.payload));
                 PlacementView {
                     node,
                     layer,
                     data: by_time,
                     merge_point: None,
-                    duplicated,
+                    reads_all: None,
+                    duplicated: duplication(&query_holders, node, scan, "query runs"),
                 }
             })
             .collect();
@@ -499,12 +500,43 @@ pub fn parallelism_view(plan: &InstallablePlan, parallelism: &ParallelismPlan) -
     }
 }
 
+/// How many of a lane's tasks hold each node.
+fn holders<'a>(
+    tasks: impl Iterator<Item = &'a Vec<PhysicalASAPNodeId>>,
+) -> HashMap<PhysicalASAPNodeId, u32> {
+    let mut holders: HashMap<PhysicalASAPNodeId, u32> = HashMap::new();
+    for nodes in tasks {
+        for node in nodes {
+            *holders.entry(*node).or_default() += 1;
+        }
+    }
+    holders
+}
+
+/// `node`'s duplication when more than one of the lane's `tasks` hold it.
+fn duplication(
+    holders: &HashMap<PhysicalASAPNodeId, u32>,
+    node: PhysicalASAPNodeId,
+    scan: bool,
+    tasks: &str,
+) -> Option<DuplicationView> {
+    let times = holders.get(&node).copied().unwrap_or(1);
+    (times > 1).then(|| DuplicationView {
+        times,
+        why: if scan {
+            format!("read by {times} {tasks}")
+        } else {
+            format!("computed by {times} {tasks}")
+        },
+    })
+}
+
 fn is_scan(operator: &Operator<PhysicalASAPNodeId>) -> bool {
     matches!(operator, Operator::NonASAP(NonASAPOp::Scan { .. }))
 }
 
 /// `nodes` with each one's layer (longest path down through `member`),
-/// highest first, then by id.
+/// lowest first, then by id.
 fn layered(
     nodes: &[PhysicalASAPNodeId],
     member: &BTreeSet<PhysicalASAPNodeId>,
@@ -534,7 +566,7 @@ fn layered(
         .iter()
         .map(|&node| (node, layer(node, member, inputs, &mut memo)))
         .collect();
-    out.sort_by_key(|&(node, layer)| (std::cmp::Reverse(layer), node));
+    out.sort_by_key(|&(node, layer)| (layer, node));
     out
 }
 
@@ -607,10 +639,16 @@ enum Lane {
     Query,
 }
 
+/// Whether `data` runs copies in this engine.
+fn has_copies(data: DataParallelismView) -> bool {
+    matches!(
+        data,
+        DataParallelismView::BySeries { .. } | DataParallelismView::ByTime { .. }
+    )
+}
+
 fn lane_kind(tasks: &[TaskView]) -> LaneParallelism {
-    let data = tasks
-        .iter()
-        .any(|task| task.data_parallelism != DataParallelismView::None);
+    let data = tasks.iter().any(|task| has_copies(task.data_parallelism));
     match (tasks.len() > 1, data) {
         (true, true) => LaneParallelism::Mix,
         (true, false) => LaneParallelism::Node,
@@ -638,8 +676,9 @@ fn data_label(data: DataParallelismView) -> String {
         DataParallelismView::None => "no data parallelism".to_string(),
         DataParallelismView::BySeries { copies } => format!("data ×{copies}"),
         DataParallelismView::ByTime { steps_in_flight } => {
-            format!("by time: {steps_in_flight} steps in flight")
+            format!("range queries only: up to {steps_in_flight} steps in flight")
         }
+        DataParallelismView::OnCollector => "on the collector".to_string(),
     }
 }
 
@@ -664,7 +703,7 @@ fn duration(ms: u64) -> String {
 fn lane_kind_line(kind: LaneParallelism, tasks: &[TaskView]) -> String {
     let with_data = tasks
         .iter()
-        .filter(|task| task.data_parallelism != DataParallelismView::None)
+        .filter(|task| has_copies(task.data_parallelism))
         .count();
     match kind {
         LaneParallelism::None if tasks.is_empty() => "no task".to_string(),
@@ -683,7 +722,7 @@ fn lane_kind_line(kind: LaneParallelism, tasks: &[TaskView]) -> String {
 
 impl ParallelismView {
     /// The view as text: per lane its pools and kind, per task its line and
-    /// nodes (outputs first), then the edges crossing tasks and the legend.
+    /// nodes (leaves first), then the edges crossing tasks and the legend.
     /// The `ingest:` and `query:` lines are the parallelism snapshots' lines.
     pub fn to_text(&self) -> String {
         let operator: HashMap<PhysicalASAPNodeId, &NodeView> =
@@ -705,7 +744,8 @@ impl ParallelismView {
         for task in &ingest.tasks {
             let data = match task.data_parallelism {
                 DataParallelismView::BySeries { copies } => format!(
-                    "data parallelism ×{copies} by series_id % {copies}, merge: concatenate at window close"
+                    "data parallelism ×{copies} by series_id % {copies}, merge: {} at window close",
+                    merge_rules(task)
                 ),
                 _ => "no data parallelism".to_string(),
             };
@@ -735,6 +775,14 @@ impl ParallelismView {
         )
         .unwrap();
         writeln!(w, "  {}", lane_kind_line(query.kind, &query.tasks)).unwrap();
+        if query.range_steps_in_flight > 1 {
+            writeln!(
+                w,
+                "  range queries only: up to {} steps in flight",
+                query.range_steps_in_flight
+            )
+            .unwrap();
+        }
         for task in &query.tasks {
             writeln!(
                 w,
@@ -776,7 +824,7 @@ impl ParallelismView {
         }
         writeln!(
             w,
-            "\nlegend: task = node parallelism (one task)   [xN by series] [by time xN] data parallelism   <MERGE merge point\n        ==waits==> waits (sync)   : via store :> via store   [dup xN] duplicated   ~~dup~~> same node in another task"
+            "\nlegend: task = node parallelism (one task)   [xN by series] [by time xN] data parallelism   <MERGE merge point\n        [reads all xN] each copy scans every sample of the window, keeps 1/N   [dup xN] in N tasks\n        ==waits==> waits (sync)   : via store :> via store   ~~dup~~> same node in another task"
         )
         .unwrap();
         out
@@ -798,6 +846,17 @@ impl ParallelismView {
 /// `json` safe inside a `<script>` element: no `</script>` or `<!--`.
 fn script_safe(json: &str) -> String {
     json.replace('<', "\\u003c")
+}
+
+/// The merge rules at a split task's views (ASAPPlanner's mergeability by
+/// series), distinct, comma-separated.
+fn merge_rules(task: &TaskView) -> String {
+    let rules: BTreeSet<&str> = task
+        .nodes
+        .iter()
+        .filter_map(|p| p.merge_point.as_deref())
+        .collect();
+    rules.into_iter().collect::<Vec<_>>().join(", ")
 }
 
 fn list_or_dash(items: &[String]) -> String {
@@ -835,6 +894,10 @@ fn write_task_body(
             DataParallelismView::ByTime { steps_in_flight } => {
                 write!(line, "  [by time x{steps_in_flight}]").unwrap()
             }
+            DataParallelismView::OnCollector => line.push_str("  [on the collector]"),
+        }
+        if let Some(copies) = placement.reads_all {
+            write!(line, " [reads all x{copies}]").unwrap();
         }
         if let Some(duplicated) = &placement.duplicated {
             write!(line, " [dup x{}]", duplicated.times).unwrap();
@@ -868,6 +931,7 @@ mod tests {
             LegendKey::Data(DataParallelism::None),
             LegendKey::Data(DataParallelism::BySeries { copies: 2 }),
             LegendKey::DataByTime,
+            LegendKey::DataOnCollector,
             LegendKey::Built(BuildTiming::AsSamplesArrive),
             LegendKey::Built(BuildTiming::WhenWindowCloses),
             LegendKey::Built(BuildTiming::ByCollector),
@@ -876,6 +940,7 @@ mod tests {
             LegendKey::Edge(EdgeKind::ViaStore),
             LegendKey::Edge(EdgeKind::Duplicates),
             LegendKey::MergePoint,
+            LegendKey::ReadsAll,
             LegendKey::Duplicated,
         ];
         let is_color = |value: Option<&serde_json::Value>| {

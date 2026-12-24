@@ -1,8 +1,17 @@
 // The parallelism viewer's page: draws a `asapdb-parallelism/v1` view
 // (planner::parallelism_view) with the legend table (legend.json), both
 // inlined into the page. No library, no network: one file that opens
-// offline. Under Node it only exports the color mapping, for
-// viewer.test.js.
+// offline. Under Node it only exports the color mapping and the edge
+// grouping, for viewer.test.js.
+//
+// Layout: data flows top to bottom. The ingest lane sits above the query
+// lane; inside a task, leaves come first. Each lane is one row of task
+// boxes with a channel above it. Edges between tasks are drawn box to box
+// (one per task pair and kind, with a count) through the channels, so they
+// never pass over a box: a lane's own edges leave and enter box tops through
+// the lane's channel; `via store` edges leave an ingest box's bottom, run in
+// the query lane's channel and enter the query box's top. Node-level edges
+// appear only for the selected node or task.
 'use strict';
 
 // Each view value the page colors, mapped to its legend.json key. An
@@ -11,6 +20,7 @@ const DATA_KEY = Object.freeze({
   none: 'data_none',
   by_series: 'data_by_series',
   by_time: 'data_by_time',
+  on_collector: 'data_on_collector',
 });
 const BUILT_KEY = Object.freeze({
   as_samples_arrive: 'built_as_samples_arrive',
@@ -35,9 +45,10 @@ function placementKey(placement) {
   return lookup(DATA_KEY, placement.data.kind, 'data parallelism');
 }
 
-/** The legend keys of every mark a placement shows: fill, duplicated, merge point. */
+/** The legend keys of every mark a placement shows: fill, reads all, duplicated, merge point. */
 function placementKeys(placement) {
   const keys = [placementKey(placement)];
+  if (placement.reads_all) keys.push('reads_all');
   if (placement.duplicated) keys.push('duplicated');
   if (placement.merge_point) keys.push('merge_point');
   return keys;
@@ -60,10 +71,27 @@ function legendColor(legend, key, dark) {
   return dark ? entry.dark : entry.light;
 }
 
+/**
+ * The edges between tasks, one per (from task, to task, kind), with how
+ * many node-level edges each stands for; `within` edges are left out.
+ */
+function taskEdges(edges) {
+  const groups = new Map();
+  for (const edge of edges) {
+    if (edge.kind === 'within') continue;
+    const id = `${edge.from.task}>${edge.to.task}>${edge.kind}`;
+    const group = groups.get(id);
+    if (group) group.count += 1;
+    else groups.set(id, {from: edge.from.task, to: edge.to.task, kind: edge.kind, count: 1});
+  }
+  return [...groups.values()];
+}
+
 function dataText(data) {
   switch (data.kind) {
     case 'by_series': return `×${data.copies} by series_id % ${data.copies}`;
-    case 'by_time': return `by time: ${data.steps_in_flight} steps in flight`;
+    case 'by_time': return `range queries only: up to ${data.steps_in_flight} steps in flight`;
+    case 'on_collector': return 'on the collector';
     default: return 'serial (one copy)';
   }
 }
@@ -88,7 +116,6 @@ function el(tag, attrs, ...children) {
   for (const [name, value] of Object.entries(attrs || {})) {
     if (name === 'class') node.className = value;
     else if (name === 'style') node.style.cssText = value;
-    else if (name.startsWith('on')) node.addEventListener(name.slice(2), value);
     else node.setAttribute(name, value);
   }
   for (const child of children) {
@@ -106,43 +133,53 @@ function legendStyle(legend) {
     + `:root[data-theme="dark"] { ${vars(true)} }\n`;
 }
 
+// The duplicated mark: a hatched strip on the node's left edge, so its text
+// stays on a plain fill.
+const HATCH = 'background-image: repeating-linear-gradient(135deg, transparent 0 3px, var(--c-duplicated) 3px 5px); background-size: 8px 100%; background-repeat: no-repeat';
+
 function swatch(key) {
   if (key.startsWith('edge_')) {
     const style = key === 'edge_via_store' ? 'dashed' : key === 'edge_duplicates' ? 'dotted' : 'solid';
     return el('i', {class: 'swatch line', style: `border-top-color: var(--c-${key}); border-top-style: ${style}`});
   }
-  if (key.startsWith('built_')) {
-    return el('i', {class: 'swatch', style: `border-left: 5px solid var(--c-${key})`});
-  }
+  if (key.startsWith('built_')) return el('i', {class: 'swatch', style: `border-left: 5px solid var(--c-${key})`});
   if (key === 'merge_point') return el('i', {class: 'swatch', style: `border: 3px double var(--c-${key})`});
-  if (key === 'duplicated') return el('i', {class: 'swatch', style: hatch(key)});
+  if (key === 'reads_all') return el('i', {class: 'swatch', style: `box-shadow: inset -5px 0 0 var(--c-${key})`});
+  if (key === 'duplicated') return el('i', {class: 'swatch', style: HATCH});
   return el('i', {class: 'swatch', style: `background: var(--c-${key})`});
-}
-
-function hatch(key) {
-  return `background-image: repeating-linear-gradient(135deg, transparent 0 5px, var(--c-${key}) 5px 7px)`;
 }
 
 function nodeStyle(placement) {
   const parts = [`background-color: var(--c-${placementKey(placement)})`];
-  if (placement.duplicated) parts.push(hatch('duplicated'));
+  if (placement.duplicated) parts.push(HATCH, 'padding-left: 14px');
+  if (placement.reads_all) parts.push('box-shadow: inset -5px 0 0 var(--c-reads_all)', 'padding-right: 12px');
   if (placement.merge_point) parts.push('border: 3px double var(--c-merge_point)');
   return parts.join('; ');
+}
+
+function nodeMarks(placement, node) {
+  const roots = node.root_of && node.root_of.length ? node.root_of.join(', ') : '';
+  return [
+    placement.data.kind === 'by_series' ? `×${placement.data.copies}` : null,
+    placement.data.kind === 'on_collector' ? 'on the collector' : null,
+    placement.reads_all ? `reads all ×${placement.reads_all}` : null,
+    placement.duplicated ? `dup ×${placement.duplicated.times}` : null,
+    placement.merge_point ? `merge: ${placement.merge_point}` : null,
+    roots ? `${roots} root` : null,
+    roots && placement.data.kind === 'by_time' ? `range queries: ≤${placement.data.steps_in_flight} steps in flight` : null,
+  ].filter(Boolean).join(' · ');
 }
 
 function render(view, legend) {
   document.head.append(el('style', {}, legendStyle(legend)));
   const nodes = new Map(view.nodes.map(node => [node.id, node]));
-  const tasks = new Map([...view.ingest.tasks, ...view.query.tasks].map(task => [task.id, task]));
 
   const queries = document.getElementById('queries');
   for (const query of view.queries) {
     queries.append(el('li', {}, el('span', {class: 'qname'}, query.name), el('code', {}, query.text)));
   }
   const legendBox = document.getElementById('legend');
-  for (const key of Object.keys(legend)) {
-    legendBox.append(el('span', {}, swatch(key), legend[key].label));
-  }
+  for (const key of Object.keys(legend)) legendBox.append(el('span', {}, swatch(key), legend[key].label));
 
   const details = document.getElementById('details');
   const show = (title, rows) => {
@@ -161,36 +198,28 @@ function render(view, legend) {
     ['shared', task.built ? '' : (task.shared ? 'yes: single flight' : 'no')],
     ['why', task.why],
   ];
-  let selected = null;
-  const select = (button, task, placement) => {
-    if (selected) selected.classList.remove('selected');
-    selected = button;
-    button.classList.add('selected');
-    const node = nodes.get(placement.node) || {};
-    show(`node ${placement.node}`, [
-      ['operator', `${node.operator || '?'}${node.metric ? ' ' + node.metric : ''}`],
-      ['root of', (node.root_of || []).join(', ')],
-      ['data parallelism', dataText(placement.data)],
-      ['merge point', placement.merge_point || ''],
-      ['duplicated', placement.duplicated ? `×${placement.duplicated.times}: ${placement.duplicated.why}` : ''],
-      ['mergeability by series', node.mergeability_by_series],
-      ['mergeability by time', node.mergeability_by_time],
-      ...taskRows(task),
-    ]);
-  };
 
   const lanes = document.getElementById('lanes');
-  // Parsed as HTML, an <svg> element gets the SVG namespace.
-  lanes.insertAdjacentHTML('beforeend', '<svg class="edges"></svg>');
-  const svg = lanes.lastElementChild;
+  const boxes = new Map();
   const buttons = new Map();
+  const channels = {};
+  let selection = null;
+  let draw = () => {};
+  const setSelection = (next, button) => {
+    for (const b of lanes.querySelectorAll('.selected')) b.classList.remove('selected');
+    if (button) button.classList.add('selected');
+    selection = next;
+    draw();
+  };
+
   const laneMeta = {
-    ingest: lane => [el('b', {}, 'ingest'), el('code', {}, `shards ${lane.shards}, close-time workers ${lane.close_time_workers}`), ` · ${lane.tasks.length ? LANE_TEXT[lane.kind] : 'no task'}`],
-    query: lane => [el('b', {}, 'query'), el('code', {}, `workers ${lane.workers}, data parallelism by time: ${lane.range_steps_in_flight} range steps in flight`), ` · ${lane.tasks.length ? LANE_TEXT[lane.kind] : 'no task'}`],
+    ingest: lane => [el('b', {}, 'ingest'), el('code', {}, `shards ${lane.shards}, close-time workers ${lane.close_time_workers}`)],
+    query: lane => [el('b', {}, 'query'), el('code', {}, `workers ${lane.workers}`),
+      lane.range_steps_in_flight > 1 ? el('div', {}, `range queries only: up to ${lane.range_steps_in_flight} steps in flight`) : null],
   };
   for (const name of ['ingest', 'query']) {
     const lane = view[name];
-    const box = el('div', {class: 'tasks'});
+    const row = el('div', {class: 'tasks'});
     for (const task of lane.tasks) {
       const key = builtKey(task);
       const border = key ? `border-left-color: var(--c-${key})` : 'border-left-color: var(--accent)';
@@ -198,90 +227,193 @@ function render(view, legend) {
         task.one_window_at_a_time ? '1 window at a time' : null,
         task.waits_for.length ? `waits for ${task.waits_for.join(', ')}` : null].filter(Boolean).join(' · ');
       const body = el('div', {class: 'task-body'});
-      const layers = [...new Set(task.nodes.map(p => p.layer))].sort((a, b) => b - a);
+      // Leaves first: data flows down.
+      const layers = [...new Set(task.nodes.map(p => p.layer))].sort((a, b) => a - b);
       for (const layer of layers) {
-        const row = el('div', {class: 'row'});
+        const layerRow = el('div', {class: 'row'});
         for (const placement of task.nodes.filter(p => p.layer === layer)) {
           const node = nodes.get(placement.node) || {};
-          const marks = [placement.data.kind === 'by_series' ? `×${placement.data.copies}` : null,
-            placement.duplicated ? `dup ×${placement.duplicated.times}` : null,
-            placement.merge_point ? `merge: ${placement.merge_point}` : null,
-            node.root_of && node.root_of.length ? `${node.root_of.join(', ')} root` : null,
-            node.root_of && node.root_of.length && placement.data.kind === 'by_time' ? `by time: ${placement.data.steps_in_flight} steps in flight` : null,
-          ].filter(Boolean).join(' · ');
+          const marks = nodeMarks(placement, node);
           const button = el('button', {class: 'node', style: nodeStyle(placement), title: dataText(placement.data)},
             `${placement.node} ${node.operator || '?'}${node.metric ? ' ' + node.metric : ''}`,
             marks ? el('span', {class: 'marks'}, marks) : null);
-          button.addEventListener('click', () => select(button, task, placement));
+          button.addEventListener('click', event => {
+            event.stopPropagation();
+            setSelection({task: task.id, node: placement.node}, button);
+            show(`node ${placement.node}`, [
+              ['operator', `${node.operator || '?'}${node.metric ? ' ' + node.metric : ''}`],
+              ['root of', (node.root_of || []).join(', ')],
+              ['data parallelism', dataText(placement.data)],
+              ['merge point', placement.merge_point || ''],
+              ['reads all', placement.reads_all ? `×${placement.reads_all}: each copy scans every sample of the window, keeps 1/${placement.reads_all}` : ''],
+              ['duplicated', placement.duplicated ? `×${placement.duplicated.times}: ${placement.duplicated.why}` : ''],
+              ['mergeability by series', node.mergeability_by_series],
+              ['mergeability by time', node.mergeability_by_time],
+              ...taskRows(task),
+            ]);
+          });
           buttons.set(`${task.id}/${placement.node}`, button);
-          row.append(button);
+          layerRow.append(button);
         }
-        body.append(row);
+        body.append(layerRow);
       }
       const head = el('button', {class: 'task-head'}, task.label, badges ? el('small', {}, badges) : null);
-      head.addEventListener('click', () => show(`task ${task.id}`, taskRows(task)));
-      box.append(el('div', {class: 'task', style: border}, head, body));
+      const box = el('div', {class: 'task', style: border}, head, body);
+      head.addEventListener('click', event => {
+        event.stopPropagation();
+        setSelection({task: task.id}, box);
+        show(`task ${task.id}`, taskRows(task));
+      });
+      boxes.set(task.id, box);
+      row.append(box);
     }
-    if (!lane.tasks.length) box.append(el('p', {class: 'lede'}, 'no task'));
-    lanes.append(el('section', {class: 'lane'}, el('div', {class: 'lane-meta'}, ...laneMeta[name](lane)), box));
+    if (!lane.tasks.length) row.append(el('p', {class: 'lede'}, 'no task'));
+    const meta = el('div', {class: 'lane-meta'}, ...laneMeta[name](lane),
+      el('div', {}, lane.tasks.length ? LANE_TEXT[lane.kind] : 'no task'));
+    channels[name] = el('div', {class: 'channel'});
+    lanes.append(el('section', {class: 'lane'}, meta, el('div', {class: 'lane-main'}, channels[name], row)));
   }
-  document.getElementById('footer').textContent = `${view.schema} · ${tasks.size} tasks · ${view.edges.length} edges`;
+  // Parsed as HTML, an <svg> element gets the SVG namespace.
+  lanes.insertAdjacentHTML('beforeend', '<svg class="edges"></svg>');
+  const svg = lanes.lastElementChild;
+  lanes.addEventListener('click', () => {
+    setSelection(null, null);
+    details.replaceChildren(el('h2', {}, 'Details'), el('p', {class: 'lede'}, 'Click a node or a task.'));
+  });
+  const groups = taskEdges(view.edges);
+  const lane = id => (id.startsWith('T') ? 'ingest' : 'query');
+  // A lane's own edges run in its channel; `via store` in the query lane's.
+  const channelOf = group => (group.kind === 'via_store' ? 'query' : lane(group.from));
+  const TRACK = 9;
+  for (const name of ['ingest', 'query']) {
+    const tracks = groups.filter(group => channelOf(group) === name).length;
+    channels[name].style.height = `${tracks ? (tracks + 1) * TRACK + 6 : 6}px`;
+  }
+  document.getElementById('footer').textContent = `${view.schema} · ${boxes.size} tasks · ${groups.length} edges between tasks (${view.edges.length} node-level)`;
 
-  const showWithin = document.getElementById('showWithin');
-  const draw = () => drawEdges(svg, lanes, view.edges, buttons, showWithin.checked);
-  showWithin.addEventListener('change', draw);
+  draw = () => drawEdges(svg, lanes, {view, groups, boxes, buttons, channels, channelOf, selection, TRACK});
   window.addEventListener('resize', draw);
   draw();
 }
 
-/** Draws every edge as a curve between its two node buttons. */
-function drawEdges(svg, container, edges, buttons, showWithin) {
-  const ns = svg.namespaceURI;
+function svgEl(svg, tag, attrs, style) {
+  const node = document.createElementNS(svg.namespaceURI, tag);
+  for (const [name, value] of Object.entries(attrs || {})) node.setAttribute(name, value);
+  Object.assign(node.style, style || {});
+  return node;
+}
+
+function strokeStyle(kind, faded) {
+  const key = lookup(EDGE_KEY, kind, 'edge kind');
+  return {
+    fill: 'none',
+    stroke: `var(--c-${key})`,
+    strokeWidth: kind === 'waits' ? '2.5' : '1.5',
+    strokeDasharray: kind === 'via_store' ? '6 4' : kind === 'duplicates' ? '2 3' : '',
+    opacity: faded ? '0.25' : '1',
+  };
+}
+
+/**
+ * Draws each task-level edge as an orthogonal path through its channel
+ * (box border to box border), then the selected node's or task's
+ * node-level edges.
+ */
+function drawEdges(svg, container, state) {
+  const {view, groups, boxes, buttons, channels, channelOf, selection, TRACK} = state;
   const origin = container.getBoundingClientRect();
+  const rect = element => {
+    const r = element.getBoundingClientRect();
+    return {left: r.left - origin.left, right: r.right - origin.left, top: r.top - origin.top,
+      bottom: r.bottom - origin.top, x: r.left - origin.left + r.width / 2, width: r.width};
+  };
   svg.replaceChildren();
-  const defs = document.createElementNS(ns, 'defs');
+  const defs = svgEl(svg, 'defs');
   for (const key of Object.values(EDGE_KEY)) {
-    const marker = document.createElementNS(ns, 'marker');
-    for (const [name, value] of Object.entries({id: `arrow-${key}`, viewBox: '0 0 10 10', refX: '9', refY: '5', markerWidth: '7', markerHeight: '7', orient: 'auto-start-reverse'})) {
-      marker.setAttribute(name, value);
-    }
-    const tip = document.createElementNS(ns, 'path');
-    tip.setAttribute('d', 'M0,0 L10,5 L0,10 z');
-    tip.style.fill = `var(--c-${key})`;
-    marker.append(tip);
+    const marker = svgEl(svg, 'marker', {id: `arrow-${key}`, viewBox: '0 0 10 10', refX: '9', refY: '5',
+      markerWidth: '7', markerHeight: '7', orient: 'auto-start-reverse'});
+    marker.append(svgEl(svg, 'path', {d: 'M0,0 L10,5 L0,10 z'}, {fill: `var(--c-${key})`}));
     defs.append(marker);
   }
   svg.append(defs);
-  for (const edge of edges) {
-    if (edge.kind === 'within' && !showWithin) continue;
+
+  // Where each group leaves and enters: a box's top, or (via store) the
+  // producing box's bottom. Ends on one side of a box are spread along it,
+  // ordered by the other end's position.
+  const ends = [];
+  for (const group of groups) {
+    group.fromSide = group.kind === 'via_store' ? 'bottom' : 'top';
+    ends.push({group, task: group.from, side: group.fromSide, other: group.to});
+    ends.push({group, task: group.to, side: 'top', other: group.from});
+  }
+  const bySide = new Map();
+  for (const end of ends) {
+    const id = `${end.task}/${end.side}`;
+    if (!bySide.has(id)) bySide.set(id, []);
+    bySide.get(id).push(end);
+  }
+  for (const list of bySide.values()) {
+    const box = boxes.get(list[0].task);
+    if (!box) continue;
+    const r = rect(box);
+    list.sort((a, b) => rect(boxes.get(a.other)).x - rect(boxes.get(b.other)).x);
+    list.forEach((end, i) => {
+      end.x = r.left + (r.width * (i + 1)) / (list.length + 1);
+      end.y = end.side === 'top' ? r.top : r.bottom;
+      if (end.task === end.group.from && end.side === end.group.fromSide) end.group.start = end;
+      else end.group.end = end;
+    });
+  }
+  // One track per group in its channel, the shortest spans nearest the boxes.
+  const selectedTask = selection && selection.task;
+  for (const name of Object.keys(channels)) {
+    const channel = rect(channels[name]);
+    const inChannel = groups.filter(group => channelOf(group) === name && group.start && group.end)
+      .sort((a, b) => Math.abs(b.start.x - b.end.x) - Math.abs(a.start.x - a.end.x));
+    inChannel.forEach((group, i) => {
+      const y = channel.top + TRACK * (i + 1);
+      const {start, end} = group;
+      const faded = selectedTask != null && group.from !== selectedTask && group.to !== selectedTask;
+      const path = svgEl(svg, 'path', {d: `M${start.x},${start.y} V${y} H${end.x} V${end.y}`,
+        'marker-end': `url(#arrow-${EDGE_KEY[group.kind]})`}, strokeStyle(group.kind, faded));
+      svg.append(path);
+      if (group.count > 1) {
+        const label = svgEl(svg, 'text', {x: String((start.x + end.x) / 2), y: String(y - 2), 'text-anchor': 'middle'},
+          {fill: `var(--c-${EDGE_KEY[group.kind]})`, fontSize: '11px', opacity: faded ? '0.25' : '1'});
+        label.textContent = `×${group.count}`;
+        svg.append(label);
+      }
+    });
+  }
+
+  // Node-level edges of the selection only.
+  if (!selection) return;
+  for (const edge of view.edges) {
+    const touches = selection.node == null
+      ? edge.from.task === selection.task || edge.to.task === selection.task
+      : (edge.from.task === selection.task && edge.from.node === selection.node)
+        || (edge.to.task === selection.task && edge.to.node === selection.node);
+    if (!touches) continue;
     const from = buttons.get(`${edge.from.task}/${edge.from.node}`);
     const to = buttons.get(`${edge.to.task}/${edge.to.node}`);
     if (!from || !to) continue;
-    const a = from.getBoundingClientRect();
-    const b = to.getBoundingClientRect();
-    const ax = a.left + a.width / 2 - origin.left;
-    const bx = b.left + b.width / 2 - origin.left;
-    let ay; let by;
-    if (b.bottom <= a.top) { ay = a.top - origin.top; by = b.bottom - origin.top; }
-    else if (b.top >= a.bottom) { ay = a.bottom - origin.top; by = b.top - origin.top; }
-    else { ay = a.top + a.height / 2 - origin.top; by = b.top + b.height / 2 - origin.top; }
-    const bend = Math.max(20, Math.abs(by - ay) / 2);
+    const a = rect(from);
+    const b = rect(to);
+    // Data flows down: from the producer's bottom to the reader's top, or
+    // side by side when they share a row.
+    let ay = a.bottom; let by = b.top;
+    if (b.bottom <= a.top) { ay = a.top; by = b.bottom; }
+    else if (b.top < a.bottom) { ay = (a.top + a.bottom) / 2; by = (b.top + b.bottom) / 2; }
+    const bend = Math.max(16, Math.abs(by - ay) / 2);
     const dir = by < ay ? -1 : 1;
-    const path = document.createElementNS(ns, 'path');
-    path.setAttribute('d', `M${ax},${ay} C${ax},${ay + dir * bend} ${bx},${by - dir * bend} ${bx},${by}`);
-    const key = edgeKey(edge);
-    path.style.fill = 'none';
-    path.style.stroke = `var(--c-${key})`;
-    path.style.strokeWidth = edge.kind === 'waits' ? '2.5' : '1.5';
-    if (edge.kind === 'via_store') path.style.strokeDasharray = '6 4';
-    if (edge.kind === 'duplicates') path.style.strokeDasharray = '2 3';
-    path.setAttribute('marker-end', `url(#arrow-${key})`);
-    svg.append(path);
+    svg.append(svgEl(svg, 'path', {
+      d: `M${a.x},${ay} C${a.x},${ay + dir * bend} ${b.x},${by - dir * bend} ${b.x},${by}`,
+      'marker-end': `url(#arrow-${EDGE_KEY[edge.kind]})`}, strokeStyle(edge.kind, false)));
   }
 }
 
 if (typeof module === 'object' && module.exports) {
-  module.exports = {DATA_KEY, BUILT_KEY, EDGE_KEY, placementKey, placementKeys, builtKey, edgeKey, legendColor};
+  module.exports = {DATA_KEY, BUILT_KEY, EDGE_KEY, placementKey, placementKeys, builtKey, edgeKey, legendColor, taskEdges};
 } else {
   render(JSON.parse(document.getElementById('view-data').textContent),
     JSON.parse(document.getElementById('legend-data').textContent));
