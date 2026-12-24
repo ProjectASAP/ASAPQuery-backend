@@ -131,6 +131,32 @@ not `otlp`). The crate-graph test checks both rules.
   (`eval/.gitignore`).
   Private workloads and anything derived from them never go into `eval/`.
 
+### What each folder holds
+
+| Path | Holds |
+|---|---|
+| `bins/asapdb-cli/` | package `asapdb-cli`: the `planner` executable: workload → plan file, and the collector's views file |
+| `crates/core/planner/` | package `planner` (library): workload → `asap-planner` → plan |
+| `crates/common/` | package `common`: the types no single crate owns (the installed plan, `holds_order_sensitive_state`); the query boundary's types live in `query_engine`, the ingest boundary's in `ingest_engine` |
+| `bins/asapdb-server/` | package `asapdb-server`: the `data_plane` executable: its CLI, the wiring of the storage, engines and adapters, the plan install, and the status, readiness, event-time barrier and `/metrics` routes |
+| `integration-tests/` | package `integration-tests`: the end-to-end tests, their workloads, and the crate-graph check |
+| `examples/` | package `examples`: runnable examples (`remote_write_load`, a Remote Write load generator) |
+| `crates/core/data-plane/ingest-engine/` | package `ingest-engine`: ingest shards, the ingest coordinator, push pipelines and the precompute pool, the declared-sign check, back-pressure, and forward mode's delivery to the raw store; owns the ingest boundary (`SampleBuilder`, the collector view metrics) |
+| `crates/core/data-plane/query-engine/` | package `query-engine`: `QueryEngine` (matches a query to the plan's roots, answers it on the query workers, decides how an unanswered query falls back), SQL window matching, the result cache; owns the query boundary (`QueryRequest`, `QueryResult`, `FallbackClient`) |
+| `crates/core/data-plane/storage-engine/` | package `storage-engine`: raw samples and views in memory, the view cache, segments, persistence and the persist threads |
+| `crates/self-instrumentation/` | package `self-instrumentation`: the backend's measurements of itself, and their `/metrics` text |
+| `crates/benchmarks/` | the backend alone: `micro/` benchmarks (examples of `asapdb-server`) and `scripts/` |
+| `crates/adapters/ingest-prometheus-remote-write/` | package `ingest-prometheus-remote-write`: Remote Write v1 decoding and validation, `POST /api/v1/write` (and forward mode's tee to the raw store); its protobuf reader, series cache and replies also serve the other ingest adapters |
+| `crates/adapters/ingest-victoriametrics-remote-write/` | package `ingest-victoriametrics-remote-write`: VictoriaMetrics Remote Write (the Remote Write protobuf, zstd-compressed), `POST /api/v1/import` |
+| `crates/adapters/ingest-file/` | package `ingest-file`: CSV and JSON-lines files read into samples, with ASAPQuery's file ingest options, `--ingest-file` |
+| `crates/adapters/ingest-otlp/` | package `ingest-otlp`: OTLP metrics decoding into samples, the OTLP replies, `POST /v1/metrics`, and the OTLP/gRPC `MetricsService` |
+| `crates/adapters/query-clickhouse-http/` | package `query-clickhouse-http`: the `query` parameter, TabSeparated bodies and the fallback client of a ClickHouse server, `/clickhouse/query` and `/clickhouse/ping` |
+| `crates/adapters/query-prometheus-http/` | package `query-prometheus-http`: query parameters, response bodies and the fallback client of a Prometheus-compatible server, `/api/v1/query` and `/api/v1/query_range` (and forward mode's proxy of other paths) |
+| `eval/` | comparisons with other systems and the live demo; see [eval/README.md](../../eval/README.md) |
+| `deployment/` | the backend's Docker image (`Dockerfile`) and Compose file; `monitoring/`: Prometheus, node- and process-exporter, Grafana provisioning and screenshots for the comparisons, from Docker images or pinned release binaries (`fetch_binaries.sh`) |
+| `docs/` | design documents, `running.md`, `execution.md` and `examples/` workloads |
+| `scripts/` | CI and the Planner dependency updater |
+
 ## Boundaries
 
 ### Planner and backend responsibilities
