@@ -146,18 +146,19 @@ pub struct EngineOptions {
     /// in the heap.
     #[doc(hidden)]
     pub unpersistable_views: Vec<PhysicalASAPNodeId>,
-    /// How the views of a closed window are built.
+    /// Whether tasks may be built as samples arrive (an input of the
+    /// parallelism plan).
     pub precompute_mode: PrecomputeMode,
-    /// Push mode: how each shard coalesces samples into morsels before
-    /// folding them.
+    /// For tasks built as samples arrive: how each shard coalesces samples
+    /// into morsels before folding them.
     pub push_batching: ingest_engine::push::MorselBatching,
-    /// Push mode: bytes of open-window state all shards may hold together.
-    /// Over it, nothing waits: while some group has an older window open
+    /// For tasks built as samples arrive: bytes of open-window state all
+    /// shards may hold together. Over it, nothing waits: while some group has an older window open
     /// (whose seal will free memory) the state is kept; otherwise a shard
     /// fails its largest open window. `None`: no limit.
     pub precompute_memory_budget_bytes: Option<u64>,
-    /// For tests, push mode: the combine of the window ending at this time
-    /// (ms) panics.
+    /// For tests, a task built as samples arrive: the combine of the window
+    /// ending at this time (ms) panics.
     #[doc(hidden)]
     pub panic_in_combine_of_window_end_ms: Option<i64>,
     /// For tests: the wall clock ingestion reads, set by the test.

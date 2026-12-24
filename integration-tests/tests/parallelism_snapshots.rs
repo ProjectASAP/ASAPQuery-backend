@@ -23,7 +23,7 @@
 //!
 //! Everything but the query worker count is read from what the engine
 //! exposes: its measurements (the refresh groups it runs, the close-time
-//! workers and shards, and how many parts a window is split into) and its
+//! workers, the shard threads, and how many parts a window is split into) and its
 //! install log (each group's split, serial and read groups; which groups
 //! the probe lets build as samples arrive; the shared query-time nodes).
 //! The snapshots also pin the Planner's output (node ids, groups): a
@@ -280,14 +280,7 @@ fn installed(plan: &InstallablePlan, collector_views: &BTreeSet<usize>, config: 
         })
         .collect();
     let close_time_workers = metrics.precompute_threads.load(Ordering::Relaxed);
-    // Only with a task built as samples arrive does the engine measure
-    // per shard. With building as samples arrive allowed and no such
-    // task, its shards are the input's.
-    let shards = match &metrics.push {
-        Some(push) => push.open_instances.len().to_string(),
-        None if config.build_as_samples_arrive => config.ingest_threads.to_string(),
-        None => format!("{} (input)", config.ingest_threads),
-    };
+    let shards = handle.ingest().shard_count();
     writeln!(
         out,
         "ingest: shards {shards}, close-time workers {close_time_workers}"
@@ -623,14 +616,8 @@ fn planned_ingest(
     let mut out = String::new();
     writeln!(
         out,
-        "ingest: shards {}{}, close-time workers {}",
-        parallelism.shards,
-        if config.build_as_samples_arrive {
-            ""
-        } else {
-            " (input)"
-        },
-        parallelism.close_time_workers
+        "ingest: shards {}, close-time workers {}",
+        parallelism.shards, parallelism.close_time_workers
     )
     .unwrap();
     for (index, task) in parallelism.tasks.iter().enumerate() {

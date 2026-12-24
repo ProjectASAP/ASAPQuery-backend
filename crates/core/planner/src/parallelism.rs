@@ -8,22 +8,25 @@
 //! server's flags, and no rule reads a cost. Where ASAPPlanner's operator
 //! mergeability ([`mergeability`]) gives the same answer as those rules, the
 //! rule asks it; the other operators keep the rule they had (listed at
-//! [`computes_each_series_alone`], [`carries_state_across_windows`] and
-//! [`holds_order_sensitive_state`]).
+//! [`common::computes_each_series_alone`], [`carries_state_across_windows`]
+//! and [`holds_order_sensitive_state`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use asap_planner::InstallablePlan;
 use asap_types::ir::operator::arguments::Source;
 use asap_types::ir::operator::{mergeability, Mergeability, NotMergeableReason, PartitionKey};
-use asap_types::ir::schema::{Schema, PROMQL_SERIES_IDENTITY};
+use asap_types::ir::schema::Schema;
 use asap_types::ir::{ASAPOp, NonASAPOp, Operator};
 use asap_types::plan::materialized_view::{
     IngestionRefresh, IngestionRefreshGroup, MaterializedView,
 };
 use asap_types::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_types::plan::time_window::{windows_computed_from, TimeWindow};
-use common::{BuildTiming, DataParallelism, IngestParallelism, IngestTask, ParallelismPlan};
+use common::{
+    computes_each_series_alone, BuildTiming, DataParallelism, IngestParallelism, IngestTask,
+    ParallelismPlan,
+};
 
 /// What the parallelism plan is decided for: the deployment's threads and
 /// switches (the server's flags).
@@ -212,39 +215,6 @@ fn scans_exactly_its_window(index: &DagIndex, group: &IngestionRefreshGroup) -> 
             windows_computed_from(index.dag, view)
                 .is_some_and(|windows| windows.iter().all(|w| *w == window))
         })
-}
-
-/// Whether `operator` computes each series' rows from that series' input
-/// rows alone, so a run over a subset of the series yields exactly those
-/// series' rows. For a summary build, ASAPPlanner's mergeability by series
-/// (`Concatenate`: a per-entity build). Narrower than mergeability for the
-/// rest, as before:
-///
-/// - a `Scan` only of a time series that keeps the series identity (the
-///   column copies are partitioned by); mergeability concatenates every
-///   `Scan`;
-/// - a `Filter` always, also one whose predicate reads a subquery, which
-///   mergeability does not merge (`ReadsWholeSubplan`);
-/// - no other operator, where mergeability concatenates `Project`,
-///   `TimeRange`, `TimeShift`, `TimeRangeCover`, a per-series `Aggregate`,
-///   `SummaryMergeWindows`, a one-input `SummaryMerge`, `SummaryEstimate`
-///   and `FinalizeExactAccumulator`, among others.
-fn computes_each_series_alone(operator: &Operator<PhysicalASAPNodeId>, schema: &Schema) -> bool {
-    match operator {
-        Operator::NonASAP(NonASAPOp::Scan {
-            source: Source::TimeSeries { .. },
-            schema,
-            ..
-        }) => schema
-            .fields
-            .iter()
-            .any(|field| field.name == PROMQL_SERIES_IDENTITY),
-        Operator::NonASAP(NonASAPOp::Filter { .. }) => true,
-        Operator::ASAP(ASAPOp::SummaryAgg { .. } | ASAPOp::SummaryTumblingWindowChain { .. }) => {
-            mergeability(operator, schema, PartitionKey::BySeries) == Mergeability::Concatenate
-        }
-        _ => false,
-    }
 }
 
 /// Whether `operator` may carry state from one window's run to the next.

@@ -40,7 +40,7 @@ use asap_executor::planner::plan::physical_asap_dag::PhysicalASAPNodeId;
 use asap_executor::planner::workload::DataWorkload;
 use asap_executor::runtime::Limits;
 use asap_executor::values::Batch;
-use common::{BuildTiming, IngestParallelism, InstallError, InstalledPlan};
+use common::{BuildTiming, DataParallelism, IngestParallelism, InstallError, InstalledPlan};
 use self_instrumentation::{Metrics, PushMetrics, Timer};
 use storage_engine::{
     note_started, serve_view_cache, CompressedPanes, PanesToCompress, PersistBacklog,
@@ -520,6 +520,12 @@ pub struct InstalledPrecompute {
 }
 
 impl InstalledPrecompute {
+    /// For tests: the ingest shard threads it runs.
+    #[doc(hidden)]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
     /// Bytes of the published views' rows ([`ViewStore::bytes`]), walked
     /// when asked rather than after every commit.
     pub fn view_bytes(&self) -> u64 {
@@ -562,6 +568,22 @@ impl InstalledPrecompute {
             .iter()
             .map(|task| task.built == BuildTiming::AsSamplesArrive)
             .collect();
+        // A task built as samples arrive has one copy per shard: each shard
+        // folds the samples routed to it.
+        if let Some((index, task)) = parallelism.tasks.iter().enumerate().find(|(_, task)| {
+            task.built == BuildTiming::AsSamplesArrive
+                && task.data_parallelism
+                    != (DataParallelism::BySeries {
+                        copies: parallelism.shards,
+                    })
+        }) {
+            anyhow::bail!(
+                "the parallelism plan builds task {index} (views {:?}) as samples arrive with {:?}, not one per shard ({} shards)",
+                task.views,
+                task.data_parallelism,
+                parallelism.shards
+            );
+        }
         let push_groups: Vec<Option<PushGroup>> = crate::push::probe(
             &precompute,
             &as_samples_arrive,
@@ -3601,27 +3623,215 @@ mod tests {
         assert_eq!(stored[0], stored[1]);
     }
 
-    /// The ingest engine executes the parallelism plan but checks the tasks
-    /// it builds as samples arrive: a plan building a window chain's wider
-    /// level (which reads the narrower level's views, no samples) as
-    /// samples arrive is refused at install, as is one whose tasks leave
-    /// out a view.
+    /// The plan of `query`, evaluated every 10 s at `phase_ms` over the gauge
+    /// `data` (one series, a sample a second), keeping no raw data; SQL
+    /// (`clickhouse_sql`, over the table `data` with label `job`) when `sql`.
+    fn plan_at_phase(query: &str, phase_ms: i64, sql: bool) -> InstallablePlan {
+        let language = if sql {
+            serde_json::json!({"sql": "clickhouse_sql"})
+        } else {
+            serde_json::json!("promql")
+        };
+        let workload = serde_json::from_value(serde_json::json!({
+            "query_workload": {"language": language, "repeating_queries": [{
+                "query": query,
+                "demand": {"fixed_interval_at": {"interval": 10000, "evaluation_phase": phase_ms}},
+                "requirements": {},
+                "predictability": {"predictable": {"known_at": null}},
+            }]},
+            "data_workload": {"arrival": {"ingesting": {"rows_per_second": 1.0}},
+              "sources": {"data": {"series_count": 1, "sample_interval": 1000,
+                "metric_type": "gauge", "column_signs": {"value": "non_negative"}}}},
+        }))
+        .unwrap();
+        let mut inputs = planner::DeploymentInputs::default();
+        inputs.deployment_capabilities.raw_data_retained = false;
+        if sql {
+            inputs.sql_tables = vec![planner::SqlTable {
+                name: "data".into(),
+                time_column: "time".into(),
+                label_columns: vec!["job".into()],
+            }];
+        }
+        planner::plan_workload(&workload, &inputs).unwrap().0
+    }
+
+    /// The ingest engine executes the parallelism plan but checks it at
+    /// install: each case below is a plan the planner produced, changed by
+    /// hand into one the engine must not run, and the install is refused
+    /// with the reason named.
     #[test]
     fn install_refuses_a_plan_its_checks_disagree_with() {
-        let plan = plan_of(&[("max_over_time(data[10m])", 61_000)], &["data"]);
-        let mut installed = installed_plan(1, plan, true);
-        let tasks = &mut installed.parallelism.ingest.tasks;
-        assert!(
-            tasks.len() > 1 && !tasks[1].waits_for.is_empty(),
-            "{tasks:?}"
-        );
-        tasks[1].built = BuildTiming::AsSamplesArrive;
-        let error = engine().install(&installed).unwrap_err();
-        assert!(error.message.contains("as samples arrive"), "{error}");
+        // A 1 s chain (task 0) and a 60 s level over it (task 1, reads
+        // task 0's view); task 0 is built as samples arrive, ×2.
+        let chain = || {
+            installed_plan(
+                1,
+                plan_of(&[("max_over_time(data[10m])", 61_000)], &["data"]),
+                true,
+            )
+        };
+        fn as_samples_arrive(task: &mut common::IngestTask) {
+            task.built = BuildTiming::AsSamplesArrive;
+            task.data_parallelism = common::DataParallelism::BySeries { copies: 2 };
+        }
+        type Change = Box<dyn Fn(&mut Vec<common::IngestTask>)>;
+        let cases: Vec<(&str, InstalledPlan, Change, &str)> = vec![
+            (
+                "a task reading another task's views built as samples arrive",
+                chain(),
+                Box::new(|tasks| as_samples_arrive(&mut tasks[1])),
+                "reads other tasks' views",
+            ),
+            (
+                "an order-sensitive task (a counter's rate) built as samples arrive",
+                installed_plan(1, plan_at_phase("rate(data[10s])", 0, false), true),
+                Box::new(|tasks| as_samples_arrive(&mut tasks[0])),
+                "order-sensitive",
+            ),
+            (
+                "a task whose windows run one at a time built as samples arrive",
+                chain(),
+                Box::new(|tasks| tasks[0].one_window_at_a_time = true),
+                "one window at a time",
+            ),
+            (
+                "built as samples arrive with copies other than the shards",
+                chain(),
+                Box::new(|tasks| {
+                    tasks[0].data_parallelism = DataParallelism::BySeries { copies: 3 }
+                }),
+                "not one per shard",
+            ),
+            (
+                "a task that sums series split by series",
+                installed_plan(
+                    1,
+                    plan_at_phase(
+                        "SELECT job, SUM(value) FROM data WHERE time BETWEEN DATEADD(s, -10, NOW()) AND NOW() GROUP BY job",
+                        0,
+                        true,
+                    ),
+                    false,
+                ),
+                Box::new(|tasks| {
+                    tasks[0].data_parallelism = DataParallelism::BySeries { copies: 2 }
+                }),
+                "combines series",
+            ),
+            (
+                "a task that does not wait for the task whose views it reads",
+                chain(),
+                Box::new(|tasks| tasks[1].waits_for.clear()),
+                "reads the views of tasks [0]",
+            ),
+            (
+                "a task waiting for a later task",
+                chain(),
+                Box::new(|tasks| tasks[0].waits_for = vec![1]),
+                "not before it",
+            ),
+            (
+                "a task mixing views of different refresh windows",
+                chain(),
+                Box::new(|tasks| {
+                    let level = tasks.remove(1);
+                    tasks[0].views.extend(level.views);
+                }),
+                "different refreshes",
+            ),
+            (
+                "a view run by two tasks",
+                chain(),
+                Box::new(|tasks| {
+                    let view = tasks[0].views[0];
+                    tasks[1].views.push(view);
+                }),
+                "another task runs",
+            ),
+            (
+                "a view no task runs",
+                chain(),
+                Box::new(|tasks| {
+                    tasks.pop();
+                }),
+                "runs no task for view",
+            ),
+            (
+                "a task's nodes missing a node its views are computed from",
+                chain(),
+                Box::new(|tasks| {
+                    let views = tasks[0].views.clone();
+                    tasks[0].nodes.retain(|node| views.contains(node));
+                }),
+                "neither in it nor another task's view",
+            ),
+            (
+                "the collector building views the collector does not",
+                chain(),
+                Box::new(|tasks| {
+                    tasks[0].built = BuildTiming::ByCollector;
+                    tasks[0].data_parallelism = DataParallelism::None;
+                }),
+                "collector build views",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (case, mut installed, change, refusal) in cases {
+            change(&mut installed.parallelism.ingest.tasks);
+            match engine().install(&installed) {
+                Ok(()) => wrong.push(format!("{case}: installed")),
+                Err(error) if !error.message.contains(refusal) => {
+                    wrong.push(format!("{case}: refused for another reason: {error}"))
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 
-        installed.parallelism.ingest.tasks.pop();
-        let error = engine().install(&installed).unwrap_err();
-        assert!(error.message.contains("runs no task for view"), "{error}");
+    /// A collector view's windows must end on multiples of their width, as
+    /// a collector state's do: a collector task over windows ending 2.5 s
+    /// past each multiple of 5 s is refused at install.
+    #[test]
+    fn install_refuses_a_collector_task_off_width_multiples() {
+        use asap_executor::planner::plan::materialized_view::{IngestionRefresh, RefreshWindow};
+        let plan = one_query_plan("sum_over_time(data[1m])", false);
+        let views = plan.materialized_views().unwrap();
+        let collector = CollectorViewOptions {
+            views: BTreeSet::from([views[0].node_id]),
+            ..CollectorViewOptions::default()
+        };
+        let inputs = ParallelismInputs {
+            collector_views: collector.views.clone(),
+            ..ParallelismInputs::default()
+        };
+        let tasks = plan_parallelism(&plan, &inputs).unwrap().ingest.tasks;
+        let mut groups = plan.ingestion_refresh_groups().unwrap();
+        for group in &mut groups {
+            let IngestionRefresh::Periodic(window) = group.refresh else {
+                panic!("{:?}", group.refresh);
+            };
+            group.refresh = IngestionRefresh::Periodic(RefreshWindow {
+                phase_ms: window.width_ms / 2,
+                ..window
+            });
+        }
+        let error = Ingestion::new(
+            &plan.dag,
+            &views,
+            groups,
+            &tasks,
+            IngestionOptions::default(),
+            Limits { max_bytes: 1 << 30 },
+            &collector,
+        )
+        .err()
+        .expect("refused");
+        assert!(
+            error.to_string().contains("multiples of their width"),
+            "{error}"
+        );
     }
 
     /// One sample of `metric` a second from `from_s` through `to_s`.

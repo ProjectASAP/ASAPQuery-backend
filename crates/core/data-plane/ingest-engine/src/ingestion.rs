@@ -349,12 +349,24 @@ impl Ingestion {
         }
         let index = DagIndex::new(dag);
         let groups = refresh_groups_of_tasks(groups, tasks)?;
+        let task_of: HashMap<PhysicalASAPNodeId, usize> = tasks
+            .iter()
+            .enumerate()
+            .flat_map(|(index, task)| task.views.iter().map(move |&view| (view, index)))
+            .collect();
         let mut runs = Vec::new();
         let mut clocks = Vec::new();
         let mut graph = RefreshTaskGraph::default();
         for (group, task) in groups.into_iter().zip(tasks) {
             let from_collector = task.built == BuildTiming::ByCollector;
             let ids: Vec<PhysicalASAPNodeId> = group.views.iter().map(|v| v.node_id).collect();
+            // A plan is refused with this message prefix and `why`.
+            let refused = |why: String| {
+                IngestionError::Unsupported(format!(
+                    "the parallelism plan's task {} (views {ids:?}) {why}",
+                    clocks.len()
+                ))
+            };
             let window = match group.refresh {
                 IngestionRefresh::Periodic(window) => window,
                 IngestionRefresh::Once(_) => {
@@ -383,8 +395,45 @@ impl Ingestion {
                 .cloned()
                 .collect();
             if let Some(later) = task.waits_for.iter().find(|&&t| t >= clocks.len()) {
+                return Err(refused(format!("waits for task {later}, not before it")));
+            }
+            let reads_tasks: BTreeSet<usize> = read
+                .iter()
+                .filter_map(|id| task_of.get(id).copied())
+                .collect();
+            if task.waits_for.iter().copied().collect::<BTreeSet<_>>() != reads_tasks {
+                return Err(refused(format!(
+                    "waits for tasks {:?}, but reads the views of tasks {:?}",
+                    task.waits_for,
+                    reads_tasks.into_iter().collect::<Vec<_>>()
+                )));
+            }
+            // Its nodes are the views and every node below them down to the
+            // views it reads: each input of a node is one of its nodes or a
+            // view it reads.
+            let nodes: BTreeSet<PhysicalASAPNodeId> = task.nodes.iter().copied().collect();
+            if let Some(&view) = ids.iter().find(|view| !nodes.contains(view)) {
+                return Err(refused(format!(
+                    "does not list its view {view} among its nodes"
+                )));
+            }
+            if !from_collector {
+                if let Some(missing) = nodes
+                    .iter()
+                    .flat_map(|&node| index.inputs_of(node))
+                    .find(|input| !nodes.contains(input) && !read.contains(input))
+                {
+                    return Err(refused(format!(
+                        "reads node {missing}, which is neither in it nor another task's view"
+                    )));
+                }
+            }
+            if from_collector
+                && !matches!(group.refresh, IngestionRefresh::Periodic(window) if window.phase_ms == 0)
+            {
                 return Err(IngestionError::Unsupported(format!(
-                    "the parallelism plan's task of views {ids:?} waits for task {later}, not before it"
+                    "collector view {:?}: its windows do not end on multiples of their width",
+                    ids
                 )));
             }
             graph.reads.push(task.waits_for.clone());
@@ -417,7 +466,7 @@ impl Ingestion {
                 (BTreeSet::new(), BTreeSet::new())
             } else {
                 (
-                    index.metrics_below(&ids, &read),
+                    storage_engine::store::scanned_metrics(nodes.iter().map(|id| index.nodes[id])),
                     index.metrics_below(&ids, &collector.views),
                 )
             };
@@ -433,6 +482,35 @@ impl Ingestion {
                     .output_schema(id as u64)
                     .is_ok_and(|schema| common::holds_order_sensitive_state(&schema))
             });
+            // What the planner checked before building a task as samples
+            // arrive, or splitting it by series, checked again on the
+            // compiled plan: a disagreement refuses the plan.
+            if task.built == BuildTiming::AsSamplesArrive {
+                let why = match () {
+                    _ if !read.is_empty() => Some("reads other tasks' views"),
+                    _ if task.one_window_at_a_time => Some("runs one window at a time"),
+                    _ if recomputes => Some("is order-sensitive, computed again on late data"),
+                    _ => None,
+                };
+                if let Some(why) = why {
+                    return Err(refused(format!("is built as samples arrive, but {why}")));
+                }
+            }
+            if matches!(task.data_parallelism, DataParallelism::BySeries { .. }) {
+                if !read.is_empty() {
+                    return Err(refused(
+                        "is split by series, but reads other tasks' views".into(),
+                    ));
+                }
+                if let Some(node) = nodes.iter().find(|&&id| {
+                    let node = index.nodes[&id];
+                    !common::computes_each_series_alone(&node.payload, &node.output_schema)
+                }) {
+                    return Err(refused(format!(
+                        "is split by series, but node {node} combines series"
+                    )));
+                }
+            }
             runs.push(RefreshGroupRun {
                 views,
                 compiled,
@@ -1996,6 +2074,11 @@ impl<'a> DagIndex<'a> {
         }
     }
 
+    /// The nodes `id` reads.
+    fn inputs_of(&self, id: PhysicalASAPNodeId) -> impl Iterator<Item = PhysicalASAPNodeId> + '_ {
+        self.inputs.get(&id).into_iter().flatten().copied()
+    }
+
     /// The nodes reachable down from `from`, not passing a node of
     /// `stop_at` (other than `from` itself).
     fn below(
@@ -2094,6 +2177,12 @@ fn refresh_groups_of_tasks(
                     "the parallelism plan runs view {id}, which no refresh group refreshes or another task runs"
                 ))
             })?;
+            if refresh.is_some_and(|refresh| refresh != view_refresh) {
+                return Err(IngestionError::Unsupported(format!(
+                    "the parallelism plan's task of views {:?} mixes views of different refreshes",
+                    task.views
+                )));
+            }
             refresh = Some(view_refresh);
             views.push(view);
         }

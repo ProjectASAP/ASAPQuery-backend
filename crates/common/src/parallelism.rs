@@ -13,6 +13,10 @@
 //! closes) is not a kind of parallelism; it is a separate attribute
 //! ([`BuildTiming`]).
 
+use asap_types::ir::operator::arguments::Source;
+use asap_types::ir::operator::{mergeability, Mergeability, PartitionKey};
+use asap_types::ir::schema::{Schema, PROMQL_SERIES_IDENTITY};
+use asap_types::ir::{ASAPOp, NonASAPOp, Operator};
 use asap_types::plan::physical_asap_dag::PhysicalASAPNodeId;
 
 /// The parallelism of one installed plan.
@@ -83,4 +87,73 @@ pub enum BuildTiming {
     WhenWindowCloses,
     /// By the collector: the task stages the collector's states.
     ByCollector,
+}
+
+/// Whether `operator` (of output `schema`) computes each series' rows from
+/// that series' input rows alone, so a copy over a subset of the series
+/// yields exactly those series' rows. The one rule the planner splits a task
+/// by series with and the ingest engine checks a plan's `BySeries` tasks
+/// against.
+///
+/// ASAPPlanner's mergeability by series must be `Concatenate` (so no node
+/// whose scalar expressions read another operator's output is split), and
+/// the operator one of a narrower list, as before mergeability existed: a
+/// `Scan` of a time series that keeps the series identity (the column copies
+/// are partitioned by), a `Filter`, and a per-entity summary build.
+/// Mergeability also concatenates other operators (`TimeRange`, a
+/// per-series `Aggregate`, `SummaryMergeWindows`, …); those stay unsplit
+/// (#1020).
+pub fn computes_each_series_alone<C>(operator: &Operator<C>, schema: &Schema) -> bool {
+    let listed = match operator {
+        Operator::NonASAP(NonASAPOp::Scan {
+            source: Source::TimeSeries { .. },
+            schema,
+            ..
+        }) => schema
+            .fields
+            .iter()
+            .any(|field| field.name == PROMQL_SERIES_IDENTITY),
+        Operator::NonASAP(NonASAPOp::Filter { .. })
+        | Operator::ASAP(ASAPOp::SummaryAgg { .. } | ASAPOp::SummaryTumblingWindowChain { .. }) => {
+            true
+        }
+        _ => false,
+    };
+    listed && mergeability(operator, schema, PartitionKey::BySeries) == Mergeability::Concatenate
+}
+
+#[cfg(test)]
+mod tests {
+    use asap_types::ir::scalar::CompareOpKind;
+    use asap_types::ir::schema::{DataType, Field};
+    use asap_types::ir::{ExprSemantics, Predicate, ScalarExpr};
+
+    use super::*;
+
+    /// A filter whose predicate reads another operator's whole output
+    /// (`x > scalar(y)`) is not split by series: a copy would see only its
+    /// own series of `y`. The same filter with a plain predicate is.
+    #[test]
+    fn a_filter_reading_another_operator_is_not_split_by_series() {
+        let schema = Schema::new(vec![Field::plain("value", DataType::Float64, false)]);
+        let filter = |right: ScalarExpr<usize>| {
+            Operator::NonASAP(NonASAPOp::Filter {
+                pred: Predicate(ScalarExpr::Compare {
+                    left: Box::new(ScalarExpr::Column(0)),
+                    op: CompareOpKind::Gt,
+                    right: Box::new(right),
+                    semantics: ExprSemantics::Promql,
+                }),
+                child: 0,
+            })
+        };
+        assert!(!computes_each_series_alone(
+            &filter(ScalarExpr::PromqlScalarFromVector(1)),
+            &schema
+        ));
+        assert!(computes_each_series_alone(
+            &filter(ScalarExpr::Column(0)),
+            &schema
+        ));
+    }
 }
