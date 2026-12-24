@@ -72,6 +72,26 @@ impl Default for ParallelismInputs {
     }
 }
 
+impl ParallelismInputs {
+    /// The server's defaults on a host with `cores` cores: a quarter of
+    /// the cores (at least 1) for shards, a quarter (1 to 4) for close-time
+    /// workers, one query worker per core, building as samples arrive
+    /// allowed (`--precompute-mode push`), query-time nodes shared, no
+    /// collector views. 16 cores: 4 shards, 4 close-time workers, 16 query
+    /// workers.
+    pub fn defaults_for_cores(cores: u32) -> Self {
+        let cores = cores.max(1);
+        Self {
+            ingest_shards: (cores / 4).max(1),
+            close_time_workers: (cores / 4).clamp(1, 4),
+            build_as_samples_arrive: true,
+            collector_views: BTreeSet::new(),
+            query_workers: cores,
+            share_one_evaluation_results: true,
+        }
+    }
+}
+
 /// Why no parallelism plan runs the plan: the ingest engine could not
 /// execute it (bad input, not an internal error).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -749,3 +749,35 @@ mod query_engine_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod thread_default_tests {
+    use planner::ParallelismInputs;
+
+    use super::EngineOptions;
+
+    /// The server's default pool sizes are the ones `planner parallelism`
+    /// assumes when no thread flag is given.
+    #[test]
+    fn the_default_pools_are_the_planners_defaults_for_this_hosts_cores() {
+        let cores = std::thread::available_parallelism().map_or(1, |c| c.get() as u32);
+        let planner = ParallelismInputs::defaults_for_cores(cores);
+        let options = EngineOptions::default();
+        assert_eq!(
+            [
+                options.ingest_threads,
+                options.precompute_threads,
+                options.query_threads
+            ],
+            [
+                planner.ingest_shards as usize,
+                planner.close_time_workers as usize,
+                planner.query_workers as usize
+            ]
+        );
+        assert_eq!(
+            options.share_one_evaluation_results,
+            planner.share_one_evaluation_results
+        );
+    }
+}
