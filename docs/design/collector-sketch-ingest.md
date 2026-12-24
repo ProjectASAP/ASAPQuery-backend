@@ -139,10 +139,10 @@ Following the layout rules (an adapter depends on the engine whose boundary it s
 ```text
 crate / repository   depends on
 -------------------  ------------------------------------------------------
-otlp                 + ingest_engine (CollectorViewMetric, SampleBuilder), + asap-collector-otlp (the label rules, the metadata and state key names; no planner types)
-ingest_engine        + decoding ASAPv1 through storage_engine's existing codec (persist.rs decode_sketch)
+ingest-otlp          + ingest-engine (CollectorViewMetric, SampleBuilder), + asap-collector-otlp (the label rules, the metadata and state key names; no planner types)
+ingest-engine        + decoding ASAPv1 through storage-engine's existing codec (persist.rs decode_sketch)
 planner              + asap-types (the IR the rule reads; asap-planner does not re-export it), + asap-collector-contract (the file, the capabilities)
-data-plane           reads CollectorViewsFile from asap-collector-contract, not from planner
+asapdb-server        reads CollectorViewsFile from asap-collector-contract, not from planner
 asap-collector-contract  from the collector repository, pinned by git rev in the backend; depends on asap-types at the same ASAPPlanner rev as the backend
 ASAPCollector-public + asap-types (ASAPPlanner's types crate), pinned git rev
 ```

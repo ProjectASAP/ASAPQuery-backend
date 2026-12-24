@@ -180,7 +180,7 @@ rules (crates by package name):
 | Engines | `ingest-engine` (ingest engine), `query-engine` (query engine) | `common`, `self-instrumentation`, `storage-engine`; never each other, never an adapter | `asap-executor`; the ingest engine also `asap-collector-contract` |
 | Planner integration | `planner` (`crates/core/planner`) | `common` | `asap-planner`, `asap-types`, `asap-collector-contract` |
 | Binaries | `asapdb-server`, `asapdb-cli` (`bins/*`) | everything | any |
-| Integration tests | `integration-tests` | everything | any |
+| Integration tests | `integration-tests` | everything, including `asapdb-server`'s library (temporary, below) | any |
 | Examples | `examples` | everything but the binaries | any |
 | Tests (`[dev-dependencies]`) | | the engines may also use `planner` to plan test workloads; no crate but `integration-tests` depends on a binary, and none on `integration-tests` or `examples` | any |
 
@@ -198,12 +198,18 @@ needed, so the list only shrinks:
 |---|---|---|
 | `storage-engine` → `asap_sketchlib` | the store encodes sketch states itself, naming executor kernels and sketch types | ASAPPlanner encodes and decodes each state type, and the store keeps bytes |
 
+One allowed edge is temporary: `integration-tests` → `asapdb-server`, for
+the server's library (`DataPlane`, `EngineOptions`, `router`) that the
+end-to-end tests and the micro benchmarks build. When that library moves
+into a regular crate, the rule becomes "nothing depends on `bins/*`" and
+`crates/benchmarks/micro` moves into `examples`.
+
 - Each adapter depends on the engine whose boundary it speaks: a query
   adapter on `query_engine` (`QueryRequest`, `QueryResult`,
   `FallbackClient`), an ingestion adapter on `ingest_engine`
   (`SampleBuilder`, and for `ingest-otlp` the collector view metrics). No engine
-  depends on an adapter, and no crate but `asapdb-server` (and the
-  integration tests) does. The ingestion
+  depends on an adapter; besides the adapters' own shared decoding, only the
+  binaries, the integration tests and the examples do. The ingestion
   adapters decode samples into the caller's types (below);
   `ingest-victoriametrics-remote-write` reads Remote Write's protobuf
   (zstd-compressed instead of snappy) with `ingest-prometheus-remote-write`'s
