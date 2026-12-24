@@ -43,8 +43,35 @@ The bundled [Example 1](https://github.com/ProjectASAP/ASAPQuery-backend/blob/ma
 }
 ```
 
-The first query must be exact; the second may be off by 1 % with
-probability at most 0.1 %. Both are asked every 10 s.
+The first query must be exact. The second sets `max_error` 0.01 and
+`failure_probability` 0.001 but no `accuracy_metric`, so any guarantee that
+keeps the error within 0.01 in some metric (absolute, relative or rank)
+with probability at least 99.9 % is accepted ([Accuracy targets](accuracy-targets.md)).
+Both are asked every 10 s.
+
+## Source facts
+
+`data_workload.sources` says what is known about each metric, and the
+planner uses it as written. Planning runs before any data arrives, so the
+metric types Remote Write metadata or OTLP points carry are never read:
+
+- Declare each metric's `metric_type` as one of `counter`, `gauge`,
+  `histogram`, `native_histogram` or `summary`, matching its exporter's
+  `# TYPE`. It is never inferred from the metric's name.
+- A counter's values are non-negative by definition. Any other metric's
+  sign is unknown unless declared in `column_signs`, for example
+  `{"value": "non_negative"}` for a latency. A summary's relative error
+  bound for a quantile holds only over values of one sign, so without raw
+  data a query that needs it over a metric of unknown sign is refused at
+  planning, with a message naming `column_signs`.
+- ASAPQuery's configs list each metric's labels only, so a workload moved
+  from ASAPQuery declares each metric's type and sign here.
+
+```json
+"sources": {"request_latency_seconds": {
+  "series_count": 3, "sample_interval": 1000,
+  "metric_type": "gauge", "column_signs": {"value": "non_negative"}}}
+```
 
 ## How the workload changes over time
 

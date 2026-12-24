@@ -47,9 +47,9 @@ asapdb-server --plan plan.json --no-forward
 
 | Flag | Default | Description |
 |---|---|---|
-| `--plan <PLAN>` | required | Plan written by the control plane |
-| `--workload <WORKLOAD>` |  | The workload the plan was planned from (the control plane's `--workload`): a sample of a metric the plan reads whose value breaks the sign its data workload declares (`column_signs`; a counter's is non-negative) is refused at ingest, since the plan's accuracy guarantees rely on it. Refused unless its queries are the plan's. Without it, no sign is checked |
-| `--collector-views <COLLECTOR_VIEWS>` |  | The collector-views file the control plane wrote for the plan (`--emit-collector-views`): its views are built by the collector, whose states arrive on `/v1/metrics`, not by this data plane. Refused when it is of another plan. Saved in `--view-dir`: after a restart with another plan, a state that a collector which has not reloaded sends under the previous plan's view key marks the windows it was for incomplete |
+| `--plan <PLAN>` | required | The plan file `asapdb-cli --out` wrote |
+| `--workload <WORKLOAD>` |  | The workload the plan was planned from (`asapdb-cli --workload`): a sample of a metric the plan reads whose value breaks the sign its data workload declares (`column_signs`; a counter's is non-negative) is refused at ingest, since the plan's accuracy guarantees rely on it. Refused unless its queries are the plan's. Without it, no sign is checked |
+| `--collector-views <COLLECTOR_VIEWS>` |  | The collector-views file `asapdb-cli --emit-collector-views` wrote for the plan: its views are built by the collector, whose states arrive on `/v1/metrics`, not by this data plane. Refused when it is of another plan. Saved in `--view-dir`: after a restart with another plan, a state that a collector which has not reloaded sends under the previous plan's view key marks the windows it was for incomplete |
 
 ### Query forwarding
 
@@ -116,14 +116,14 @@ asapdb-server --plan plan.json --no-forward
 | `--view-cache-max-bytes <VIEW_CACHE_MAX_BYTES>` |  | Bytes of decoded view windows kept in memory; the other windows are read from the view files (mapped segments, states read in place). 0: every read is served from the files. Default: from the cgroup's memory.max, or no limit. Needs view persistence |
 | `--view-cache-idle-ms <VIEW_CACHE_IDLE_MS>` |  | A decoded window not read for this long leaves memory (0: never). Default: 60 s, or for a view twice the newest interval between evaluations of the slowest query reading it, when that is longer and at most 30 min |
 | `--view-segment-ms <VIEW_SEGMENT_MS>` | `900000` | Milliseconds of windows per view file segment; segments past every view's retention are deleted |
-| `--view-read <mmap\|pread>` | `mmap` | How cold view windows are read: `mmap` (sealed segments mapped) or `pread` |
+| `--view-read <mmap\|pread>` | `mmap` | How cold view windows are read: `mmap` (sealed segments mapped) or `pread`. Values: `mmap`: Sealed segments mapped, each fragment decompressed from the mapping; the active segment read with `pread`; `pread`: Every fragment read with `pread` into a buffer. |
 
 ### Threads and parallelism
 
 | Flag | Default | Description |
 |---|---|---|
 | `--ingest-threads <INGEST_THREADS>` |  | Ingest shard threads: each routes and appends the samples of the series hashed to it. Default: a quarter of the cores, at least 1 |
-| `--precompute-mode <window\|push>` | `push` | How the views of a closed window are built: `push` (each ingest shard folds its samples into the open windows' pipelines as they arrive; groups that cannot be built that way, such as wider levels of a window chain, are built when their window closes) or `window` (one ingestion run per closed window over buffered raw samples) |
+| `--precompute-mode <window\|push>` | `push` | How the views of a closed window are built: `push` (each ingest shard folds its samples into the open windows' pipelines as they arrive; groups that cannot be built that way, such as wider levels of a window chain, are built when their window closes) or `window` (one ingestion run per closed window over buffered raw samples). Values: `window`: Every task is built when its window closes, from the raw samples the shards buffered for it (`--precompute-mode=window`); `push`: A task the parallelism plan allows is built as samples arrive: each ingest shard folds its samples into its own copy of the window's run; at close the copies are joined and committed. The other tasks are built when their window closes. |
 | `--precompute-memory-budget-bytes <PRECOMPUTE_MEMORY_BUDGET_BYTES>` |  | With `--precompute-mode push`: bytes of open-window state all shards may hold together |
 | `--push-batch-samples <PUSH_BATCH_SAMPLES>` | `32768` | With `--precompute-mode push`: a shard folds its pending samples once this many are pending (0: fold every request's samples at once) |
 | `--push-batch-max-ms <PUSH_BATCH_MAX_MS>` | `1000` | With `--precompute-mode push`: a shard also folds its pending samples once the oldest of them is this old |
@@ -224,7 +224,7 @@ asapdb-cli parallelism --workload docs/examples/planner-layering-example1.json -
 
 | Flag | Default | Description |
 |---|---|---|
-| `--plan <PLAN>` |  | A plan file (`planner --out`) |
+| `--plan <PLAN>` |  | A plan file (`asapdb-cli --out`) |
 | `--workload <WORKLOAD>` |  | A Planner `PlanningWorkload` (JSON), planned with this backend's default deployment inputs, in place of `--plan` |
 
 ### Threads
@@ -242,7 +242,7 @@ asapdb-cli parallelism --workload docs/examples/planner-layering-example1.json -
 
 | Flag | Default | Description |
 |---|---|---|
-| `--format <text\|json\|html>` | `text` | Output format: text, JSON (`asapdb-parallelism/v1`), or one HTML page that opens offline |
+| `--format <text\|json\|html>` | `text` | Output format. Values: `text`: Plain text; `json`: JSON (`asapdb-parallelism/v1`); `html`: One HTML page that opens offline. |
 | `--out <OUT>` |  | Where to write the output (default: standard output) |
 
 <!-- generated:end -->

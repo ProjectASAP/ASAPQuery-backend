@@ -96,9 +96,8 @@ may use any pinned crate. No crate but `integration-tests` depends on a
 binary, and none depends on `integration-tests` or `examples`.
 
 The test's `EXCEPTIONS` list holds the forbidden edges the workspace still
-has, and fails when one is no longer needed. Today it has one:
-`storage-engine` → `asap_sketchlib`, since the store encodes sketch states
-itself.
+has, and fails when one is no longer needed. It has one:
+`storage-engine` → `asap_sketchlib`.
 
 ## `crates/benchmarks/` versus `eval/`
 

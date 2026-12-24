@@ -111,7 +111,7 @@ curl -X POST "http://localhost:8088/api/v1/precompute/watermark?time_ms=$(($(dat
 
 ## Checking that data arrives
 
-`/api/v1/status/asap` shows the engine's counters (samples accepted, late,
+`/api/v1/status/asap` shows the engine's `ingestion` counters (samples accepted, late,
 future, unrouted; windows refreshed), and `/metrics` has
 `asap_samples_total{outcome=...}`:
 

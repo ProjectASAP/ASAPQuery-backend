@@ -73,8 +73,7 @@ struct ParallelismArgs {
     /// server's `--no-shared-results`).
     #[arg(long, help_heading = "Threads")]
     no_shared_results: bool,
-    /// Output format: text, JSON (`asapdb-parallelism/v1`), or one HTML page
-    /// that opens offline.
+    /// Output format.
     #[arg(long, value_enum, default_value_t = ViewFormat::Text, help_heading = "Output")]
     format: ViewFormat,
     /// Where to write the output (default: standard output).
@@ -84,8 +83,11 @@ struct ParallelismArgs {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ViewFormat {
+    /// Plain text.
     Text,
+    /// JSON (`asapdb-parallelism/v1`).
     Json,
+    /// One HTML page that opens offline.
     Html,
 }
 

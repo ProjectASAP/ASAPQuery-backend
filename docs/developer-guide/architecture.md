@@ -60,7 +60,7 @@ Rules:
 |---|---|
 | `asapdb-server` (`bins/`) | Flags, building the storage engine, engines and adapters, `PlanInstaller`, status, readiness, barrier and `/metrics` routes |
 | `asapdb-cli` (`bins/`) | The command line over `planner`: plan file, collector views file, parallelism view |
-| `planner` | Workload and deployment inputs, `plan_installable`, `plan_parallelism` |
+| `planner` | Workload and deployment inputs, `plan_workload` (over ASAPPlanner's `plan_installable`), `plan_parallelism` |
 | `ingest-engine` | Ingest shards (`ingest-N`), the ingest coordinator (watermark, window close), the precompute pool (`precompute-N`) and committer, declared-sign checks, back-pressure, collector view states, raw-store forwarding (`RawForwarder`) |
 | `storage-engine` | Raw samples in panes, view windows in a memory tier with a window cache, view segments written by persist threads (`persist-N`), copy-on-write `Snapshot`s |
 | `query-engine` | Matching a request to the plan's query texts, query workers (`query-N`), shared query-time results, the result cache, why a query was not answered |
@@ -241,8 +241,8 @@ impl QueryEngine {
     pub fn install(&self, plan: &InstalledPlan) -> Result<(), InstallError>;
     pub async fn answer(&self, request: &QueryRequest) -> Result<QueryResult, NotAnswered>;
     pub async fn instant(&self, query: &str, time_ms: i64) -> Result<Answer, NotAnswered>;
-    pub async fn range(&self, query: &str, times: impl Iterator<Item = i64>) -> Result<Vec<(i64, Answer)>, NotAnswered>;
-    pub fn fallback(&self, not_answered: NotAnswered, query: &str, planned: bool) -> Fallback;
+    pub async fn range(&self, query: &str, times_ms: impl Iterator<Item = i64>) -> Result<Vec<(i64, Answer)>, NotAnswered>;
+    pub fn fallback(&self, reason: NotAnswered, query: &str, can_forward: bool) -> Fallback;
 }
 pub struct QueryRequest { language: QueryLanguage, query: String, eval: QueryEval }
 pub enum QueryEval { Instant { time_ms: i64 }, Range { start_ms: i64, end_ms: i64, step_ms: i64 } }
@@ -268,7 +268,7 @@ pub fn backend_capabilities() -> DeploymentCapabilities;
 impl PlanInstaller { fn install(&self, plan: InstallablePlan) -> Result<PlanId, InstallError>; }
 ```
 
-Today the ingest engine builds each shard's raw data and the committer's
+The ingest engine builds each shard's raw data and the committer's
 `ViewStore` itself and publishes them through the writers
 (`RawWriter::publish`, `ViewWriter::publish`), and queues windows on the
 `PersistPool`. The view files, the restart marker and the cache thread
@@ -345,8 +345,11 @@ description of every route is in the
   started before the server did, so it is skipped, unless
   `--stream-start-ms` says where the producers' stream starts.
 - **Back-pressure.** When more than `--max-queued-samples` (default
-  2,000,000) samples wait, Remote Write and OTLP get 503
-  (`IngestError::Busy`), which senders retry; a stopped engine gives 500.
+  2,000,000) samples wait for one ingest shard, Remote Write and OTLP get
+  503 (`IngestError::Busy`), which senders retry; a stopped engine gives
+  500. When `--max-precompute-backlog` closed windows wait to be refreshed,
+  the coordinator waits, so the shard queues fill and back-pressure
+  reaches the senders.
 - **Event-time barrier.** `POST /api/v1/precompute/watermark?time_ms=T`
   states that every sample at or before `T` was written. Once every write
   acknowledged before it has run, every window with `end <= T` closes. `T`
@@ -381,7 +384,7 @@ next to its `Cargo.toml`; the Public API workflow runs it on every
 non-draft pull request, and `scripts/public-api.sh --update` rewrites the
 snapshots after a deliberate change. `common`, `self-instrumentation`, the
 three engines and the six adapters follow this; `planner` and the server's
-library do not yet.
+library are outside it.
 
 A snapshot names a type of another crate by the module that defines it
 (`storage_engine::store::RawSample`), so when an engine reorganizes its
@@ -428,9 +431,11 @@ Elasticsearch's Query DSL is outside v1.
 - **View identity, layout and eviction in ASAPPlanner.** Rejected: they are
   deployment concerns; the Planner states each view's computation, timing
   and retention.
-- **Row-at-a-time execution.** Replaced by Arrow column batches with state
-  columns: per-row values, clones and grouping keys dominated CPU.
-- **The runtime deriving storage needs from the DAG.** Replaced by the
-  plan's `materialized_views()` and `raw_data_retention()`.
+- **Row-at-a-time execution.** Rejected: per-row values, clones and
+  grouping keys dominated CPU; the executor works on Arrow column batches
+  with state columns.
+- **The runtime deriving storage needs from the DAG.** Rejected: the plan's
+  `materialized_views()` and `raw_data_retention()` state each view's
+  retention and each metric's look-back.
 - **Storing only raw-data panes.** Rejected: rollups and multi-level windows
   would be recomputed at every evaluation or refused at install.

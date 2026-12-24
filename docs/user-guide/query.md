@@ -26,7 +26,7 @@ the whole request is forwarded. Every response says who answered it:
 |---|---|
 | `plan` | Answered by AsapDB from its plan |
 | `forwarded` | Sent to `--prometheus-url` (or the raw store) and returned as is; a planned query that could not be answered also carries `x-asap-forward-reason` |
-| `refused` | With `--no-forward`: a Prometheus `execution` error (422) giving the reason |
+| `refused` | With `--no-forward`: a Prometheus `execution` error (422) giving the reason. A ClickHouse query the plan does not answer is refused with 501 and the reason as plain text whenever `--clickhouse-url` is not set. |
 
 ## SQL
 

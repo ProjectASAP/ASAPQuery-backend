@@ -1,6 +1,6 @@
 # ClickHouse
 
-Planned. What works today and what is coming.
+Available: planned ClickHouse SQL is answered by AsapDB, and the rest is forwarded to ClickHouse.
 
 ## Status
 
@@ -24,8 +24,12 @@ ClickHouse server.
   request for another format is forwarded.
 - `--clickhouse-url` (with `--clickhouse-database`, default `default`)
   forwards every query the plan does not answer, with the client's
-  credentials; a query received by `GET` is sent by `GET`, which ClickHouse
-  runs read-only. Without it, such queries are refused with 501.
+  credentials: `Authorization`, `X-ClickHouse-User` and `X-ClickHouse-Key`
+  as sent, and the URL's `user` and `password` parameters sent as
+  `X-ClickHouse-User` and `X-ClickHouse-Key`. A query received by `GET` is
+  sent by `GET`, which ClickHouse runs read-only. Without
+  `--clickhouse-url`, such queries are refused with 501 and the reason as
+  plain text.
 
 A planned window is `(T - w, T]` whether the query writes `BETWEEN` or
 `time >= … AND time < …`, so a sample stamped exactly at a window's edge

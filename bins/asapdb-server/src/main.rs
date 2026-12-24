@@ -31,11 +31,11 @@ use ingest_engine::{IngestionOptions, RawMetrics};
 #[derive(Parser)]
 #[command(name = "asapdb-server")]
 struct Args {
-    /// Plan written by the control plane.
+    /// The plan file `asapdb-cli --out` wrote.
     #[arg(long, help_heading = "Plan and workload")]
     plan: PathBuf,
-    /// The workload the plan was planned from (the control plane's
-    /// `--workload`): a sample of a metric the plan reads whose value
+    /// The workload the plan was planned from (`asapdb-cli --workload`): a
+    /// sample of a metric the plan reads whose value
     /// breaks the sign its data workload declares (`column_signs`; a
     /// counter's is non-negative) is refused at ingest, since the plan's
     /// accuracy guarantees rely on it. Refused unless its queries are the
@@ -158,8 +158,8 @@ struct Args {
     /// `--no-forward`.
     #[arg(long, conflicts_with = "no_forward", help_heading = "Query forwarding")]
     raw_store_url: Option<String>,
-    /// The collector-views file the control plane wrote for the plan
-    /// (`--emit-collector-views`): its views are built by the collector,
+    /// The collector-views file `asapdb-cli --emit-collector-views` wrote for
+    /// the plan: its views are built by the collector,
     /// whose states arrive on `/v1/metrics`, not by this data plane.
     /// Refused when it is of another plan. Saved in `--view-dir`: after a
     /// restart with another plan, a state that a collector which has not

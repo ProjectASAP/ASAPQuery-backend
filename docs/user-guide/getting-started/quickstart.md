@@ -70,9 +70,11 @@ curl -sG -i http://localhost:8088/api/v1/query \
 ```
 
 The `x-asap-execution: plan` header says the plan answered it; a query the
-plan does not cover carries `x-asap-execution: forwarded`. A window closes
-`--allowed-lateness-ms` (15 s) after a later sample passes its end, so the
-first answers come a few seconds after samples start. The answer is a
+plan does not cover carries `x-asap-execution: forwarded`. The first
+window each refresh group sees is skipped (it may have started before the
+server), and a window closes `--allowed-lateness-ms` (15 s) after a later
+sample passes its end, so the first answers arrive at least one window
+plus 15 s after samples start; until then the query is forwarded. The answer is a
 plain Prometheus response: it carries no error bound. The bound is the
 accuracy target the workload set for the query, which the plan meets
 ([Accuracy targets](../concepts/accuracy-targets.md)).

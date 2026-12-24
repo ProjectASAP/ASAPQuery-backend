@@ -27,8 +27,10 @@ A forwarded answer is the other database's.
 - Check `/api/v1/status/asap` and `asap_samples_total{outcome=...}`
   ([Monitoring](monitoring.md)). `unrouted` means no query of the workload
   reads the metric; `dropped_future` means the sender's clock is ahead.
-- Remote Write gets 503: the server is behind (`--max-queued-samples`,
-  `--max-precompute-backlog`); senders retry.
+- Remote Write gets 503: an ingest shard's queue holds more than
+  `--max-queued-samples` samples; senders retry. When refreshes fall
+  `--max-precompute-backlog` windows behind, ingestion waits, so the queues
+  fill and the 503s follow.
 - Remote Write gets 400 naming a sample: its value breaks the sign the
   workload declares for the metric ([Load data](../load-data.md#sign-checks)).
 - The first window after start is skipped unless `--stream-start-ms` is
@@ -45,6 +47,14 @@ query the server cannot run. The error says which.
 **After a restart, old windows are missing.** Raw samples and open windows
 are not persisted, and view files written for another plan or format are
 set aside (`asap_view_files_set_aside_total`).
+
+**Answers are partial for a while after a pause in the stream.** While no
+sample arrives, event time is taken to advance with the wall clock, so a
+window closes once no sample has come for `--allowed-lateness-ms` plus 1 s.
+A stream whose event time runs slower than the wall clock, with gaps longer
+than that, gets windows closed early: they are answered from part of their
+samples until the late ones merge in. A larger `--allowed-lateness-ms`
+avoids it.
 
 **Can I change the workload while the server runs?** Not in v1: plan again
 and restart.

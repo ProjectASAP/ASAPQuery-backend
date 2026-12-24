@@ -113,12 +113,34 @@ fn default_of(arg: &clap::Arg) -> String {
     }
 }
 
-/// The flag's doc comment, as `--help` prints it.
+/// The flag's doc comment, as `--help` prints it, followed by its possible
+/// values' own help when they have any (`window`: ...; `push`: ...).
 fn help_of(arg: &clap::Arg) -> String {
-    arg.get_long_help()
+    let mut help = arg
+        .get_long_help()
         .or(arg.get_help())
         .map(|help| help.to_string())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let values: Vec<String> = arg
+        .get_possible_values()
+        .iter()
+        .filter(|value| !value.is_hide_set())
+        .filter_map(|value| {
+            let text = value.get_help()?.to_string();
+            Some(format!(
+                "`{}`: {}",
+                value.get_name(),
+                text.trim_end_matches('.')
+            ))
+        })
+        .collect();
+    if !values.is_empty() {
+        if !help.is_empty() && !help.ends_with('.') {
+            help.push('.');
+        }
+        help.push_str(&format!(" Values: {}.", values.join("; ")));
+    }
+    help
 }
 
 /// `text` as one table cell: one line, `|` escaped.

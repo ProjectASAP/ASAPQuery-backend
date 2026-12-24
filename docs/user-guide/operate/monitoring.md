@@ -6,9 +6,10 @@ The metrics AsapDB exposes about itself.
 
 - `GET /-/ready` answers 200 while the server runs, and fails once its
   engine's threads have exited.
-- `GET /api/v1/status/asap` returns JSON: the installed plan, the ingestion
-  counters (samples accepted, late, future, unrouted; windows refreshed,
-  failed, skipped) and the precompute backlog.
+- `GET /api/v1/status/asap` returns JSON: `engine_running`,
+  `samples_queued`, `precompute_backlog`, `ingestion` (samples accepted,
+  late, future, unrouted; windows refreshed, failed, skipped) and
+  `raw_forward` (forward mode's state, else `null`).
 
 ## Ingest, memory and query metrics
 
@@ -32,6 +33,7 @@ scrape_configs:
 | `asap_view_cold_reads_total` | Windows read back from disk |
 | `asap_view_files_set_aside_total` | View segments of another plan or format, set aside |
 | `asap_otlp_rejected_points_total` | OTLP points rejected (for example DELTA sums) |
+| `asap_collector_view_windows_total`, `asap_collector_states_*` | Windows and states of views the collector builds (`--collector-views`) |
 
 Query latency, backlogs, watermark lag, raw and view bytes, RSS and each
 thread's CPU time are exported too; `curl -s http://localhost:8088/metrics`

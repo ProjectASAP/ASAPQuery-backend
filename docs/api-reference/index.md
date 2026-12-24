@@ -18,7 +18,7 @@ The flags named here are described in the [CLI reference](../cli-reference/index
 | `/clickhouse/query` | GET, POST | ClickHouse SQL (TabSeparated answers) |
 | `/clickhouse/ping` | GET | ClickHouse liveness |
 | `/api/v1/precompute/watermark` | POST | Event-time barrier: close windows up to a time |
-| `/api/v1/status/asap` | GET | Installed plan and ingestion counters (JSON) |
+| `/api/v1/status/asap` | GET | Engine state and ingestion counters (JSON) |
 | `/metrics` | GET | The server's own measurements (Prometheus text format) |
 | `/-/ready` | GET | Readiness: fails once the engine's threads have exited |
 
@@ -36,10 +36,14 @@ Remote Write and `/api/v1/import` answer:
   breaks its metric's declared sign (below). The request's other samples
   are ingested: a partial write, as Remote Write 2.0 allows. Senders do not
   retry a 400.
+- **413** for a body over the compressed size limit.
 - **503** when admitting the request would leave more than
-  `--max-queued-samples` samples waiting for an ingest shard, or more than
-  `--max-precompute-backlog` windows waiting to be refreshed. Senders retry.
-  A request into an empty queue is always admitted.
+  `--max-queued-samples` samples waiting for one ingest shard. Senders
+  retry. A request into an empty queue is always admitted. When
+  `--max-precompute-backlog` windows wait to be refreshed, the ingest
+  coordinator waits, so the shard queues fill and the 503s follow. In
+  forward mode, Remote Write also gets 503 when the raw-store queue
+  (`--raw-forward-queue-bytes`) is full.
 - **500** when the engine's threads have exited (`/-/ready` then fails too).
 
 From SIGTERM or SIGINT until exit, ingest routes and barriers answer 503,
@@ -47,8 +51,8 @@ so senders retry against the restarted server.
 
 `/v1/metrics` answers as OTLP/HTTP asks: 200 with a protobuf
 `ExportMetricsServiceResponse` whose `partial_success` counts rejected
-points, or a `google.rpc.Status` body with 400, 415 (OTLP/JSON is not
-decoded), 503 or 500. Over gRPC a refusal is `InvalidArgument`,
+points, or a `google.rpc.Status` body with 400, 413 (over the compressed size limit),
+415 (OTLP/JSON is not decoded), 503 or 500. Over gRPC a refusal is `InvalidArgument`,
 `Unavailable` (retried by senders) or `Internal`, and a message over the
 size limit is `ResourceExhausted`.
 
@@ -122,7 +126,7 @@ Every response says who answered it in the `x-asap-execution` header:
 |---|---|
 | `plan` | Answered from the installed plan: its views, raw data and shared query-time results |
 | `forwarded` | Sent to `--prometheus-url`, `--clickhouse-url` or the raw store, and its answer returned as is. A planned query that could not be answered also carries `x-asap-forward-reason`. |
-| `refused` | With `--no-forward`: a Prometheus `execution` error (422) whose `error` gives the reason |
+| `refused` | With `--no-forward`: a Prometheus `execution` error (422) whose `error` gives the reason. A ClickHouse query the plan does not answer is refused with 501 and the reason as plain text whenever `--clickhouse-url` is not set. |
 
 #### Prometheus: `/api/v1/query`, `/api/v1/query_range`
 
@@ -161,9 +165,11 @@ served.
 
 ### Status and measurements
 
-`GET /api/v1/status/asap` returns JSON: the installed plan, the engine's
-ingestion counters (samples accepted, late, future, unrouted; windows
-refreshed, failed, skipped) and the precompute backlog.
+`GET /api/v1/status/asap` returns JSON with `engine_running`,
+`samples_queued`, `precompute_backlog`, `ingestion` (the engine's
+counters: samples accepted, late, future, unrouted; windows refreshed,
+failed, skipped) and `raw_forward` (the raw-store forwarding state in
+forward mode, else `null`).
 
 `GET /metrics` returns, in the Prometheus text format:
 
