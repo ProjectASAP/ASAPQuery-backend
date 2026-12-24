@@ -1,8 +1,10 @@
 //! The Prometheus HTTP API as the data plane speaks it: instant- and
-//! range-query parameters and results, and the [`fallback`] client that
-//! sends a request the data plane does not answer to a Prometheus-
-//! compatible server, and the query routes ([`router`]) over the query
-//! engine. An adapter: it depends on the query engine only.
+//! range-query parameters and results, and the [`PrometheusHttpFallback`]
+//! client that sends a request the data plane does not answer to a
+//! Prometheus-compatible server, and the query routes ([`router`]) over the
+//! query engine. An adapter: it depends on the query engine only.
+
+#![warn(unreachable_pub)]
 
 use std::collections::BTreeMap;
 
@@ -10,9 +12,10 @@ use query_engine::{Answer, LabelSet, ResultSample, MAX_RANGE_STEPS, MAX_TIME_MS}
 use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 
-pub mod fallback;
+mod fallback;
 mod routes;
 
+pub use fallback::PrometheusHttpFallback;
 pub use routes::router;
 
 /// Parameters of an instant query, from its URL query and form body.

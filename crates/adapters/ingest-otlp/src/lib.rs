@@ -1,6 +1,6 @@
 //! OTLP (OpenTelemetry protocol) metrics over HTTP and gRPC: an
 //! `ExportMetricsServiceRequest` body, as `POST /v1/metrics` receives it,
-//! or as the gRPC `MetricsService/Export` method does ([`grpc`]), decoded
+//! or as the gRPC `MetricsService/Export` method does (`grpc`), decoded
 //! into the caller's samples ([`Decoder`]), and the replies the OTLP
 //! specification asks for ([`export_response_body`], [`status_body`]).
 //!
@@ -82,7 +82,9 @@
 //! metric name and its encoded attributes, so a known series costs a
 //! compare (or a hash); only a new one is translated and interned.
 
-pub mod grpc;
+#![warn(unreachable_pub)]
+
+mod grpc;
 mod routes;
 
 pub use routes::{decode_samples, router, serve_grpc};
@@ -98,9 +100,7 @@ use asap_collector_otlp::prometheus_labels::{self, AttributeValue};
 use ingest_engine::{
     CollectorPointSeries, CollectorStatePoint, CollectorViewMetric, SampleBuilder,
 };
-use ingest_prometheus_remote_write::series_cache::SeriesCache;
-use ingest_prometheus_remote_write::wire::{Reader, Value};
-use ingest_prometheus_remote_write::RemoteWriteError;
+use ingest_prometheus_remote_write::{Reader, RemoteWriteError, SeriesCache, Value};
 use prost::Message;
 
 /// The OTLP protobuf messages, for senders and tests.

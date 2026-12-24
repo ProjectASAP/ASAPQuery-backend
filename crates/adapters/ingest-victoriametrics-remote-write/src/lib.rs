@@ -7,6 +7,8 @@
 //! body's are. [`router`] serves `POST /api/v1/import` over the installed
 //! ingest engine.
 
+#![warn(unreachable_pub)]
+
 use std::io::Read;
 
 use ingest_engine::SampleBuilder;

@@ -1,0 +1,16 @@
+pub mod query_clickhouse_http
+pub struct query_clickhouse_http::ClickHouseHttpFallback
+impl query_clickhouse_http::ClickHouseHttpFallback
+pub fn query_clickhouse_http::ClickHouseHttpFallback::by_get(&self) -> Self
+pub fn query_clickhouse_http::ClickHouseHttpFallback::new(&str, &str, core::time::Duration) -> Self
+impl query_engine::fallback::FallbackClient for query_clickhouse_http::ClickHouseHttpFallback
+pub fn query_clickhouse_http::ClickHouseHttpFallback::execute<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 query_engine::request::QueryRequest, &'life2 [(alloc::string::String, alloc::string::String)]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<query_engine::fallback::FallbackResponse, query_engine::fallback::FallbackError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub struct query_clickhouse_http::MissingQuery
+pub struct query_clickhouse_http::UnsupportedResult(_)
+pub const query_clickhouse_http::TAB_SEPARATED_CONTENT_TYPE: &str
+pub fn query_clickhouse_http::credential_headers(core::option::Option<&str>, impl core::ops::function::Fn(&str) -> core::option::Option<alloc::string::String>) -> alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
+pub fn query_clickhouse_http::is_tab_separated(&str) -> bool
+pub fn query_clickhouse_http::parse_query(core::option::Option<&str>, core::option::Option<&str>, &[u8], i64) -> core::result::Result<query_engine::request::QueryRequest, query_clickhouse_http::MissingQuery>
+pub fn query_clickhouse_http::requested_format(core::option::Option<&str>, impl core::ops::function::Fn(&str) -> core::option::Option<alloc::string::String>) -> core::option::Option<alloc::string::String>
+pub fn query_clickhouse_http::router(alloc::rcs::arc::Arc<query_engine::dispatcher::QueryEngine>, core::option::Option<query_clickhouse_http::ClickHouseHttpFallback>) -> axum::routing::Router
+pub fn query_clickhouse_http::tab_separated(&query_engine::result::QueryResult) -> core::result::Result<alloc::vec::Vec<u8>, query_clickhouse_http::UnsupportedResult>

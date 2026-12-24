@@ -23,6 +23,8 @@
 //! order. An error stops the read: the batches already sent stay sent.
 //! [`ingest_file`] ingests a file into the installed ingest engine.
 
+#![warn(unreachable_pub)]
+
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;

@@ -195,7 +195,7 @@ pub fn by_identity(identity: &str) -> Option<&'static Series> {
 }
 
 /// A series' label set, shared by every row and answer that carries it.
-pub type Labels = Arc<BTreeMap<String, String>>;
+pub(crate) type Labels = Arc<BTreeMap<String, String>>;
 
 /// The labels of a query result series whose identity text is `identity`
 /// and that is not an input series (the query changed its labels, e.g.

@@ -10,17 +10,19 @@
 //! [`router`] serves `POST /api/v1/write` over the installed ingest
 //! engine, decoding with its interning builder ([`decode_samples`]).
 
+#![warn(unreachable_pub)]
+
 use ingest_engine::SampleBuilder;
 use prost::Message;
 
 mod routes;
-pub mod series_cache;
-pub mod wire;
+mod series_cache;
+mod wire;
 
 pub use routes::{decode_samples, refusal, router, write_reply};
-
-use series_cache::SeriesCache;
-use wire::{Reader, Value};
+// The protobuf wire reader and series cache, shared with the OTLP adapter.
+pub use series_cache::SeriesCache;
+pub use wire::{Reader, Value};
 
 #[derive(Clone, PartialEq, Message)]
 pub struct WriteRequest {
