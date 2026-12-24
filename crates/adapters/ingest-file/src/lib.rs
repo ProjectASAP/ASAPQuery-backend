@@ -124,7 +124,7 @@ impl std::error::Error for FileIngestError {}
 
 /// Reads `source` into `builder`'s samples, handing each batch to `send`;
 /// an `Err` from `send` stops the read with that reason.
-pub fn read_file<B: SampleBuilder>(
+pub(crate) fn read_file<B: SampleBuilder>(
     source: &FileSource,
     builder: &mut B,
     mut send: impl FnMut(Vec<B::Sample>) -> Result<(), String>,

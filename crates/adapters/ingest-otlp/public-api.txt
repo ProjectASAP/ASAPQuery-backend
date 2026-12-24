@@ -1,11 +1,5 @@
 pub mod ingest_otlp
 pub use ingest_otlp::proto
-pub enum ingest_otlp::Encoding
-pub ingest_otlp::Encoding::Json
-pub ingest_otlp::Encoding::Protobuf
-impl ingest_otlp::Encoding
-pub fn ingest_otlp::Encoding::content_type(self) -> &'static str
-pub fn ingest_otlp::Encoding::of_content_type(core::option::Option<&str>) -> Self
 pub enum ingest_otlp::OtlpError
 pub ingest_otlp::OtlpError::DecompressedTooLarge(usize)
 pub ingest_otlp::OtlpError::Gzip(alloc::string::String)
@@ -24,10 +18,6 @@ pub ingest_otlp::Decoded::view_metrics: alloc::vec::Vec<ingest_engine::collector
 impl<Sample, Series> ingest_otlp::Decoded<Sample, Series>
 pub fn ingest_otlp::Decoded<Sample, Series>::rejected_points(&self) -> u64
 pub fn ingest_otlp::Decoded<Sample, Series>::rejection_message(&self) -> core::option::Option<alloc::string::String>
-pub struct ingest_otlp::Decoder<B: ingest_engine::sample_builder::SampleBuilder>
-impl<B: ingest_engine::sample_builder::SampleBuilder> ingest_otlp::Decoder<B>
-pub fn ingest_otlp::Decoder<B>::decode(&mut self, &[u8], core::option::Option<&str>, &ingest_otlp::LabelOptions, &ingest_otlp::Limits) -> core::result::Result<ingest_otlp::Decoded<<B as ingest_engine::sample_builder::SampleBuilder>::Sample, <B as ingest_engine::sample_builder::SampleBuilder>::Series>, ingest_otlp::OtlpError>
-pub fn ingest_otlp::Decoder<B>::new(B) -> Self
 pub struct ingest_otlp::LabelOptions
 pub ingest_otlp::LabelOptions::promote_resource_attributes: alloc::vec::Vec<alloc::string::String>
 impl ingest_otlp::LabelOptions
@@ -46,7 +36,5 @@ impl prost::message::Message for ingest_otlp::Status
 pub fn ingest_otlp::Status::clear(&mut self)
 pub fn ingest_otlp::Status::encoded_len(&self) -> usize
 pub fn ingest_otlp::decode_samples(&[u8], core::option::Option<&str>, &ingest_otlp::LabelOptions, &ingest_otlp::Limits) -> core::result::Result<ingest_otlp::Decoded<storage_engine::store::RawSample, &'static storage_engine::series_ids::Series>, ingest_otlp::OtlpError>
-pub fn ingest_otlp::export_response_body(u64, core::option::Option<&str>) -> alloc::vec::Vec<u8>
 pub fn ingest_otlp::router(ingest_engine::engine::InstalledPrecompute, ingest_otlp::Limits, ingest_otlp::LabelOptions) -> axum::routing::Router
 pub async fn ingest_otlp::serve_grpc(ingest_engine::engine::InstalledPrecompute, ingest_otlp::Limits, ingest_otlp::LabelOptions, tokio::net::tcp::listener::TcpListener, impl core::future::future::Future<Output = ()>) -> core::result::Result<(), alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>>
-pub fn ingest_otlp::status_body(ingest_otlp::Encoding, &str) -> alloc::vec::Vec<u8>

@@ -19,7 +19,7 @@ pub use fallback::PrometheusHttpFallback;
 pub use routes::router;
 
 /// Parameters of an instant query, from its URL query and form body.
-pub struct InstantQuery {
+pub(crate) struct InstantQuery {
     pub query: String,
     /// `None` when the request names no time: evaluate now.
     pub time_ms: Option<i64>,
@@ -28,7 +28,7 @@ pub struct InstantQuery {
 /// Why a query's parameters are refused (400, `bad_data`): the error text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
-pub struct BadParameter(String);
+pub(crate) struct BadParameter(String);
 
 impl InstantQuery {
     /// Reads `query` and `time` ([`parse_time_ms`]; empty or missing:
@@ -36,7 +36,10 @@ impl InstantQuery {
     /// or max time (the request is then forwarded, or refused without
     /// forwarding); `Err` if `time` is not a parsable time or is beyond
     /// [`MAX_TIME_MS`].
-    pub fn parse(url_query: Option<&str>, form: &[u8]) -> Result<Option<Self>, BadParameter> {
+    pub(crate) fn parse(
+        url_query: Option<&str>,
+        form: &[u8],
+    ) -> Result<Option<Self>, BadParameter> {
         let params: BTreeMap<String, String> =
             form_urlencoded::parse(url_query.unwrap_or_default().as_bytes())
                 .chain(form_urlencoded::parse(form))
@@ -62,7 +65,7 @@ impl InstantQuery {
 /// Parameters of a range query: evaluated at `start_ms` and every
 /// `step_ms` after, up to and including `end_ms`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RangeQuery {
+pub(crate) struct RangeQuery {
     pub query: String,
     pub start_ms: i64,
     pub end_ms: i64,
@@ -78,7 +81,10 @@ impl RangeQuery {
     /// parsable or is beyond [`MAX_TIME_MS`], a step that is not positive or
     /// is beyond [`MAX_TIME_MS`], an end before the start, or more than
     /// [`MAX_RANGE_STEPS`] steps.
-    pub fn parse(url_query: Option<&str>, form: &[u8]) -> Result<Option<Self>, BadParameter> {
+    pub(crate) fn parse(
+        url_query: Option<&str>,
+        form: &[u8],
+    ) -> Result<Option<Self>, BadParameter> {
         let params: BTreeMap<String, String> =
             form_urlencoded::parse(url_query.unwrap_or_default().as_bytes())
                 .chain(form_urlencoded::parse(form))
@@ -125,7 +131,7 @@ impl RangeQuery {
 
     /// The evaluation times: `start_ms`, `start_ms + step_ms`, … up to
     /// `end_ms`.
-    pub fn times_ms(&self) -> impl Iterator<Item = i64> + '_ {
+    pub(crate) fn times_ms(&self) -> impl Iterator<Item = i64> + '_ {
         (0..)
             .map_while(|i: i64| i.checked_mul(self.step_ms)?.checked_add(self.start_ms))
             .take_while(|t| *t <= self.end_ms)
@@ -311,7 +317,7 @@ pub fn bad_data(error: &str) -> Value {
 
 /// A Prometheus instant-query response for `samples` at `time_ms`,
 /// serialized straight into the response body: no JSON tree is built.
-pub struct VectorResponse {
+pub(crate) struct VectorResponse {
     pub time_ms: i64,
     pub samples: Answer,
 }

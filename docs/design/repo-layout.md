@@ -234,6 +234,20 @@ change. `common`, `self-instrumentation`, `storage-engine` and the six
 adapters follow this; the two engines, `planner` and `asapdb-server`'s
 library do not yet.
 
+A snapshot names a type of another crate by the module that defines it,
+not by the path that crate exports it at: an adapter's snapshot shows
+`storage_engine::store::RawSample` or `query_engine::dispatcher::…`. So
+when an engine closes its modules, the adapters' snapshots are regenerated
+although no adapter's API changes.
+
+The `Public API` workflow is not a required check yet, and it skips draft
+PRs. The Planner update PR may change only `Cargo.toml` and `Cargo.lock`,
+and a snapshot names Planner types by their module paths, so a Planner
+update that moves a type turns this check red on main until a PR runs
+`--update`. Still to decide: make the check required, or let the Planner
+update run `--update` with `**/public-api.txt` allowed among the files it
+may change.
+
 The storage engine's API is today's store types (`RunStore`, `ViewStore`,
 `PublishedStore`, `RawData`, persistence and window cache), which the
 engines read and write directly. The target API is narrower: `open` returns

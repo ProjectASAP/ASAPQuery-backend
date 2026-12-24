@@ -25,7 +25,7 @@ pub use memory_budget::{
 pub use persist::{note_started, plan_hash, Asapv1Decoder, ViewFiles, Written, DEFAULT_SEGMENT_MS};
 pub use persist_pool::{PersistBacklog, PersistOptions, PersistPool};
 pub use segment::{with_view_layout_states, ViewRead, WindowLocation};
-pub use series_ids::{by_identity, intern_pairs, result_labels, Series};
+pub use series_ids::{by_identity, intern_pairs, result_labels, Labels, Series};
 pub use store::{
     column_kind, millis, scanned_metrics, stored_metric, window_end, ColumnKind, CompressedPanes,
     PanesToCompress, PartitionReads, PublishedStore, RawData, RawReads, RawSample, RawShards,

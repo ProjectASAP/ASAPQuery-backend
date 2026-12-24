@@ -118,7 +118,7 @@ pub struct Written {
     /// Where each persisted view's fragment of the window is, for reading
     /// it back cold.
     pub locations: Vec<(PhysicalASAPNodeId, WindowLocation)>,
-    /// Segments marked cold by this append ([`RetentionFiles::cool`]).
+    /// Segments marked cold by this append (`RetentionFiles::cool`).
     pub segments_marked_cold: u64,
 }
 

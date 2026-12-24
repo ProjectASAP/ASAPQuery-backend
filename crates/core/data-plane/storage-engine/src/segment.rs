@@ -773,7 +773,7 @@ impl WindowLocation {
         }
     }
 
-    /// Its record's revision ([`RecordHead::revision`]).
+    /// Its record's revision (`RecordHead::revision`).
     pub fn revision(&self) -> u64 {
         self.revision
     }

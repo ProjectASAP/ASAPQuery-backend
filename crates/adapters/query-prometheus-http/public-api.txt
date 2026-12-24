@@ -1,10 +1,4 @@
 pub mod query_prometheus_http
-pub struct query_prometheus_http::BadParameter(_)
-pub struct query_prometheus_http::InstantQuery
-pub query_prometheus_http::InstantQuery::query: alloc::string::String
-pub query_prometheus_http::InstantQuery::time_ms: core::option::Option<i64>
-impl query_prometheus_http::InstantQuery
-pub fn query_prometheus_http::InstantQuery::parse(core::option::Option<&str>, &[u8]) -> core::result::Result<core::option::Option<Self>, query_prometheus_http::BadParameter>
 pub struct query_prometheus_http::PrometheusHttpFallback
 impl query_prometheus_http::PrometheusHttpFallback
 pub fn query_prometheus_http::PrometheusHttpFallback::new(&str, core::time::Duration) -> Self
@@ -12,19 +6,6 @@ pub fn query_prometheus_http::PrometheusHttpFallback::with_base_url(self, &str) 
 pub fn query_prometheus_http::PrometheusHttpFallback::with_timeout(self, core::time::Duration) -> Self
 impl query_engine::fallback::FallbackClient for query_prometheus_http::PrometheusHttpFallback
 pub fn query_prometheus_http::PrometheusHttpFallback::execute<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 query_engine::request::QueryRequest, &'life2 [(alloc::string::String, alloc::string::String)]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<query_engine::fallback::FallbackResponse, query_engine::fallback::FallbackError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
-pub struct query_prometheus_http::RangeQuery
-pub query_prometheus_http::RangeQuery::end_ms: i64
-pub query_prometheus_http::RangeQuery::query: alloc::string::String
-pub query_prometheus_http::RangeQuery::start_ms: i64
-pub query_prometheus_http::RangeQuery::step_ms: i64
-impl query_prometheus_http::RangeQuery
-pub fn query_prometheus_http::RangeQuery::parse(core::option::Option<&str>, &[u8]) -> core::result::Result<core::option::Option<Self>, query_prometheus_http::BadParameter>
-pub fn query_prometheus_http::RangeQuery::times_ms(&self) -> impl core::iter::traits::iterator::Iterator<Item = i64> + '_
-pub struct query_prometheus_http::VectorResponse
-pub query_prometheus_http::VectorResponse::samples: query_engine::result::Answer
-pub query_prometheus_http::VectorResponse::time_ms: i64
-impl serde_core::ser::Serialize for query_prometheus_http::VectorResponse
-pub fn query_prometheus_http::VectorResponse::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
 pub fn query_prometheus_http::bad_data(&str) -> serde_json::value::Value
 pub fn query_prometheus_http::range_response_body(&[(i64, query_engine::result::Answer)]) -> core::result::Result<alloc::vec::Vec<u8>, serde_json::error::Error>
 pub fn query_prometheus_http::router(alloc::rcs::arc::Arc<query_engine::dispatcher::QueryEngine>, query_prometheus_http::PrometheusHttpFallback, bool) -> axum::routing::Router

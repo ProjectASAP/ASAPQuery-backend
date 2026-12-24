@@ -31,4 +31,3 @@ pub ingest_file::FileSource::metric_name: alloc::string::String
 pub ingest_file::FileSource::path: std::path::PathBuf
 pub ingest_file::FileSource::value_col: alloc::string::String
 pub async fn ingest_file::ingest_file(ingest_engine::engine::InstalledPrecompute, ingest_file::FileSource, bool) -> core::result::Result<ingest_file::FileRead, ingest_file::FileIngestError>
-pub fn ingest_file::read_file<B: ingest_engine::sample_builder::SampleBuilder>(&ingest_file::FileSource, &mut B, impl core::ops::function::FnMut(alloc::vec::Vec<<B as ingest_engine::sample_builder::SampleBuilder>::Sample>) -> core::result::Result<(), alloc::string::String>) -> core::result::Result<ingest_file::FileRead, ingest_file::FileIngestError>

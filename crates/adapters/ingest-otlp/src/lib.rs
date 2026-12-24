@@ -1,8 +1,8 @@
 //! OTLP (OpenTelemetry protocol) metrics over HTTP and gRPC: an
 //! `ExportMetricsServiceRequest` body, as `POST /v1/metrics` receives it,
 //! or as the gRPC `MetricsService/Export` method does (`grpc`), decoded
-//! into the caller's samples ([`Decoder`]), and the replies the OTLP
-//! specification asks for ([`export_response_body`], [`status_body`]).
+//! into the caller's samples (`Decoder`), and the replies the OTLP
+//! specification asks for (`export_response_body`, `status_body`).
 //!
 //! # From OTLP to series
 //!
@@ -75,7 +75,7 @@
 //!
 //! # Decoding
 //!
-//! As the Remote Write decoder, [`Decoder`] walks the protobuf in place,
+//! As the Remote Write decoder, `Decoder` walks the protobuf in place,
 //! without building the request's messages, into the caller's
 //! [`SampleBuilder`] series, and keeps a series cache between requests: a
 //! point's series is looked up by the bytes of its resource's labels, its
@@ -218,7 +218,7 @@ impl<Sample, Series> Decoded<Sample, Series> {
 /// caller's series and samples through `B` ([`SampleBuilder`]): the labels
 /// it passes to [`SampleBuilder::intern`] are sorted by name, each name
 /// once, `__name__` among them.
-pub struct Decoder<B: SampleBuilder> {
+pub(crate) struct Decoder<B: SampleBuilder> {
     decompressed: Vec<u8>,
     series: SeriesCache<B::Series>,
     /// Each resource's labels and metric name (with its suffix) seen, as
@@ -237,7 +237,7 @@ pub struct Decoder<B: SampleBuilder> {
 }
 
 impl<B: SampleBuilder> Decoder<B> {
-    pub fn new(builder: B) -> Self {
+    pub(crate) fn new(builder: B) -> Self {
         Self {
             decompressed: Vec::new(),
             series: SeriesCache::new(),
@@ -254,7 +254,7 @@ impl<B: SampleBuilder> Decoder<B> {
     /// are decompressed; any other encoding is read as is, as ASAPQuery
     /// does. Errors: the body is not gzip (when it says so) or not an
     /// `ExportMetricsServiceRequest`, or is over a limit.
-    pub fn decode(
+    pub(crate) fn decode(
         &mut self,
         body: &[u8],
         content_encoding: Option<&str>,
@@ -1012,7 +1012,7 @@ fn series_labels(
 /// How an OTLP/HTTP request's body is encoded, by its `Content-Type`; the
 /// reply is encoded the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Encoding {
+pub(crate) enum Encoding {
     /// `application/x-protobuf`, and any other or no content type.
     Protobuf,
     /// `application/json`.
@@ -1020,7 +1020,7 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    pub fn of_content_type(content_type: Option<&str>) -> Self {
+    pub(crate) fn of_content_type(content_type: Option<&str>) -> Self {
         let media_type = content_type
             .and_then(|value| value.split(';').next())
             .map(str::trim);
@@ -1031,7 +1031,7 @@ impl Encoding {
         }
     }
 
-    pub fn content_type(self) -> &'static str {
+    pub(crate) fn content_type(self) -> &'static str {
         match self {
             Encoding::Protobuf => "application/x-protobuf",
             Encoding::Json => "application/json",
@@ -1043,7 +1043,7 @@ impl Encoding {
 /// `ExportMetricsServiceResponse`, with `partial_success` set to
 /// `rejected_points` and `message` when points were rejected, as OTLP/HTTP
 /// asks. The empty message (no `partial_success`) is no bytes.
-pub fn export_response_body(rejected_points: u64, message: Option<&str>) -> Vec<u8> {
+pub(crate) fn export_response_body(rejected_points: u64, message: Option<&str>) -> Vec<u8> {
     use proto::collector::metrics::v1::{
         ExportMetricsPartialSuccess, ExportMetricsServiceResponse,
     };
@@ -1065,7 +1065,7 @@ pub struct Status {
 
 /// The body of a 4xx or 5xx reply: a `Status` with `message`, encoded as
 /// the request was.
-pub fn status_body(encoding: Encoding, message: &str) -> Vec<u8> {
+pub(crate) fn status_body(encoding: Encoding, message: &str) -> Vec<u8> {
     match encoding {
         Encoding::Protobuf => Status {
             message: message.to_string(),
