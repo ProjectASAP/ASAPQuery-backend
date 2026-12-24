@@ -1148,6 +1148,9 @@ fn compact_kind(family: &FieldDataType) -> Option<CompactKind> {
             // Stored in the executor's view layout: a running mean's
             // 24-byte record (sum or mean, compensation, count).
             ExactKind::Avg => return None,
+            // Stored in the executor's view layout, which keeps a stale
+            // marker's exact NaN bits.
+            ExactKind::LastOrStaleMarker => return None,
         },
         _ => return None,
     })
