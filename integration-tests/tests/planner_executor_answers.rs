@@ -945,7 +945,8 @@ fn instant_selector_samples() -> Vec<Point> {
     points
 }
 
-/// Whether `plan` keeps a series' latest sample as a stored state.
+/// Whether `plan` keeps a series' latest sample (or stale marker: what an
+/// instant selector reads) as a stored state.
 fn keeps_latest_samples(plan: &InstallablePlan) -> bool {
     use asap_executor::planner::ir::schema::FieldDataType;
     use asap_executor::planner::summary_type::ExactKind;
@@ -953,7 +954,7 @@ fn keeps_latest_samples(plan: &InstallablePlan) -> bool {
         node.output_schema.fields.iter().any(|field| {
             matches!(
                 field.dtype,
-                FieldDataType::ExactAggregate(ExactKind::Last, _)
+                FieldDataType::ExactAggregate(ExactKind::Last | ExactKind::LastOrStaleMarker, _)
             )
         })
     })
@@ -977,7 +978,11 @@ async fn answer_from_latest_samples_as_a_raw_scan(
     );
     let mut raw_scan_inputs = common::inputs(true);
     raw_scan_inputs.deployment_capabilities.excluded_candidates =
-        serde_json::from_value(serde_json::json!([{"summary_family": {"exact": "Last"}}])).unwrap();
+        serde_json::from_value(serde_json::json!([
+            {"summary_family": {"exact": "Last"}},
+            {"summary_family": {"exact": "LastOrStaleMarker"}},
+        ]))
+        .unwrap();
     let raw_scan = plan_workload(&workload, &raw_scan_inputs)
         .unwrap_or_else(|e| panic!("{query}: {e}"))
         .0;
