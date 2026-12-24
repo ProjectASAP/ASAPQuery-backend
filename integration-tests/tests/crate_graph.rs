@@ -14,7 +14,7 @@
 //! - **ingestion adapters** (role `ingestion_adapter`) depend on `common`,
 //!   on `ingest_engine` (the ingest boundary, and the installed engine their
 //!   routes hand requests to), on `self_instrumentation` (their decode time)
-//!   and on `prometheus_remote_write` (the shared protobuf wire decoding and
+//!   and on `ingest_prometheus_remote_write` (the shared protobuf wire decoding and
 //!   Remote Write replies);
 //! - **query adapters** (role `query_adapter`) depend on `common` and on
 //!   `query_engine` (the query boundary, and the engine their routes answer
@@ -33,7 +33,7 @@
 //!   `planner` to plan their workloads, and on any pinned external crate;
 //!   no crate but `integration_tests` depends on `asapdb_server`, no crate
 //!   on `integration_tests`, and no other crate on an adapter (an ingestion
-//!   adapter on `prometheus_remote_write` aside).
+//!   adapter on `ingest_prometheus_remote_write` aside).
 //!
 //! The edges the rules forbid but the workspace has today are listed, each
 //! with its reason and the step that removes it, in [`EXCEPTIONS`]. A new
@@ -272,7 +272,7 @@ fn workspace_crate_graph_follows_the_dependency_rules() {
 }
 
 /// One message per package of `metadata` whose name is not its directory's
-/// name with `-` as `_` (`crates/data-plane/ingest-engine` is
+/// name with `-` as `_` (`crates/core/data-plane/ingest-engine` is
 /// `ingest_engine`), so a package is found by its folder and the other way
 /// round.
 fn package_name_violations(metadata: &Value) -> Vec<String> {
