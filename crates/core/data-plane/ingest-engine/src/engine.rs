@@ -741,25 +741,11 @@ impl InstalledPrecompute {
         let views = Arc::new(views);
         shared.view_writer.publish(views.clone());
         let persist = match persistence {
-            Some(persistence) => {
-                shared
-                    .metrics
-                    .view_windows_loaded
-                    .store(persistence.windows_loaded(), Ordering::Relaxed);
-                shared
-                    .metrics
-                    .view_files_set_aside
-                    .store(persistence.files_set_aside(), Ordering::Relaxed);
-                shared
-                    .metrics
-                    .view_file_bytes
-                    .store(persistence.file_bytes(), Ordering::Relaxed);
-                Some(persistence.start(
-                    shared.persist_backlog.clone(),
-                    shared.metrics.clone(),
-                    running.clone(),
-                )?)
-            }
+            Some(persistence) => Some(persistence.start(
+                shared.persist_backlog.clone(),
+                shared.metrics.clone(),
+                running.clone(),
+            )?),
             None => None,
         };
         let precompute_exited = spawn_precompute(

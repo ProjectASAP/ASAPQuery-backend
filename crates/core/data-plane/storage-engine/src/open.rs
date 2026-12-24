@@ -5,7 +5,7 @@
 //! them stay inside this crate.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use asap_executor::planner::plan::materialized_view::MaterializedView;
@@ -52,6 +52,7 @@ pub fn open(config: StorageConfig) -> (RawWriter, ViewWriter, Snapshots) {
         ViewWriter {
             published: published.clone(),
             persisted: config.persisted_views,
+            opened: Arc::default(),
         },
         Snapshots { published },
     )
@@ -77,6 +78,9 @@ impl RawWriter {
 pub struct ViewWriter {
     published: Arc<PublishedStore>,
     persisted: Option<PersistedViews>,
+    /// Set by the first [`Self::open_views`], shared by the clones: the
+    /// view directory is opened once.
+    opened: Arc<AtomicBool>,
 }
 
 impl ViewWriter {
@@ -86,12 +90,19 @@ impl ViewWriter {
     /// view directory, and the windows of this plan stored in its files
     /// are indexed (not decoded: the first reads decode what they read),
     /// those marked incomplete before the restart staying so; the returned
-    /// [`ViewPersistence`] starts the threads that write new windows.
+    /// [`ViewPersistence`] starts the threads that write new windows. The
+    /// views are opened once: a second call, by this writer or a clone, is
+    /// refused.
     pub fn open_views(
         &self,
         groups: &[Vec<(MaterializedView, SchemaRef)>],
         stream_start_ms: Option<i64>,
     ) -> std::io::Result<(ViewStore, Option<ViewPersistence>)> {
+        if self.opened.swap(true, Ordering::SeqCst) {
+            return Err(std::io::Error::other(
+                "the views of this storage are already open",
+            ));
+        }
         let Some(persisted) = self.persisted.clone() else {
             return Ok((
                 ViewStore::default().with_stream_start(stream_start_ms),
@@ -168,30 +179,26 @@ impl ViewPersistence {
         self.restarted
     }
 
-    /// Stored windows indexed at the open.
-    pub fn windows_loaded(&self) -> u64 {
-        self.windows_loaded
-    }
-
-    /// Files set aside at the open: of another plan, group or version.
-    pub fn files_set_aside(&self) -> u64 {
-        self.files.set_aside()
-    }
-
-    /// Bytes of the view files.
-    pub fn file_bytes(&self) -> u64 {
-        self.files.bytes()
-    }
-
-    /// Starts the `persist-N` threads, counting their queue in `backlog`,
-    /// and the `view-cache` thread, which keeps the window cache within its
-    /// budget while `running`.
+    /// Records in `metrics` what the open found (the stored windows
+    /// indexed, the files set aside, the files' bytes), then starts the
+    /// `persist-N` threads, counting their queue in `backlog`, and the
+    /// `view-cache` thread, which keeps the window cache within its budget
+    /// while `running`.
     pub fn start(
         self,
         backlog: Arc<PersistBacklog>,
         metrics: Arc<Metrics>,
         running: Arc<AtomicBool>,
     ) -> std::io::Result<PersistPool> {
+        metrics
+            .view_windows_loaded
+            .store(self.windows_loaded, Ordering::Relaxed);
+        metrics
+            .view_files_set_aside
+            .store(self.files.set_aside(), Ordering::Relaxed);
+        metrics
+            .view_file_bytes
+            .store(self.files.bytes(), Ordering::Relaxed);
         let pool = PersistPool::spawn(self.files, self.persist, backlog, metrics)?;
         let (tier, budget) = (self.tier.clone(), self.tier.cache.max_bytes());
         std::thread::Builder::new()

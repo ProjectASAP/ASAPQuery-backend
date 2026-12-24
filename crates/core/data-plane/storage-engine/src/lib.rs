@@ -43,9 +43,7 @@ pub use segment::ViewRead;
 pub use store::ViewTier;
 pub use window_cache::{CacheStats, WindowCache};
 // Named by exported signatures: a cached window's key
-// (`WindowCache::insert`), a stored window's place in its segment
-// (`WindowSlot::stored`, `ViewStore::append_stored`).
-pub use segment::WindowLocation;
+// (`WindowCache::insert`).
 pub use window_cache::WindowKey;
 // The raw data and view stores the ingest engine still builds itself
 // (each ingest shard's raw data, the committer's views, the panes
@@ -62,10 +60,64 @@ pub use segment::with_view_layout_states;
 pub use store::{column_kind, scanned_metrics, stored_metric, ColumnKind};
 
 /// For this crate's tests and the micro benchmarks only (feature
-/// `test-support`): the view files below the handles.
+/// `test-support`): the view files below the handles, where a window is
+/// stored in them, and the view store calls that build a store over them
+/// (each the crate-private method of the same name).
 #[cfg(feature = "test-support")]
 pub mod test_support {
+    use std::sync::Arc;
+
+    use asap_executor::planner::plan::materialized_view::MaterializedView;
+    use asap_executor::values::SchemaRef;
+    use asap_executor::Error;
+
     pub use crate::persist::{ViewFiles, Written};
+    pub use crate::segment::WindowLocation;
+    use crate::{ViewStore, ViewTier, WindowSlot};
+
+    /// `ViewStore`'s calls over view files.
+    pub trait ViewStoreTesting: Sized {
+        /// An empty store whose windows, once written, are read through
+        /// `tier`.
+        fn tiered(tier: Arc<ViewTier>) -> Self;
+        /// Adds `view`'s window covering `time_range_ms` already written at
+        /// `location`, read back as `schema`.
+        fn append_stored(
+            &mut self,
+            view: &MaterializedView,
+            time_range_ms: (i64, i64),
+            location: WindowLocation,
+            schema: SchemaRef,
+        ) -> Result<(), Error>;
+    }
+
+    impl ViewStoreTesting for ViewStore {
+        fn tiered(tier: Arc<ViewTier>) -> Self {
+            ViewStore::tiered(tier)
+        }
+
+        fn append_stored(
+            &mut self,
+            view: &MaterializedView,
+            time_range_ms: (i64, i64),
+            location: WindowLocation,
+            schema: SchemaRef,
+        ) -> Result<(), Error> {
+            ViewStore::append_stored(self, view, time_range_ms, location, schema)
+        }
+    }
+
+    /// `WindowSlot`'s call once its window is written.
+    pub trait WindowSlotTesting {
+        /// The window was written at `location`.
+        fn stored(&self, location: WindowLocation);
+    }
+
+    impl WindowSlotTesting for WindowSlot {
+        fn stored(&self, location: WindowLocation) {
+            WindowSlot::stored(self, location)
+        }
+    }
 }
 
 /// The largest time, in milliseconds either side of the epoch, the data

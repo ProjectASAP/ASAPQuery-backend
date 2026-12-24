@@ -310,7 +310,11 @@ impl CompiledQueries {
         snapshot: &Snapshot,
     ) -> Option<Answer> {
         let cache = self.result_cache.as_ref()?;
-        cache.get(self.root(root).ok()?, time_ms, snapshot.store.views())
+        cache.get(
+            self.root(root).ok()?,
+            time_ms,
+            snapshot.storage_snapshot.views(),
+        )
     }
 
     /// The result cache, when it is on.
@@ -323,7 +327,7 @@ impl CompiledQueries {
     /// share one, so each raw chunk they read whole is converted once.
     pub fn snapshot(&self, snapshots: &Snapshots) -> Snapshot {
         Snapshot {
-            store: snapshots.current(),
+            storage_snapshot: snapshots.current(),
             raw_reads: Arc::default(),
         }
     }
@@ -344,7 +348,7 @@ impl CompiledQueries {
         snapshot: &Snapshot,
     ) -> Result<Answer, QueryRunError> {
         let root = self.root(root)?;
-        let watermark_ms = snapshot.store.watermark_ms();
+        let watermark_ms = snapshot.storage_snapshot.watermark_ms();
         let batches = self.output(root, time_ms, snapshot)?;
         let compiled = &self.runs[&root].compiled;
         let schema = compiled
@@ -360,7 +364,7 @@ impl CompiledQueries {
                     time_ms,
                     answer.clone(),
                     watermark_ms,
-                    snapshot.store.views().revision(),
+                    snapshot.storage_snapshot.views().revision(),
                 );
             }
         }
@@ -380,9 +384,9 @@ impl CompiledQueries {
             self.results.get_or_compute(
                 node,
                 time_ms,
-                snapshot.store.watermark_ms(),
+                snapshot.storage_snapshot.watermark_ms(),
                 self.reads_raw_data.contains(&node),
-                snapshot.store.views(),
+                snapshot.storage_snapshot.views(),
                 || self.run(node, time_ms, snapshot),
             )
         } else {
@@ -405,7 +409,7 @@ impl CompiledQueries {
         }
         let run_store = Arc::new(
             snapshot
-                .store
+                .storage_snapshot
                 .for_run(Some(snapshot.raw_reads.clone()), shared),
         );
         run_compiled(&run.compiled, run_store.clone(), time_ms, &self.limits).map_err(|error| {
@@ -430,21 +434,21 @@ const _: fn() = || {
 /// started and the watermark then ([`storage_engine::Snapshot`]), and the
 /// raw chunks they converted so far.
 pub struct Snapshot {
-    store: storage_engine::Snapshot,
+    storage_snapshot: storage_engine::Snapshot,
     raw_reads: Arc<RawReads>,
 }
 
 impl Snapshot {
     /// The views as of this snapshot.
     pub(crate) fn views(&self) -> &Arc<ViewStore> {
-        self.store.views()
+        self.storage_snapshot.views()
     }
 
     /// Every stored view's rows: per view, each window's `(start, end]`
     /// and batches, oldest first (for comparing two engines' views).
     #[doc(hidden)]
     pub fn view_rows(&self) -> storage_engine::ViewRowsByView {
-        self.store.views().rows()
+        self.storage_snapshot.views().rows()
     }
 }
 

@@ -1055,8 +1055,9 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// What a run of the ingest engine reads: `raw_data` and `views` as it
-    /// holds them, not as published.
+    /// A snapshot of `raw_data` and `views` with no watermark, every
+    /// series read. For tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(raw_data: RawShards, views: Arc<ViewStore>) -> Self {
         Self::published(raw_data, views, None)
     }
@@ -1088,7 +1089,7 @@ impl Snapshot {
     ) -> Self {
         Self {
             partition: partition.map(PartitionReads::new),
-            ..Self::new(raw_data, views)
+            ..Self::published(raw_data, views, None)
         }
     }
 
@@ -1436,7 +1437,7 @@ impl WindowSlot {
 
     /// The window was written at `location`: it leaves memory unless the
     /// cache keeps it.
-    pub fn stored(&self, location: WindowLocation) {
+    pub(crate) fn stored(&self, location: WindowLocation) {
         let mut state = self.lock();
         let SlotState::Pending(batches) = &state.0 else {
             return;
@@ -1779,13 +1780,13 @@ const REVISIONS_KEPT: usize = 4096;
 
 impl ViewStore {
     /// Declares where the producer's stream starts (see `stream_start_ms`).
-    pub fn with_stream_start(mut self, stream_start_ms: Option<i64>) -> Self {
+    pub(crate) fn with_stream_start(mut self, stream_start_ms: Option<i64>) -> Self {
         self.stream_start_ms = stream_start_ms;
         self
     }
 
     /// An empty store whose windows, once written, are read through `tier`.
-    pub fn tiered(tier: Arc<ViewTier>) -> Self {
+    pub(crate) fn tiered(tier: Arc<ViewTier>) -> Self {
         Self {
             tier: Some(tier),
             ..Self::default()
@@ -1888,7 +1889,7 @@ impl ViewStore {
 
     /// Adds `view`'s window covering `time_range_ms` already written at
     /// `location` (indexed at startup), read back as `schema`.
-    pub fn append_stored(
+    pub(crate) fn append_stored(
         &mut self,
         view: &MaterializedView,
         time_range_ms: (i64, i64),
