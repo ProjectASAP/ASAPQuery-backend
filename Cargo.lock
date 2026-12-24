@@ -350,7 +350,7 @@ dependencies = [
 [[package]]
 name = "asap-collector-contract"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPCollector?rev=fba59e5c43ee98a279e43a7c41a8c3713e624661#fba59e5c43ee98a279e43a7c41a8c3713e624661"
+source = "git+https://github.com/ProjectASAP/ASAPCollector?rev=b49cacb019c86fe83837a5592c354295e9ae6a37#b49cacb019c86fe83837a5592c354295e9ae6a37"
 dependencies = [
  "asap-collector-otlp",
  "asap-types",
@@ -361,7 +361,7 @@ dependencies = [
 [[package]]
 name = "asap-collector-otlp"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPCollector?rev=fba59e5c43ee98a279e43a7c41a8c3713e624661#fba59e5c43ee98a279e43a7c41a8c3713e624661"
+source = "git+https://github.com/ProjectASAP/ASAPCollector?rev=b49cacb019c86fe83837a5592c354295e9ae6a37#b49cacb019c86fe83837a5592c354295e9ae6a37"
 
 [[package]]
 name = "asap-cost"

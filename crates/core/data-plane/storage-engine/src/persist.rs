@@ -1501,6 +1501,24 @@ mod tests {
                 .collect();
             out.push((format!("{kind:?}"), window_batch(10, family, states)));
         }
+        // An instant selector's state: row 1's latest sample is the
+        // Prometheus stale marker (its series ended), which must read back
+        // with its exact NaN bits from a compact column.
+        let family = FieldDataType::ExactAggregate(
+            ExactKind::LastOrStaleMarker,
+            ExactParams::LastOrStaleMarker,
+        );
+        let states: Vec<Arc<dyn AggregateCore>> = (0..3)
+            .map(|row| {
+                let mut state = ExactAccumulator::new(family.clone(), false).unwrap();
+                state.update(None, row as f64, 1_000);
+                if row == 1 {
+                    state.update(None, f64::from_bits(0x7ff0_0000_0000_0002), 2_000);
+                }
+                Arc::new(state) as Arc<dyn AggregateCore>
+            })
+            .collect();
+        out.push(("LastOrStaleMarker".into(), window_batch(10, family, states)));
         let mut grid = HydraCms::new(2, 16, 32, 3).unwrap();
         for (group, item) in [("g1", "a"), ("g1", "b"), ("g2", "a")] {
             grid.count(group, item, 1).unwrap();

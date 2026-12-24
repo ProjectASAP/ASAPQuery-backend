@@ -3657,7 +3657,7 @@ mod tests {
                     let margin_ms = IngestionOptions::default().view_retention_margin_ms;
                     (
                         view.node_id,
-                        storage_engine::kept_ms(view) + margin_ms as i64,
+                        storage_engine::kept_ms(view).saturating_add(margin_ms as i64),
                     )
                 })
                 .collect();

@@ -1144,13 +1144,13 @@ fn compact_kind(family: &FieldDataType) -> Option<CompactKind> {
             ExactKind::Min | ExactKind::Max => CompactKind::MinMax,
             ExactKind::Counter => CompactKind::Counter,
             ExactKind::IRate => CompactKind::LastTwoSamples,
-            ExactKind::Last => CompactKind::LastSample,
+            // The same 24-byte record (present, timestamp, value); the
+            // compact float stream keeps each value's bits, so a stale
+            // marker (a NaN) reads back as one.
+            ExactKind::Last | ExactKind::LastOrStaleMarker => CompactKind::LastSample,
             // Stored in the executor's view layout: a running mean's
             // 24-byte record (sum or mean, compensation, count).
             ExactKind::Avg => return None,
-            // Stored in the executor's view layout, which keeps a stale
-            // marker's exact NaN bits.
-            ExactKind::LastOrStaleMarker => return None,
         },
         _ => return None,
     })
