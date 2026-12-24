@@ -401,15 +401,17 @@ not stored) with a Prometheus `execution` error (422,
 
 | Path | Holds |
 |---|---|
-| `crates/core/planner/` | package `planner`: workload → `asap-planner` → plan file |
+| `bins/asapdb-cli/` | package `asapdb-cli`: the `planner` executable: workload → plan file, and the collector's views file |
+| `crates/core/planner/` | package `planner` (library): workload → `asap-planner` → plan |
 | `crates/common/` | package `common`: the types no single crate owns (the installed plan, `holds_order_sensitive_state`); the query boundary's types live in `query_engine`, the ingest boundary's in `ingest_engine` |
 | `bins/asapdb-server/` | package `asapdb-server`: the `data_plane` executable: its CLI, the wiring of the storage, engines and adapters, the plan install, and the status, readiness, event-time barrier and `/metrics` routes |
 | `integration-tests/` | package `integration-tests`: the end-to-end tests, their workloads, and the crate-graph check |
+| `examples/` | package `examples`: runnable examples (`remote_write_load`, a Remote Write load generator) |
 | `crates/core/data-plane/ingest-engine/` | package `ingest-engine`: ingest shards, the ingest coordinator, push pipelines and the precompute pool, the declared-sign check, back-pressure, and forward mode's delivery to the raw store; owns the ingest boundary (`SampleBuilder`, the collector view metrics) |
 | `crates/core/data-plane/query-engine/` | package `query-engine`: `QueryEngine` (matches a query to the plan's roots, answers it on the query workers, decides how an unanswered query falls back), SQL window matching, the result cache; owns the query boundary (`QueryRequest`, `QueryResult`, `FallbackClient`) |
 | `crates/core/data-plane/storage-engine/` | package `storage-engine`: raw samples and views in memory, the view cache, segments, persistence and the persist threads |
 | `crates/self-instrumentation/` | package `self-instrumentation`: the backend's measurements of itself, and their `/metrics` text |
-| `crates/benchmarks/` | the backend alone: `micro/` benchmarks (examples of `asapdb_server`) and `scripts/` |
+| `crates/benchmarks/` | the backend alone: `micro/` benchmarks (examples of `asapdb-server`) and `scripts/` |
 | `crates/adapters/ingest-prometheus-remote-write/` | package `ingest-prometheus-remote-write`: Remote Write v1 decoding and validation, `POST /api/v1/write` (and forward mode's tee to the raw store); its protobuf reader, series cache and replies also serve the other ingest adapters |
 | `crates/adapters/ingest-victoriametrics-remote-write/` | package `ingest-victoriametrics-remote-write`: VictoriaMetrics Remote Write (the Remote Write protobuf, zstd-compressed), `POST /api/v1/import` |
 | `crates/adapters/ingest-file/` | package `ingest-file`: CSV and JSON-lines files read into samples, with ASAPQuery's file ingest options, `--ingest-file` |
