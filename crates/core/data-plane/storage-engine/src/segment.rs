@@ -778,7 +778,9 @@ impl WindowLocation {
         self.revision
     }
 
-    /// The segment file holding the fragment.
+    /// The segment file holding the fragment. For tests and the micro
+    /// benchmarks.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn segment_path(&self) -> &Path {
         &self.segment.path
     }
