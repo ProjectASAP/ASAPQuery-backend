@@ -415,28 +415,14 @@ mod tests {
 
     /// The engine checks the plan's query tasks against the DAG at install
     /// and refuses a plan they disagree with, saying why: each case is the
-    /// planner's plan for Example 1 changed by hand.
+    /// planner's plan for Example 1 changed by hand. A plan without the
+    /// shared task is not among them: every run then computes the node, as
+    /// with sharing off (slower, not wrong).
     #[test]
     fn install_refuses_a_plan_whose_query_tasks_disagree_with_the_dag() {
         let sharing = planner::ParallelismInputs::default();
-        let off = planner::ParallelismInputs {
-            share_one_evaluation_results: false,
-            ..sharing.clone()
-        };
         type Change = Box<dyn Fn(&mut InstalledPlan)>;
         let cases: Vec<(&str, InstalledPlan, Change, &str)> = vec![
-            (
-                "the shared node missing from the plan (each run computes it, sharing on)",
-                example1(&off),
-                Box::new(|plan| plan.parallelism.query.share_one_evaluation_results = true),
-                "is computed by the runs of query tasks [0, 1]",
-            ),
-            (
-                "a shared task with sharing off",
-                example1(&sharing),
-                Box::new(|plan| plan.parallelism.query.share_one_evaluation_results = false),
-                "with sharing off",
-            ),
             (
                 "a root's nodes missing a node its run computes",
                 example1(&sharing),

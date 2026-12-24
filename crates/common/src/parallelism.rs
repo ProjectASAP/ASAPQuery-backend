@@ -13,7 +13,7 @@
 //! closes) is not a kind of parallelism; it is a separate attribute
 //! ([`BuildTiming`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use asap_types::ir::operator::arguments::Source;
 use asap_types::ir::operator::{mergeability, Mergeability, PartitionKey};
@@ -105,12 +105,9 @@ pub struct QueryParallelism {
     /// Data parallelism by time: a range query's steps run on different
     /// workers, at most this many of one request in flight.
     pub range_steps_in_flight: u32,
-    /// Whether a query-time `OneEvaluation` node several queries' runs read
-    /// is computed once per evaluation time, in a shared task; off, every
-    /// run reading it computes it (no shared task, no waits).
-    pub share_one_evaluation_results: bool,
     /// Node parallelism: one task per query root and per shared node; a
-    /// task comes after every task it waits for.
+    /// task comes after every task it waits for. No shared task: every run
+    /// computes every node it reads (sharing off).
     pub tasks: Vec<QueryTask>,
 }
 
@@ -119,7 +116,7 @@ pub struct QueryParallelism {
 pub struct QueryTask {
     /// The node the run outputs: a query root, or a shared node.
     pub output: PhysicalASAPNodeId,
-    /// Every node the run computes ([`query_run`]): the output and the
+    /// Every node the run computes ([`DagInputs::query_run`]): the output and the
     /// nodes below it, not passing materialized views or other tasks'
     /// shared outputs, in id order.
     pub nodes: Vec<PhysicalASAPNodeId>,
@@ -132,38 +129,52 @@ pub struct QueryTask {
     pub waits_for: Vec<usize>,
 }
 
-/// The nodes one query run outputting `output` computes, and the slots it
-/// reads instead: walking down from `output`, a node of `views` (a
-/// materialized view) or of `slots` other than `output` (another task's
-/// shared output) is read, not computed, and not walked below. A view is
-/// never computed, even as `output`. The one walk the planner cuts query
-/// tasks with and the query engine checks a plan's tasks against.
-pub fn query_run(
-    dag: &PhysicalASAPDAG,
-    output: PhysicalASAPNodeId,
-    views: &BTreeSet<PhysicalASAPNodeId>,
-    slots: &BTreeSet<PhysicalASAPNodeId>,
-) -> QueryRun {
-    let mut run = QueryRun::default();
-    let mut pending = vec![output];
-    while let Some(id) = pending.pop() {
-        if views.contains(&id) || (id != output && slots.contains(&id)) {
-            if id != output {
-                run.reads.insert(id);
-            }
-            continue;
+/// Each node's inputs in one DAG, indexed once, for walking it.
+#[derive(Debug, Clone, Default)]
+pub struct DagInputs {
+    inputs: HashMap<PhysicalASAPNodeId, Vec<PhysicalASAPNodeId>>,
+}
+
+impl DagInputs {
+    pub fn new(dag: &PhysicalASAPDAG) -> Self {
+        let mut inputs: HashMap<PhysicalASAPNodeId, Vec<PhysicalASAPNodeId>> = HashMap::new();
+        for edge in &dag.edges {
+            inputs.entry(edge.consumer).or_default().push(edge.producer);
         }
-        if !run.nodes.insert(id) {
-            continue;
-        }
-        pending.extend(
-            dag.edges
-                .iter()
-                .filter(|edge| edge.consumer == id)
-                .map(|edge| edge.producer),
-        );
+        Self { inputs }
     }
-    run
+
+    /// The nodes `node` reads, in edge order.
+    pub fn of(&self, node: PhysicalASAPNodeId) -> &[PhysicalASAPNodeId] {
+        self.inputs.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    /// The nodes one query run outputting `output` computes, and the slots
+    /// it reads instead: walking down from `output`, a node of `views` (a
+    /// materialized view, even `output` itself) or of `slots` other than
+    /// `output` (another task's shared output) is read, not computed, and
+    /// not walked below. The one walk the planner cuts query tasks with and
+    /// the query engine checks a plan's tasks against and compiles each
+    /// run's slots from.
+    pub fn query_run(
+        &self,
+        output: PhysicalASAPNodeId,
+        views: &BTreeSet<PhysicalASAPNodeId>,
+        slots: &BTreeSet<PhysicalASAPNodeId>,
+    ) -> QueryRun {
+        let mut run = QueryRun::default();
+        let mut pending = vec![output];
+        while let Some(id) = pending.pop() {
+            if views.contains(&id) || (id != output && slots.contains(&id)) {
+                run.reads.insert(id);
+                continue;
+            }
+            if run.nodes.insert(id) {
+                pending.extend_from_slice(self.of(id));
+            }
+        }
+        run
+    }
 }
 
 /// Whether `node` may be a shared query task's output: a query-time
@@ -175,12 +186,13 @@ pub fn shareable_at_query_time(node: &PhysicalASAPDAGNode) -> bool {
         && node.output_state.timing == ExecutionTiming::QueryTime
 }
 
-/// What one query run computes and reads ([`query_run`]).
+/// What one query run computes and reads ([`DagInputs::query_run`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryRun {
     /// The nodes it computes, its `Scan`s included.
     pub nodes: BTreeSet<PhysicalASAPNodeId>,
-    /// The views and other tasks' shared outputs it reads.
+    /// The views (its output, when that is a view) and other tasks' shared
+    /// outputs it reads: its slots.
     pub reads: BTreeSet<PhysicalASAPNodeId>,
 }
 

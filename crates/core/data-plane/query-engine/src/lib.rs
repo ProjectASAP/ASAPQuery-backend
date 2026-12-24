@@ -33,7 +33,7 @@ use asap_executor::planner::plan::materialized_view::{MaterializedView, STATE_FO
 use asap_executor::planner::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
 use asap_executor::runtime::{Limits, RunContext, Scope};
 use asap_executor::values::{Batch, Value};
-use common::{query_run, shareable_at_query_time, QueryParallelism};
+use common::{shareable_at_query_time, DagInputs, QueryParallelism, QueryRun};
 use futures::executor::block_on;
 use futures::StreamExt;
 use self_instrumentation::QueryMetrics;
@@ -159,7 +159,7 @@ impl CompiledQueries {
     ) -> anyhow::Result<Self> {
         let dag = &plan.dag;
         let view_ids: HashSet<PhysicalASAPNodeId> = views.iter().map(|v| v.node_id).collect();
-        check_tasks(dag, &view_ids.iter().copied().collect(), parallelism)?;
+        let runs = check_tasks(dag, &view_ids.iter().copied().collect(), parallelism)?;
         let shared: BTreeSet<PhysicalASAPNodeId> = parallelism
             .tasks
             .iter()
@@ -181,18 +181,19 @@ impl CompiledQueries {
             }
         }
         let mut compiled: BTreeMap<PhysicalASAPNodeId, Result<Run, String>> = BTreeMap::new();
-        for node in parallelism.tasks.iter().map(|task| task.output) {
-            // A shared node's own run computes it, rather than reading it.
-            let own_slots: Vec<MaterializedView> = slots
+        for (task, run) in parallelism.tasks.iter().zip(&runs) {
+            let node = task.output;
+            // The slots its run reads: the views and the shared outputs of
+            // the tasks it waits for (a shared node's own run computes it).
+            let read: Vec<MaterializedView> = slots
                 .iter()
-                .filter(|v| !(shared.contains(&node) && v.node_id == node))
+                .filter(|slot| run.reads.contains(&slot.node_id))
                 .cloned()
                 .collect();
-            let read = slots_read(dag, &own_slots, node);
-            let reads = read
+            let reads = task
+                .waits_for
                 .iter()
-                .map(|v| v.node_id)
-                .filter(|id| shared.contains(id))
+                .map(|&index| parallelism.tasks[index].output)
                 .collect();
             let run = compile(dag, &read, &[node as u64])
                 .map(|compiled| Run { compiled, reads })
@@ -462,18 +463,19 @@ fn runnable(
         .try_for_each(|&read| runnable(read, compiled))
 }
 
-/// Checks `parallelism`'s tasks against `dag`, whose views are `views`:
-/// every query root has a task and every task outputs a root or a shared
-/// node; a shared task outputs a query-time `OneEvaluation` node, and none
-/// is shared with sharing off; each task's `nodes` are the nodes its run
-/// computes ([`common::query_run`]) and it waits for exactly the earlier
-/// shared tasks whose outputs its run reads; with sharing on, no node other
-/// than a `Scan` is computed by two tasks' runs.
+/// Checks `parallelism`'s tasks against `dag`, whose views are `views`,
+/// and returns each task's run ([`DagInputs::query_run`]), which its
+/// compilation binds the slots of: every query root has a task and every
+/// task outputs a root or a shared node; a shared task outputs a query-time
+/// `OneEvaluation` node; each task's `nodes` are the nodes its run computes
+/// and it waits for exactly the earlier shared tasks whose outputs its run
+/// reads. A node no task shares is computed by every run reading it: a
+/// slower plan, not a wrong one (sharing off has no shared task).
 fn check_tasks(
     dag: &PhysicalASAPDAG,
     views: &BTreeSet<PhysicalASAPNodeId>,
     parallelism: &QueryParallelism,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<QueryRun>> {
     let tasks = &parallelism.tasks;
     let nodes: HashMap<PhysicalASAPNodeId, _> = dag.nodes.iter().map(|n| (n.id, n)).collect();
     let shared: BTreeSet<PhysicalASAPNodeId> = tasks
@@ -481,9 +483,6 @@ fn check_tasks(
         .filter(|task| task.shared)
         .map(|task| task.output)
         .collect();
-    if !parallelism.share_one_evaluation_results && !shared.is_empty() {
-        anyhow::bail!("the parallelism plan shares query-time nodes {shared:?} with sharing off");
-    }
     let mut task_of: HashMap<PhysicalASAPNodeId, usize> = HashMap::new();
     for (index, task) in tasks.iter().enumerate() {
         if let Some(other) = task_of.insert(task.output, index) {
@@ -496,7 +495,8 @@ fn check_tasks(
     if let Some(root) = dag.roots.iter().find(|root| !task_of.contains_key(root)) {
         anyhow::bail!("the parallelism plan runs no query task for root {root}");
     }
-    let mut runs_of: BTreeMap<PhysicalASAPNodeId, Vec<usize>> = BTreeMap::new();
+    let inputs = DagInputs::new(dag);
+    let mut runs = Vec::with_capacity(tasks.len());
     for (index, task) in tasks.iter().enumerate() {
         let output = task.output;
         let Some(node) = nodes.get(&output) else {
@@ -514,7 +514,7 @@ fn check_tasks(
                 node.lifetime
             );
         }
-        let run = query_run(dag, output, views, &shared);
+        let run = inputs.query_run(output, views, &shared);
         let computed: Vec<PhysicalASAPNodeId> = run.nodes.iter().copied().collect();
         if task.nodes != computed {
             anyhow::bail!(
@@ -538,26 +538,9 @@ fn check_tasks(
         if let Some(later) = reads.iter().find(|&&read| read >= index) {
             anyhow::bail!("query task {index} waits for task {later}, not before it");
         }
-        for id in run.nodes {
-            if !matches!(
-                nodes[&id].payload,
-                Operator::NonASAP(NonASAPOp::Scan { .. })
-            ) {
-                runs_of.entry(id).or_default().push(index);
-            }
-        }
+        runs.push(run);
     }
-    if parallelism.share_one_evaluation_results {
-        if let Some((id, runs)) = runs_of.iter().find(|(_, runs)| runs.len() > 1) {
-            let node = nodes[id];
-            anyhow::bail!(
-                "node {id} ({:?}, {:?}) is computed by the runs of query tasks {runs:?}: the parallelism plan shares query-time nodes but not this one",
-                node.output_state.timing,
-                node.lifetime
-            );
-        }
-    }
-    Ok(())
+    Ok(runs)
 }
 
 /// Whether a `Scan` is reachable from `root` without passing a view in

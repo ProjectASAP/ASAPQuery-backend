@@ -30,8 +30,8 @@ use asap_types::plan::physical_asap_dag::{
 };
 use asap_types::plan::time_window::{windows_computed_from, TimeWindow};
 use common::{
-    carries_state_across_windows, computes_each_series_alone, query_run, shareable_at_query_time,
-    BuildTiming, DataParallelism, IngestParallelism, IngestTask, ParallelismPlan, QueryParallelism,
+    carries_state_across_windows, computes_each_series_alone, shareable_at_query_time, BuildTiming,
+    DagInputs, DataParallelism, IngestParallelism, IngestTask, ParallelismPlan, QueryParallelism,
     QueryRun, QueryTask,
 };
 
@@ -128,7 +128,7 @@ pub fn plan_parallelism(
             close_time_workers: inputs.close_time_workers,
             tasks,
         },
-        query: query_parallelism(dag, &views, inputs)?,
+        query: query_parallelism(&index, &views, inputs)?,
     })
 }
 
@@ -137,19 +137,20 @@ pub fn plan_parallelism(
 /// query root and per shared node ([`shared_nodes`]), the shared ones first,
 /// each after the shared tasks it reads.
 fn query_parallelism(
-    dag: &PhysicalASAPDAG,
+    index: &DagIndex,
     views: &BTreeSet<PhysicalASAPNodeId>,
     inputs: &ParallelismInputs,
 ) -> Result<QueryParallelism, ParallelismError> {
+    let dag = index.dag;
     let shared = if inputs.share_one_evaluation_results {
-        shared_nodes(dag, views)?
+        shared_nodes(index, views)?
     } else {
         BTreeSet::new()
     };
     let runs: HashMap<PhysicalASAPNodeId, QueryRun> = shared
         .iter()
         .chain(&dag.roots)
-        .map(|&output| (output, query_run(dag, output, views, &shared)))
+        .map(|&output| (output, index.inputs.query_run(output, views, &shared)))
         .collect();
     // The shared outputs, each after the shared outputs its run reads.
     fn after_reads(
@@ -195,7 +196,6 @@ fn query_parallelism(
     Ok(QueryParallelism {
         workers: inputs.query_workers,
         range_steps_in_flight: inputs.query_workers,
-        share_one_evaluation_results: inputs.share_one_evaluation_results,
         tasks,
     })
 }
@@ -207,10 +207,10 @@ fn query_parallelism(
 /// error: the plan does not share it. A `Scan` is a read, not a
 /// computation, and is never cut.
 fn shared_nodes(
-    dag: &PhysicalASAPDAG,
+    index: &DagIndex,
     views: &BTreeSet<PhysicalASAPNodeId>,
 ) -> Result<BTreeSet<PhysicalASAPNodeId>, ParallelismError> {
-    let index = DagIndex::new(dag);
+    let dag = index.dag;
     let is_scan = |id: PhysicalASAPNodeId| {
         matches!(
             index.operator(id),
@@ -224,7 +224,7 @@ fn shared_nodes(
             dag.roots.iter().chain(&cut).copied().collect();
         let mut runs_of: HashMap<PhysicalASAPNodeId, usize> = HashMap::new();
         for &run_root in &run_roots {
-            for id in query_run(dag, run_root, views, &cut).nodes {
+            for id in index.inputs.query_run(run_root, views, &cut).nodes {
                 *runs_of.entry(id).or_default() += 1;
             }
         }
@@ -239,7 +239,7 @@ fn shared_nodes(
         // The topmost: no input path from another of them reaches them.
         let below: HashSet<PhysicalASAPNodeId> = several
             .iter()
-            .flat_map(|id| index.inputs.get(id).into_iter().flatten().copied())
+            .flat_map(|id| index.inputs.of(*id).iter().copied())
             .collect();
         for &id in several.iter().filter(|id| !below.contains(id)) {
             let node = index.nodes[&id];
@@ -511,19 +511,15 @@ fn split_collector_views(
 struct DagIndex<'a> {
     dag: &'a PhysicalASAPDAG,
     nodes: HashMap<PhysicalASAPNodeId, &'a PhysicalASAPDAGNode>,
-    inputs: HashMap<PhysicalASAPNodeId, Vec<PhysicalASAPNodeId>>,
+    inputs: DagInputs,
 }
 
 impl<'a> DagIndex<'a> {
     fn new(dag: &'a PhysicalASAPDAG) -> Self {
-        let mut inputs: HashMap<PhysicalASAPNodeId, Vec<PhysicalASAPNodeId>> = HashMap::new();
-        for edge in &dag.edges {
-            inputs.entry(edge.consumer).or_default().push(edge.producer);
-        }
         Self {
             dag,
             nodes: dag.nodes.iter().map(|n| (n.id, n)).collect(),
-            inputs,
+            inputs: DagInputs::new(dag),
         }
     }
 
@@ -549,7 +545,7 @@ impl<'a> DagIndex<'a> {
             if (stop_at.contains(&id) && !starts.contains(&id)) || !seen.insert(id) {
                 continue;
             }
-            pending.extend(self.inputs.get(&id).into_iter().flatten().copied());
+            pending.extend_from_slice(self.inputs.of(id));
         }
         seen
     }
@@ -636,7 +632,6 @@ mod tests {
         let plan = example1();
         let query = plan_parallelism(&plan, &four_threads()).unwrap().query;
         assert_eq!((query.workers, query.range_steps_in_flight), (4, 4));
-        assert!(query.share_one_evaluation_results);
         let [shared, first, second] = query.tasks.as_slice() else {
             panic!("{query:?}");
         };
@@ -678,7 +673,6 @@ mod tests {
             ..four_threads()
         };
         let query = plan_parallelism(&plan, &inputs).unwrap().query;
-        assert!(!query.share_one_evaluation_results);
         assert_eq!(query.tasks.len(), plan.dag.roots.len());
         let shared = plan_parallelism(&plan, &four_threads())
             .unwrap()
