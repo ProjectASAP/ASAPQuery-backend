@@ -39,7 +39,6 @@ impl query_engine::CompiledQueries
 pub fn query_engine::CompiledQueries::metrics(&self) -> &[(alloc::string::String, self_instrumentation::QueryMetrics)]
 pub fn query_engine::CompiledQueries::query_time_results(&self) -> &query_engine::QueryTimeResults<query_engine::QueryRunError>
 pub fn query_engine::CompiledQueries::result_cache(&self) -> core::option::Option<&query_engine::ResultCache>
-pub fn query_engine::CompiledQueries::shared_nodes(&self) -> &alloc::collections::btree::set::BTreeSet<asap_types::plan::physical_asap_dag::PhysicalASAPNodeId>
 pub struct query_engine::FallbackError
 pub query_engine::FallbackError::message: alloc::string::String
 impl query_engine::FallbackError

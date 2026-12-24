@@ -233,7 +233,7 @@ other crates cannot reach is `pub(crate)` or private.
 crate's `Cargo.toml`; the `Public API` workflow runs it on every PR, and
 `scripts/public-api.sh --update` rewrites the snapshots after a deliberate
 change. `common`, `self-instrumentation`, `storage-engine`,
-`ingest-engine` and the six adapters follow this; `query-engine`,
+`ingest-engine`, `query-engine` and the six adapters follow this;
 `planner` and `asapdb-server`'s library do not yet.
 
 A snapshot names a type of another crate by the module that defines it,

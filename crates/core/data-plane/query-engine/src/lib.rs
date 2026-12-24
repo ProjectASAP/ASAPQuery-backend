@@ -23,6 +23,7 @@
 //! on the plan's `query-N` workers ([`InstalledQueries`]).
 //!
 //! This file is the crate's public API; every module is private.
+//! `#[doc(hidden)]` items (test accessors) are left out of `public-api.txt`.
 
 #![warn(unreachable_pub)]
 
@@ -289,7 +290,10 @@ impl CompiledQueries {
         &self.results
     }
 
-    /// The query-time `OneEvaluation` nodes several queries' runs share.
+    /// The query-time `OneEvaluation` nodes several queries' runs share
+    /// (outside this crate, read only by tests through asapdb-server's
+    /// `EngineHandle::shared_nodes`).
+    #[doc(hidden)]
     pub fn shared_nodes(&self) -> &BTreeSet<PhysicalASAPNodeId> {
         &self.shared
     }
