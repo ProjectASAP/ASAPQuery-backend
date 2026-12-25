@@ -29,9 +29,9 @@ version = "0.1.0"
 # `asap-planner` to plan, `asap-executor` to execute, and `asap-types` for
 # the plan types `common`'s boundary names (such as `QueryLanguage`).
 # Elsewhere, Planner IR types are reached through `asap_executor::planner`.
-asap-planner = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "d0f9bb1a6d6f353df1db152a3a0387504996801b" }
-asap-executor = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "d0f9bb1a6d6f353df1db152a3a0387504996801b" }
-asap-types = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "d0f9bb1a6d6f353df1db152a3a0387504996801b" }
+asap-planner = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "e1ca479b15e1a2bb81318fb422d7c244373dc8fb" }
+asap-executor = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "e1ca479b15e1a2bb81318fb422d7c244373dc8fb" }
+asap-types = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "e1ca479b15e1a2bb81318fb422d7c244373dc8fb" }
 # The collector <-> backend wire contract (sequence frame, view metadata keys,
 # collector-views.json, capabilities, exact-state header, OTLP -> Prometheus
 # labels), from the collector repo; it pins the same Planner revision.
